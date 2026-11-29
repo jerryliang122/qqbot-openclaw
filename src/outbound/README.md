@@ -36,6 +36,7 @@
 - **字形簇安全分块 / 结构上下文开销封顶** → [`docs/agents/chunking.md`](../../docs/agents/chunking.md)
 - **流式生命周期 / final 承接判定 / park** → [`docs/agents/streaming.md`](../../docs/agents/streaming.md)
 - **内联按钮作用域（`capabilities.inlineButtons`）**——提示词侧与出站侧共用 `resolveQQBotInlineButtonsScope` 一份结论；出站侧 `resolvePresentationCapabilities`（`buttons:false` ⇒ 框架降级为纯文本）+ `renderPresentation`（会话级收窄 ⇒ **丢弃控件、保留正文**）→ [`docs/agents/interaction.md`](../../docs/agents/interaction.md) §「内联按钮作用域」
+- **`callback` 控件当前走「丢弃控件、保留文本」**——`presentation-buttons.ts` 映射表第 ⑤ 档兜底；缺口在**插件侧**（平台与框架都支持，只是本插件未注册 interactive handler），通道设计见 issue #127 → [`docs/agents/interaction.md`](../../docs/agents/interaction.md) §「`callback` 按钮回流通道」
 
 ## 本目录特有的坑
 
