@@ -138,7 +138,7 @@ export const qqbotAgentPromptAdapter = {
    * | `command` | ✅ `action.type=2` 指令型 |
    * | `approval` | ✅ `action.type=1`，复用 `approve:v2:` 解析 |
    * | `question` | ✅ `action.type=1`，复用 `qqbot:q:` 解析（需 ask_user 上下文） |
-   * | `callback` | ❌ 丢弃控件保留文本（QQ 无「按钮点击回流到会话」的通道） |
+   * | `callback` | ❌ 丢弃控件保留文本（**插件侧未接**这条通道，见下） |
    * | `web-app` | ❌ 丢弃控件保留文本（QQ 无 web app） |
    * | `model-picker` | ❌ 丢弃控件保留文本（QQ 无模型选择器） |
    *
@@ -148,6 +148,29 @@ export const qqbotAgentPromptAdapter = {
    *
    * 账号把按钮关掉（`capabilities.inlineButtons: "off"`）时**不声明**该能力——
    * 与 `messageToolHints` 的 `[]` 同源，避免「提示词说有按钮、发不出去」。
+   *
+   * ── 关于 `callback` 的准确定性（2026-11-29 复核）─────────────────
+   *
+   * ⚠️ **不是平台限制**：QQ 侧按钮事件链路是齐的——`action.type=1` 点击后
+   * 平台下发 `INTERACTION_CREATE`（type=11 消息按钮回调），插件也用
+   * `PUT /interactions/{id}` 回执（`acknowledgeInteraction`）。
+   *
+   * ⚠️ **也不是框架限制**：框架把 `callback` 的 value 定义为
+   * 「opaque，由目标频道/插件解释」（`MessagePresentationAction` 的
+   * `type: "callback"` 注释原文），且提供了**通道无关**的插件 API
+   * `api.registerInteractiveHandler({channel, namespace, handler})`
+   * （`openclaw/plugin-sdk/plugin-runtime`）+ `createChannelInteractiveDispatcher`
+   * ——handler 能拿到 `senderId` / `auth.isAuthorizedSender` / `respond`
+   * （回话 / 改按钮 / 清按钮），`afterInvoke` 返回 `submitText` 可让 core
+   * 合成一条**用户消息**再派发（⇒ 真正的「点击回流到新一轮」），
+   * 且内置 **dedupe**（QQ 会重推 interaction 事件）。Telegram 侧就是走这套。
+   *
+   * ⇒ **缺口在插件侧**：本插件的 interaction 路由只认三个固定前缀
+   * （`qqbot:q:` / `qqbot:qm:` / `approve:`），没有注册 interactive handler。
+   * 模型按 core 通用示例生成的 `callback` 按钮在 QQ 上**没有接收方**。
+   *
+   * 本 PR 的选择是**在通道接上之前，不让模型生成注定无效的按钮**
+   * （issue #123 任务 1 的范围就是提示词）；补这条通道是独立特性。
    */
   messageToolCapabilities: ({ cfg, accountId }: { cfg?: OpenClawConfig; accountId?: string | null }) => {
     if (resolveQQBotInlineButtonsScope(cfg as OpenClawConfig, accountId) === 'off') {
