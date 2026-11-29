@@ -28,6 +28,11 @@ import {
   renderQQBotKeyboard,
 } from '../src/outbound/presentation-buttons.js';
 import { buildQuestionOptionKeyboard } from '../src/features/question-card.js';
+import {
+  resolveQQBotInlineButtonsScope,
+  isQQBotInlineButtonsEnabledForTarget,
+  DEFAULT_QQBOT_INLINE_BUTTONS_SCOPE,
+} from '../src/config.js';
 import type { MessagePresentation } from 'openclaw/plugin-sdk/interactive-runtime';
 
 let passed = 0;
@@ -215,6 +220,256 @@ async function main() {
       typeof buildQuestionOptionKeyboard,
       'function',
       '单题/多题共用的选项键盘渲染原语必须存在——它是 ask_user 卡片按钮的来源',
+    );
+  });
+
+  // ── customInlineButtonHint + messageToolHints（配对红线，issue #123）───
+  //
+  // ⚠️ openclaw 2026.11.12 起，core 在拼 system prompt 的 `### message tool`
+  // 段时有两条**通用**按钮指导：
+  //   1. 通用 callback 示例 —— **QQ 压根不支持 callback 型按钮**
+  //      （QQ 没有「按钮点击回流到会话」的通道），每轮都在给模型无效指导；
+  //   2. 「Inline buttons OFF for qqbot; ask owner for ...」的能力配置提示。
+  //
+  // core 的判定是 `const omit = !customInlineButtonHint`——**只认这一个布尔**：
+  // 置 true ⇒ 上面两条通用指导**一起被省略**，改由本频道的 `messageToolHints`
+  // 提供。
+  //
+  // ⇒ **红线：这两个必须成对存在**。只置 customInlineButtonHint 而不实现
+  // messageToolHints ⇒ 模型完全不知道这个频道的按钮怎么用（比现状更差）。
+
+  await test('customInlineButtonHint 声明为 true（本频道自供按钮指导）', () => {
+    assert.strictEqual(
+      qqbotAgentPromptAdapter.customInlineButtonHint,
+      true,
+      'customInlineButtonHint 必须是 true——它让 core 省略对 QQ 无效的通用 callback 示例；' +
+        '删掉只是退回现状（不会更差），但声明了却不补 messageToolHints 会更差',
+    );
+  });
+
+  await test('配对红线：声明 customInlineButtonHint 就必须实现 messageToolHints', () => {
+    assert.strictEqual(
+      typeof qqbotAgentPromptAdapter.messageToolHints,
+      'function',
+      '声明 customInlineButtonHint 后 core 不再给通用按钮指导——' +
+        '不实现 messageToolHints 的话模型完全不知道 QQ 的按钮怎么用',
+    );
+    const hints = qqbotAgentPromptAdapter.messageToolHints({
+      cfg: undefined,
+      accountId: null,
+    });
+    assert.ok(Array.isArray(hints), '应返回字符串数组');
+    assert.ok(hints.length > 0, '按钮启用时必须给出按钮指导');
+    for (const hint of hints) {
+      assert.strictEqual(typeof hint, 'string');
+      assert.ok(hint.trim().length > 0, '指导不能是空串');
+    }
+  });
+
+  await test('messageToolHints 说明 QQ 只落地 4 种 action（不含 callback）', () => {
+    const hints = qqbotAgentPromptAdapter.messageToolHints({ cfg: undefined, accountId: null });
+    const joined = hints.join('\n');
+    for (const supported of ['url', 'command', 'approval', 'question']) {
+      assert.ok(joined.includes(supported), `指导里应说明 ${supported} 可落地`);
+    }
+    assert.ok(
+      joined.includes('callback') && joined.includes('不可用'),
+      '指导里必须写明 callback 不可用——否则模型仍会生成点了没反应的按钮',
+    );
+  });
+
+  // ── 内联按钮作用域（capabilities.inlineButtons）────────────────────
+
+  await test('按钮关闭时 messageToolHints 返回 []（上游明确要求）', () => {
+    const cfg = {
+      channels: { qqbot: { capabilities: { inlineButtons: 'off' } } },
+    };
+    const hints = qqbotAgentPromptAdapter.messageToolHints({ cfg: cfg as never, accountId: null });
+    assert.deepStrictEqual(hints, [], '按钮关闭时不得给任何按钮指导');
+  });
+
+  await test('按钮关闭时 messageToolCapabilities 不再声明 inlineButtons', () => {
+    const cfg = {
+      channels: { qqbot: { capabilities: { inlineButtons: 'off' } } },
+    };
+    const caps = qqbotAgentPromptAdapter.messageToolCapabilities({
+      cfg: cfg as never,
+      accountId: null,
+    });
+    assert.deepStrictEqual(caps, [], '按钮关闭时不得向模型声明按钮能力');
+  });
+
+  await test('按钮启用时（默认）声明 inlineButtons 且给出指导', () => {
+    const caps = qqbotAgentPromptAdapter.messageToolCapabilities({
+      cfg: undefined,
+      accountId: null,
+    });
+    assert.ok(caps.includes('inlineButtons'), '默认应声明 inlineButtons');
+    const hints = qqbotAgentPromptAdapter.messageToolHints({ cfg: undefined, accountId: null });
+    assert.ok(hints.length > 0);
+  });
+
+  await test('作用域级联：账号级覆盖通道级，通道级兜底，默认 all', () => {
+    const base = {
+      channels: {
+        qqbot: {
+          capabilities: { inlineButtons: 'group' },
+          accounts: {
+            second: { capabilities: { inlineButtons: 'off' } },
+            third: {},
+          },
+        },
+      },
+    };
+    assert.strictEqual(
+      resolveQQBotInlineButtonsScope(base as never, 'default'),
+      'group',
+      'default 账号读通道顶层',
+    );
+    assert.strictEqual(
+      resolveQQBotInlineButtonsScope(base as never, 'second'),
+      'off',
+      '账号级覆盖通道级',
+    );
+    assert.strictEqual(
+      resolveQQBotInlineButtonsScope(base as never, 'third'),
+      'group',
+      '账号级未配时回落通道级（与 core resolveChannelCapabilities 同口径）',
+    );
+    assert.strictEqual(
+      resolveQQBotInlineButtonsScope({ channels: { qqbot: {} } } as never, 'default'),
+      DEFAULT_QQBOT_INLINE_BUTTONS_SCOPE,
+      '都没配时走默认值',
+    );
+    assert.strictEqual(DEFAULT_QQBOT_INLINE_BUTTONS_SCOPE, 'all', '默认必须是 all（保持既有行为）');
+  });
+
+  await test('非法作用域值回落到默认值（不抛错）', () => {
+    const cfg = { channels: { qqbot: { capabilities: { inlineButtons: 'garbage' } } } };
+    assert.strictEqual(
+      resolveQQBotInlineButtonsScope(cfg as never, 'default'),
+      DEFAULT_QQBOT_INLINE_BUTTONS_SCOPE,
+    );
+  });
+
+  await test('会话级作用域按投递目标判定', () => {
+    const account = { config: { allowFrom: ['openid-1'], groupAllowFrom: ['group-1'] } };
+    assert.strictEqual(isQQBotInlineButtonsEnabledForTarget('off', 'qqbot:c2c:x', account), false);
+    assert.strictEqual(isQQBotInlineButtonsEnabledForTarget('all', 'qqbot:c2c:x', account), true);
+    assert.strictEqual(isQQBotInlineButtonsEnabledForTarget('dm', 'qqbot:c2c:x', account), true);
+    assert.strictEqual(isQQBotInlineButtonsEnabledForTarget('dm', 'qqbot:group:g', account), false);
+    assert.strictEqual(isQQBotInlineButtonsEnabledForTarget('group', 'qqbot:group:g', account), true);
+    assert.strictEqual(isQQBotInlineButtonsEnabledForTarget('group', 'qqbot:c2c:x', account), false);
+    assert.strictEqual(
+      isQQBotInlineButtonsEnabledForTarget('allowlist', 'qqbot:c2c:openid-1', account),
+      true,
+      '私聊白名单命中',
+    );
+    assert.strictEqual(
+      isQQBotInlineButtonsEnabledForTarget('allowlist', 'qqbot:c2c:other', account),
+      false,
+      '私聊白名单未命中',
+    );
+    assert.strictEqual(
+      isQQBotInlineButtonsEnabledForTarget('allowlist', 'qqbot:group:group-1', account),
+      true,
+      '群白名单命中',
+    );
+    assert.strictEqual(
+      isQQBotInlineButtonsEnabledForTarget('allowlist', 'qqbot:group:group-2', account),
+      false,
+      '群白名单未命中',
+    );
+  });
+
+  await test('提示词侧与出站渲染侧共用同一份作用域结论', () => {
+    // 出站侧（resolvePresentationCapabilities / renderPresentation）与提示词侧
+    // 都必须走 resolveQQBotInlineButtonsScope——两处各算各的必然出现
+    // 「提示词说有按钮、实际发不出去」的错配。
+    const cfg = { channels: { qqbot: { capabilities: { inlineButtons: 'off' } } } };
+    const scope = resolveQQBotInlineButtonsScope(cfg as never, 'default');
+    assert.strictEqual(scope, 'off');
+    const caps = qqbotAgentPromptAdapter.messageToolCapabilities({
+      cfg: cfg as never,
+      accountId: null,
+    });
+    assert.deepStrictEqual(caps, [], '同一份结论 ⇒ 提示词侧同步关闭');
+
+    const outbound = qqbotMessageAdapter.outbound as unknown as Record<string, unknown>;
+    const resolveCaps = outbound.resolvePresentationCapabilities as
+      | ((p: { cfg: unknown; accountId?: string | null }) => { buttons?: boolean })
+      | undefined;
+    assert.strictEqual(typeof resolveCaps, 'function', '出站侧应实现 resolvePresentationCapabilities');
+    assert.strictEqual(
+      resolveCaps!({ cfg, accountId: null }).buttons,
+      false,
+      '按钮关闭时出站侧也要声明 buttons=false（框架据此降级为纯文本）',
+    );
+  });
+
+  await test('出站侧：会话级收窄时丢弃控件、保留正文', () => {
+    const outbound = qqbotMessageAdapter.outbound as unknown as Record<string, unknown>;
+    const renderPresentation = outbound.renderPresentation as (
+      p: { payload: Record<string, unknown>; presentation: unknown; ctx: Record<string, unknown> },
+    ) => Record<string, unknown>;
+
+    const presentation = {
+      blocks: [
+        {
+          type: 'buttons',
+          buttons: [{ label: '是', action: { type: 'url', url: 'https://example.com' } }],
+        },
+      ],
+    };
+    const cfg = { channels: { qqbot: { capabilities: { inlineButtons: 'dm' } } } };
+    const render = (to: string) =>
+      renderPresentation({
+        payload: { text: '正文', presentation },
+        presentation,
+        ctx: { cfg, to, accountId: 'default' },
+      });
+
+    // 群目标：作用域 'dm' 不允许 ⇒ 丢弃控件、保留正文
+    const groupResult = render('qqbot:group:g1');
+    assert.ok(!('presentation' in groupResult), '不允许的场景不应保留 presentation');
+    assert.strictEqual(groupResult.text, '正文', '正文必须一字不丢');
+    const groupKeyboard = (groupResult.channelData as { qqbot?: { keyboard?: unknown } } | undefined)
+      ?.qqbot?.keyboard;
+    assert.strictEqual(groupKeyboard, undefined, '不允许的场景不应生成 keyboard');
+
+    // 私聊目标：作用域 'dm' 允许 ⇒ 正常渲染按钮
+    const dmResult = render('qqbot:c2c:0123456789abcdef0123456789abcdef');
+    const dmKeyboard = (dmResult.channelData as { qqbot?: { keyboard?: unknown } } | undefined)
+      ?.qqbot?.keyboard;
+    assert.ok(dmKeyboard, '允许的场景应生成 keyboard');
+    assert.strictEqual(dmResult.text, '正文', '正文不受影响');
+  });
+
+  await test('出站侧：scope=off 时按钮一律不渲染（正文保留）', () => {
+    const outbound = qqbotMessageAdapter.outbound as unknown as Record<string, unknown>;
+    const renderPresentation = outbound.renderPresentation as (
+      p: { payload: Record<string, unknown>; presentation: unknown; ctx: Record<string, unknown> },
+    ) => Record<string, unknown>;
+    const presentation = {
+      blocks: [
+        {
+          type: 'buttons',
+          buttons: [{ label: '是', action: { type: 'url', url: 'https://example.com' } }],
+        },
+      ],
+    };
+    const cfg = { channels: { qqbot: { capabilities: { inlineButtons: 'off' } } } };
+    const result = renderPresentation({
+      payload: { text: '正文', presentation },
+      presentation,
+      ctx: { cfg, to: 'qqbot:c2c:0123456789abcdef0123456789abcdef', accountId: 'default' },
+    });
+    assert.ok(!('presentation' in result), 'scope=off 不应保留 presentation');
+    assert.strictEqual(result.text, '正文', '正文必须一字不丢');
+    assert.strictEqual(
+      (result.channelData as { qqbot?: { keyboard?: unknown } } | undefined)?.qqbot?.keyboard,
+      undefined,
+      'scope=off 不应生成 keyboard',
     );
   });
 

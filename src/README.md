@@ -35,6 +35,9 @@
 - **SDK 子路径被删 = 插件整体加载失败** → [`docs/agents/sdk-compat.md`](../docs/agents/sdk-compat.md)
 - **ambient stub 会遮蔽包内真实类型** → [`docs/agents/sdk-compat.md`](../docs/agents/sdk-compat.md) §「`src/openclaw-plugin-sdk.d.ts`」
 - **`agentPrompt.questionInputMode` 必须声明 `"buttons"`** → [`docs/agents/interaction.md`](../docs/agents/interaction.md) §「`agentPrompt.questionInputMode` 必须声明为 `"buttons"`」
+- **`agentPrompt.customInlineButtonHint` 必须与 `messageToolHints` 成对存在**（issue #123）→ [`docs/agents/interaction.md`](../docs/agents/interaction.md) §「`agentPrompt.customInlineButtonHint`」
+- **内联按钮作用域 `capabilities.inlineButtons`**（账号级，提示词侧与出站侧同源）→ [`docs/agents/interaction.md`](../docs/agents/interaction.md) §「内联按钮作用域」
+- **`mentions.readDisplayMentions` 是读取期展示投影**（不是入站清洗，不改路由 / 授权 / 模型文本）→ [`docs/agents/interaction.md`](../docs/agents/interaction.md) §「`mentions.readDisplayMentions`」
 - **凭据互斥 / 热路径不读盘 / 只读巡检** → 根 [`AGENTS.md`](../AGENTS.md) § Security
 
 ## 本目录特有的坑
@@ -43,6 +46,8 @@
 - **`capabilities.tts.voice` 的 `captionedFinalText` 必须是 `false`**——QQ 语音不带文字说明，声明 true 会让终稿正文永不到达。声明整个形态：`{ synthesisTarget: "voice-note", transcodesAudio: true, captionedFinalText: false }`（走 SILK 语音气泡；不声明则 TTS 被当普通音频文件发）。
 - **`capabilities.nativeCommands` 刻意不声明**——QQ 指令面板是引导型 UI，声明会与 `commands.text=false` 冲突。
 - **`agentPrompt.questionInputMode` 必须声明 `"buttons"`，且不能删**——openclaw 2026.11.5 起 core 按频道能力发放 `ask_user`（读 `questionInputMode`，缺省 `"none"` ⇒ `ask_user` 不进工具目录 ⇒ agent 静默改用纯文本提问，issue #113）。**删掉不会有任何编译 / 运行期信号**，只有线上静默降级 ⇒ 声明处有类型层断言，守卫测试见 [`tests/message-adapter-capabilities.test.ts`](../tests/message-adapter-capabilities.test.ts)。叙事见 [`docs/agents/interaction.md`](../docs/agents/interaction.md)。
+- **`agentPrompt.customInlineButtonHint` 与 `messageToolHints` 是一对**——core 看到 `customInlineButtonHint: true` 就**省略**它的通用 callback 示例与能力配置提示（QQ 不支持 callback 型按钮），改读本频道的 `messageToolHints`。只置前者不实现后者 ⇒ **模型完全不知道按钮怎么用**（比现状更差）。声明处有类型层断言，配对守卫见 [`tests/message-adapter-capabilities.test.ts`](../tests/message-adapter-capabilities.test.ts)。
+- **内联按钮作用域只有一处结论**——`resolveQQBotInlineButtonsScope`（`config.ts`）是提示词侧（`messageToolCapabilities` / `messageToolHints`）与出站侧（`resolvePresentationCapabilities` / `renderPresentation`）的**共同事实源**；两处各算各的必然出现「提示词说有按钮、实际发不出去」。
 - **`messaging.inferTargetChatType` 必须实现**——否则宿主只能走通用路由搜索，Gateway 一直报 `waiting for route`。其余能力一律 `undefined`（不猜）。
 - **`resolveQQBotAccount` 是热路径，全程不读盘**——每次出站发送都会解析一次账号，同步 `stat`/`readFileSync` 会阻塞事件循环。凭据文件只在账号启动时读一次。
 - **`inspectAccount` 不能 materialize 凭据**——`openclaw status` / doctor 不该为「描述配置」触发 token 交换或扫码。`secretStatus` 三态：`available` / `configured_unavailable` / `missing`。

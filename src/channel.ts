@@ -36,6 +36,7 @@ import { qqbotHeartbeatAdapter } from './heartbeat-adapter.js';
 import { qqbotAgentPromptAdapter } from './agent-prompt-adapter.js';
 import { getQQBotApprovalCapability } from './features/approval-capability.js';
 import { stripMentionText } from './utils/mention.js';
+import { readQQBotDisplayMentions } from './features/display-mentions.js';
 
 /**
  * QQBot Threading Adapter
@@ -129,12 +130,20 @@ export const qqbotGroupsAdapter = {
 
 /**
  * QQBot Mentions Adapter
+ *
+ * 两个钩子**职责不同，不要合并**：
+ * - `stripMentions` —— **入站清洗**：把 `<@!openid>` 换成 `@昵称`，
+ *   这是**模型看到的那份文本**的加工（`src/utils/mention.ts`）；
+ * - `readDisplayMentions` —— **读取期展示投影**（issue #123）：只影响归档
+ *   消息在会话列表 / WebUI 里的显示形态，**不改**源文本、**不改**模型文本、
+ *   **不改**路由/授权、**不产生**提及通知（`src/features/display-mentions.ts`）。
  */
 const qqbotMentionsAdapter = {
   stripMentions: ({ text, ctx }: { text: string; ctx: unknown }) => {
     const mentions = (ctx as any)?.mentions;
     return stripMentionText(text, mentions);
   },
+  readDisplayMentions: (text: string) => readQQBotDisplayMentions(text),
 };
 
 /**

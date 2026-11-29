@@ -1,8 +1,28 @@
 /**
  * QQBot Agent Prompt 适配器
  *
- * 提供 inboundFormattingHints 等提示信息
+ * 提供 inboundFormattingHints、messageToolHints 等提示信息
  */
+
+import type { OpenClawConfig } from 'openclaw/plugin-sdk/config-contracts';
+import { resolveQQBotInlineButtonsScope } from './config.js';
+
+/**
+ * QQ 的内联按钮能力矩阵（提示词侧的指导文案）。
+ *
+ * ⚠️ **与 `messageToolCapabilities` 的能力声明同源**——两处各写各的必然出现
+ * 「声明了但落地不了」或「能落地但没告诉模型」的错配（本仓库此前就踩过
+ * `inlineButtons` 声明了却没接 `renderPresentation` 的坑）。
+ *
+ * 框架 action → QQ 落地的对应关系见 `src/outbound/presentation-buttons.ts` 的
+ * 映射表（唯一事实源）；此处只是把它翻译成给模型看的指导。
+ */
+const QQ_INLINE_BUTTON_HINTS = [
+  'QQ 支持原生内联按钮：message(action=send) 带 presentation={"blocks":[{"type":"buttons","buttons":[{"label":"…","action":{"type":"url","url":"https://…"}}]}]}。',
+  'QQ 只能落地 4 种按钮 action：url（跳转链接）、command（指令型）、approval（审批）、question（ask_user 选项）；url 的地址必须是 https/http 链接。',
+  'callback / web-app / model-picker 三类控件在 QQ 上不可用（QQ 没有「按钮点击回流到会话」的通道，也没有 web app / 模型选择器）——框架会丢弃控件、只保留按钮文本。',
+  '因此按钮是锦上添花、不是依赖项：正文必须自成完整可读，删掉按钮后信息不能缺失；正文之外再给 1~3 个可点的选项。',
+] as const;
 
 /**
  * QQBot Agent Prompt Adapter
@@ -50,6 +70,59 @@ export const qqbotAgentPromptAdapter = {
   questionInputMode: 'buttons' as const,
 
   /**
+   * 声明「内联按钮的指导由本频道自己提供」。
+   *
+   * ⚠️ **红线：这一行不能删**（issue #123）——
+   * openclaw 2026.11.12 起，core 在拼 system prompt 的 `### message tool`
+   * 段时，有两条**通用**按钮指导：
+   *
+   * 1. 通用 callback 示例（`action={"type":"callback","value":"yes"}`）——
+   *    **QQ 压根不支持 callback 型按钮**（QQ 没有「按钮点击回流到会话」的
+   *    通道），每轮都在给模型一段对 QQ 无效甚至误导的指导；
+   * 2. 「Inline buttons OFF for qqbot; ask owner for
+   *    qqbot.capabilities.inlineButtons=...」的能力配置提示。
+   *
+   * core 的判定是 `const omit = !customInlineButtonHint`——**只认这一个布尔**：
+   * 置 true ⇒ 上面两条通用指导**一起被省略**，改由本频道的
+   * `messageToolHints` 提供。
+   *
+   * ⚠️ **必须与 `messageToolHints` 成对存在**——只置本字段、不提供
+   * `messageToolHints` 的话，core 省略了通用指导、我们又没补自己的 ⇒
+   * **模型完全不知道这个频道的按钮怎么用**（比现状更差）。
+   * 配对守卫见 `tests/message-adapter-capabilities.test.ts`。
+   *
+   * 上游原文（11.12 `docs/plugins/sdk-channel-plugins.md`）：
+   * > Set `agentPrompt.customInlineButtonHint: true` when the channel owns
+   * > inline-button guidance; core then omits its generic callback example and
+   * > capability-configuration hint. Return no button instructions when the
+   * > account has buttons disabled. The flag defaults to `false`.
+   */
+  customInlineButtonHint: true as const,
+
+  /**
+   * 给模型看的 message 工具指导（**账号维度**）。
+   *
+   * core 把返回值原样追加到 system prompt 的 `### message tool` 段末尾
+   * （`resolveChannelMessageToolHints` → `normalizeStringEntries`）。
+   *
+   * ⚠️ **账号关闭按钮时必须返回 `[]`**（上游明确要求）——否则模型会拿到
+   * 「可以用按钮」的指导，却发不出按钮。按钮是否关闭的判据是
+   * **账号级配置** `capabilities.inlineButtons`（见
+   * `resolveQQBotInlineButtonsScope`），与出站渲染侧**同一份结论**。
+   *
+   * ⚠️ 钩子入参只有 `{cfg, accountId}`——**没有会话类型**⇒ 这里只能表达
+   * 「开 / 关」，表达不了 `dm` / `group` / `allowlist` 的会话级收窄；
+   * 会话级收窄由出站渲染侧（`renderPresentation`）执行。
+   */
+  messageToolHints: ({ cfg, accountId }: { cfg?: OpenClawConfig; accountId?: string | null }) => {
+    if (resolveQQBotInlineButtonsScope(cfg as OpenClawConfig, accountId) === 'off') {
+      // 按钮已关闭 ⇒ 不给任何按钮指导（上游要求）
+      return [];
+    }
+    return [...QQ_INLINE_BUTTON_HINTS];
+  },
+
+  /**
    * 开放给模型的 message 工具能力。
    *
    * `inlineButtons` —— QQ 支持**原生按钮**（`keyboard` 是发送接口的一等
@@ -72,8 +145,14 @@ export const qqbotAgentPromptAdapter = {
    * 不可落地的控件按框架惯例**丢弃控件、保留文本**——模型正文不丢，
    * 只是按钮变成文字描述。因此「声明了 inlineButtons」对模型而言是
    * **大体可用但非全支持**，模型应把按钮当作锦上添花而非依赖项。
+   *
+   * 账号把按钮关掉（`capabilities.inlineButtons: "off"`）时**不声明**该能力——
+   * 与 `messageToolHints` 的 `[]` 同源，避免「提示词说有按钮、发不出去」。
    */
-  messageToolCapabilities: ({ cfg, accountId }: { cfg?: any; accountId?: string | null }) => {
+  messageToolCapabilities: ({ cfg, accountId }: { cfg?: OpenClawConfig; accountId?: string | null }) => {
+    if (resolveQQBotInlineButtonsScope(cfg as OpenClawConfig, accountId) === 'off') {
+      return [];
+    }
     return ['inlineButtons'];
   },
 
@@ -108,3 +187,15 @@ export const qqbotAgentPromptAdapter = {
 const _assertQuestionInputModeIsLiteral: 'buttons' =
   qqbotAgentPromptAdapter.questionInputMode;
 void _assertQuestionInputModeIsLiteral;
+
+/**
+ * 类型层守卫：`customInlineButtonHint` 的推断类型必须是**字面量** `true`。
+ *
+ * 与 `questionInputMode` 同理：框架类型是 `customInlineButtonHint?: boolean`，
+ * 写成 `true`（而非 `someVar`）才能让推断类型是字面量——写错值时 typecheck
+ * 响亮报错。删掉整行仍然编译通过（字段可选）⇒ 配对红线仍靠
+ * `tests/message-adapter-capabilities.test.ts` 的独立断言守住。
+ */
+const _assertCustomInlineButtonHintIsLiteral: true =
+  qqbotAgentPromptAdapter.customInlineButtonHint;
+void _assertCustomInlineButtonHintIsLiteral;

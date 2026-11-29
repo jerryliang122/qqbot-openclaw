@@ -35,6 +35,7 @@
 - **QQ 语音投递口径** → [`docs/agents/outbound-and-quota.md`](../../docs/agents/outbound-and-quota.md) §「QQ 语音」
 - **字形簇安全分块 / 结构上下文开销封顶** → [`docs/agents/chunking.md`](../../docs/agents/chunking.md)
 - **流式生命周期 / final 承接判定 / park** → [`docs/agents/streaming.md`](../../docs/agents/streaming.md)
+- **内联按钮作用域（`capabilities.inlineButtons`）**——提示词侧与出站侧共用 `resolveQQBotInlineButtonsScope` 一份结论；出站侧 `resolvePresentationCapabilities`（`buttons:false` ⇒ 框架降级为纯文本）+ `renderPresentation`（会话级收窄 ⇒ **丢弃控件、保留正文**）→ [`docs/agents/interaction.md`](../../docs/agents/interaction.md) §「内联按钮作用域」
 
 ## 本目录特有的坑
 
