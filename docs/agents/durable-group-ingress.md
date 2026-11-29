@@ -138,3 +138,30 @@ drain 循环每小时调一次 `queue.prune`，保留策略**取框架默认** `
 - **退出只保证「宽限内能跑完的 turn 把回复发完」**：`flushIngressQueues` 反复 `drainOnce` 后 `disposeIngressQueues` 停摆；deferred 的 turn 由框架队列在后台继续，无界等待会让 Ctrl+C 卡死（同 c2c 路径的取舍）。
 - **claim 租约 5 分钟 / adoption stall 5 分钟**：超时的 claim 由 core 回收并重投；重投的批次指纹相同 ⇒ 不重复回复。
 - **载荷版本不认识的行判为不可重试**（`NonRetryableIngressError`）：重投多少次都不会变，让它在重试队列里打转只会拖垮 drain。
+
+## 12. 两层关系：插件持久化队列 × core mailbox / steering（2026-11-29 实测）
+
+> 结论层在根 `AGENTS.md` §「群聊与 room_event」；本节是叙事层（证据在 [`session-and-dispatch.md`](session-and-dispatch.md) §「11.x 队列与 steering 语义」）。
+
+### 两层各管什么
+
+| 层 | 职责 | 落点 |
+|---|---|---|
+| **插件层（本模块）** | 先落盘再派发：本地到达序排序、lane 串行（按群不按人）、租约/重投、批次指纹幂等 | `src/features/ingress-queue.ts` + `ingress-batcher.ts` |
+| **core 层** | turn 准入与**归并**：session mailbox（同一物理 session 一次一个 turn）、队列模式（steer/followup/collect）、turn 归并与 steering | openclaw 11.12 的 session controller |
+
+两层是**串联**的：插件层决定「什么时候、按什么顺序、把哪几条消息交给 core」；core 层决定「交给它的这一轮会不会与上一轮合并成同一个 turn」。
+
+### 实测结论（openclaw 2026.11.12，2026-11-29）
+
+1. **插件层不变量全部不变**：排序权威 = 本地 `receivedAtMs`；lane 按群不按人；lane 串行；批次指纹幂等。守卫：`tests/ingress-queue.test.ts`、`tests/ingress-batch.test.ts`。
+2. **core 层不合并我们的群消息**——两条**互相独立**的原因：
+   - **模式**：群消息恒定带 `replyOptions.queueModeOverride='collect'`（`coalesce.enabled=false` 时 `'followup'`）⇒ core 侧 `resolvedQueue.mode !== 'steer'` ⇒ **steer 分支不可达**（core 产物原文：`queueModeOverride → inlineMode → resolveQueueSettings → updateSessionControllerSourcePolicy`，且 `shouldSteer` 要求 `resolvedQueue.mode==='steer'`）。
+   - **准入身份**：durable ingress 的 lifecycle 经 core 的 `bindIngressLifecycleToReplyOptions` 映射为 `admission:'exclusive'` ⇒ core 的 collect **不跨消息合并**（上游 `docs/concepts/queue.md` §Queue modes：durable ingress 通道的 collect 等价 followup）。
+3. ⇒ **「第二条消息会不会被塞进第一轮」的答案：不会**——它在插件层是独立的 lane 行（按到达序出队），在 core 层是独立的 turn。
+
+### 边界（别把两层混成一层）
+
+- 插件层的「lane 串行」**只保证插件层的处理顺序**，**不保证「每条消息一个 turn」**——后者取决于 core 的模式与准入身份。本插件的群路径恰好两者都满足（override + exclusive），但这是**两个独立机制**共同的结果：任何一个被改掉（删 override / 准入身份从 exclusive 变成 cancel-only），core 层的合并面就会打开。
+- **c2c 是反例**：c2c 不走本模块（零改动），也**不传** `queueModeOverride` ⇒ 落到 core 默认 `mode='steer'` ⇒ core 层的合并面是打开的（跨用户协作 steering 原则上可达——**本次未做端到端实测**，见 [`session-and-dispatch.md`](session-and-dispatch.md) §「未覆盖项与边界」）。
+- ⚠ **红线**：不得因为「上游默认改成 steer 了」就删掉群路径的 `queueModeOverride`——那等于把 11.x 默认的协作 steering 接管群路径（他人消息将以**原发起人**的身份与已准备权限插进活跃 turn）。

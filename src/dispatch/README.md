@@ -23,7 +23,7 @@
 - **canonical session key 文法是 10.x 硬门槛**（根级）→ 根 [`AGENTS.md`](../../AGENTS.md) §「Session key 与投递」
 - **channelIngress admission evidence 是 11.5+ sessions_spawn 的唯一 custody 来源**（根级红线）→ [`docs/agents/ingress-custody.md`](../../docs/agents/ingress-custody.md)——逐字段契约 / 多参与者数组（载体末位）/ 群 busy 不变量（dispatch 入口 → markGroupTurnStarted 零 await）
 - **route 文法是 canonical 之外的第二道门** → [`docs/agents/session-and-dispatch.md`](../../docs/agents/session-and-dispatch.md)
-- **10.5 的 admission ticket 发生在 replyResolver 之前** → [`docs/agents/session-and-dispatch.md`](../../docs/agents/session-and-dispatch.md) §「10.5 指令/投递语义实测」
+- **群消息恒定请求 `queueModeOverride`（`collect`/`followup`）⇒ openclaw 11.x 的默认 `steer` 对本插件的群路径不生效** → [`docs/agents/session-and-dispatch.md`](../../docs/agents/session-and-dispatch.md) §「11.x 队列与 steering 语义」
 - **c2c 入站防抖合并 + 三类旁路** → [`docs/agents/inbound.md`](../../docs/agents/inbound.md) §「c2c 入站防抖合并」
 - **群消息合并在插件侧做（框架 collect 对「同群不同人」无效）** → [`docs/agents/group-and-room-event.md`](../../docs/agents/group-and-room-event.md) §「群消息合并在插件侧做」
 - **room_event 的三处裁决必须同源**（本目录是其中一处：入站分类）→ [`docs/agents/group-and-room-event.md`](../../docs/agents/group-and-room-event.md) §「room_event 完整支持」

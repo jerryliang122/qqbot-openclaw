@@ -26,6 +26,15 @@
   - **附带确认（无代码改动）**：11.12 的官方 `findGraphemeChunkEnd` 与 10.5 基线在 `tests/chunker-grapheme.test.ts` 的 20 条差分用例上**逐例一致** ⇒ 本地 `Intl.Segmenter` 回退实现仍与官方对齐，无需改动。
   - **`ask_user` 的 `questionInputMode` 多了一道编译期信号**（无行为变更）：11.12 的框架类型 `ChannelAgentPromptAdapter` 自带 `questionInputMode?: "buttons"`，把值**写错**（如 `'native'`）现在会直接 typecheck 报错。⚠️ 但**删掉整行仍然编译通过**（字段可选）——issue #113 的红线「删掉这一行没有任何编译 / 运行期信号」**原样成立**，本地独立断言**不可撤**。
 
+### 文档
+
+- **同步 openclaw 11.x 的队列 / steering 语义（issue #124，零代码改动）**。根 `AGENTS.md` 原有一条按 **10.5** 语义写死的红线（「admission ticket 发生在 replyResolver 之前——忙碌会话里非 abort 类指令要等活动 turn 结束才被解释」）在 11.12 下已不准确：上游默认变成 `mode='steer'` + `allowCollaborativeSteering=true`（同会话内**他人**的消息默认能插进正在跑的 turn，以**原发起人**的身份与权限执行）。
+  - **实测结论（2026-11-29，在 openclaw 2026.11.12 上跑）**：本插件对**每条群消息**都显式传 `replyOptions.queueModeOverride`（`coalesce.enabled=true`→`'collect'`，`false`→`'followup'`）⇒ core 侧 `resolvedQueue.mode !== 'steer'` ⇒ **steer 分支不可达**；durable ingress 的 lifecycle 经 core 的 `bindIngressLifecycleToReplyOptions` 映射为 `admission:'exclusive'` ⇒ core 的 collect 也不跨消息合并。⇒ **「群里任务跑着发消息 / 发指令没反应」仍是预期语义（独立 turn，不丢消息），但理由已不是 10.5 的 admission ticket 顺序**。
+  - **四问结论**：①另一成员发消息 → **独立 turn（不 steer）**；②同一成员发消息 → **独立 turn（不 steer）**；③插件层到达序仍成立、**第二条不会被塞进第一轮**；④`messages.queue.allowCollaborativeSteering:false` 对**群路径无行为差异**（我们从不请求 steer），它只影响 **mode=steer** 的路径。
+  - **⚠️ 未覆盖项（诚实标注）**：**c2c 路径不传 override** ⇒ 落到 core 默认 steer ⇒ 跨用户协作 steering 在原则上可达（所有 c2c 用户默认共享 `agent:main:main` 一个 session）——**本次未做端到端实测**（需 QQ 凭据 + 真实模型 + 两名用户），文档已给出可复现步骤与两个隔离出口（`session.dmScope:'per-peer'` / `messages.queue.allowCollaborativeSteering:false`）。
+  - **新增红线**：**不得删掉群路径的 `queueModeOverride`**——删掉即等于把 11.x 默认的协作 steering 接管群路径。
+  - 落点：根 `AGENTS.md` §「Session key 与投递」/ §「群聊与 room_event」+ 模块指针 `src/dispatch/README.md`；叙事层 `docs/agents/session-and-dispatch.md` §「11.x 队列与 steering 语义」、`docs/agents/durable-group-ingress.md` §「两层关系」、`docs/agents/platform-capabilities.md` §「队列与 steering 不是 QQ 能力」。
+
 ## [6.0.1] - 2026-11-22
 
 ### 修复
