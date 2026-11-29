@@ -24,7 +24,7 @@ import type { SendMediaParams, SendMediaResult } from './outbound/media-send.js'
 import type { SendResult } from './outbound/outbound-service.js';
 import type { OpenClawConfig } from 'openclaw/plugin-sdk';
 import type { MessagePresentation } from 'openclaw/plugin-sdk/interactive-runtime';
-import { resolveQQBotAccount, resolveQQBotInlineButtonsScope, isQQBotInlineButtonsEnabledForTarget } from './config.js';
+import { resolveQQBotAccount, resolveQQBotInlineButtonsScope, DEFAULT_ACCOUNT_ID, isQQBotInlineButtonsEnabledForTarget } from './config.js';
 import { parseTarget } from './outbound/target.js';
 import { sanitizeQQBotText } from './outbound/sanitize.js';
 import { chunkQQBotMarkdown } from './outbound/chunker.js';
@@ -495,10 +495,15 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
         // 「提示词说有按钮、实际发不出去」的错配。
         //
         // ⚠️ 账号只解析**一次**：把解析出的 `accountId` 再喂给作用域解析器，
-        // 避免「默认账号 id 解析」在两条路径上各算一遍（accountId 缺省时
-        // 解析默认账号会读凭据备份，不该在渲染路径上重复付这个代价）。
+        // 避免「默认账号 id 解析」在两条路径上各算一遍。
+        // ⚠️ 账号 id 缺省时按 **default 账号**（= 通道顶层配置）处理——
+        // `resolveQQBotAccount` 内部的默认账号解析会 `loadCredentialBackup`
+        // **同步读盘**（凭据只在账号启动时读一次），而渲染路径每条消息都走。
         const outboundCfg = (ctx.cfg ?? {}) as OpenClawConfig;
-        const account = resolveQQBotAccount(outboundCfg, ctx.accountId ?? undefined);
+        const account = resolveQQBotAccount(
+          outboundCfg,
+          ctx.accountId ?? DEFAULT_ACCOUNT_ID,
+        );
         const scope = resolveQQBotInlineButtonsScope(outboundCfg, account.accountId);
         if (scope !== 'all' && !isQQBotInlineButtonsEnabledForTarget(scope, ctx.to, account)) {
           const { presentation: _p, ...rest } = effectivePayload;

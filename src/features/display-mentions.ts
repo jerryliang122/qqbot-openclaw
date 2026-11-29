@@ -90,9 +90,15 @@ interface CodeRegion {
  * 找围栏代码块（``` / ~~~）。
  *
  * 规则（CommonMark 的保守子集）：
- * - 开围栏：行首最多 3 个空白 + 连续 3 个以上同字符（反引号或波浪号）；
+ * - 开围栏：行首最多 3 个**空格** + 连续 3 个以上同字符（反引号或波浪号）；
  * - 闭围栏：同字符、长度 ≥ 开围栏、其后只允许空白；
  * - 未闭合 ⇒ 按 CommonMark 视作一直延续到文末。
+ *
+ * ⚠️ **缩进只认空格，不认制表符**（Sourcery 评审发现）：CommonMark 里制表符
+ * 按**列宽**展开（一个 tab = 4 列）⇒ 制表符缩进的 ``` 不是围栏，而是
+ * **缩进代码块**。若把它当围栏，围栏之后到下一个 ``` 之间的正文会被整段
+ * 排除在展示投影之外 ⇒ 真丢引用。本模块**不做**缩进代码块判定（见文件头），
+ * 所以制表符缩进的标记一律**不当围栏**。
  */
 function findFencedCodeRegions(text: string): CodeRegion[] {
   const regions: CodeRegion[] = [];
@@ -104,7 +110,7 @@ function findFencedCodeRegions(text: string): CodeRegion[] {
     const lineEnd = offset + line.length;
     offset = lineEnd + 1; // 跳过 '\n'
 
-    const fence = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(line);
+    const fence = /^ {0,3}(`{3,}|~{3,})/.exec(line);
     if (!fence) continue;
 
     if (!open) {
@@ -127,17 +133,61 @@ function findFencedCodeRegions(text: string): CodeRegion[] {
 }
 
 /**
+ * 该位置的反引号是否被反斜杠转义（`\``）。
+ *
+ * CommonMark：反斜杠转义的反引号是**字面量**，不是代码段分隔符。
+ */
+function isEscapedBacktick(text: string, index: number): boolean {
+  let backslashes = 0;
+  for (let i = index - 1; i >= 0 && text[i] === '\\'; i--) backslashes++;
+  return backslashes % 2 === 1;
+}
+
+/**
+ * 该反引号串是否**独占一行**（行首只有空白、行尾只有空白）。
+ *
+ * 独占一行的反引号串在 Markdown 里是**围栏标记**（``` / ~~~）的形态，不是
+ * 行内代码段——围栏是**块级**构造，它的配对由块级规则负责。
+ * 把它当行内分隔符参与配对，会跨块吞掉中间的正文（如制表符缩进的 ```，
+ * 它不是合法围栏、却被当成分隔符与后面的 ``` 配成一段）。
+ */
+function isStandaloneLineRun(text: string, start: number, end: number): boolean {
+  const lineStart = text.lastIndexOf('\n', start - 1) + 1;
+  const lineEndIndex = text.indexOf('\n', end);
+  const lineEnd = lineEndIndex === -1 ? text.length : lineEndIndex;
+  return (
+    text.slice(lineStart, start).trim() === ''
+    && text.slice(end, lineEnd).trim() === ''
+  );
+}
+
+/**
  * 找行内代码段（`…`）。
  *
  * 规则（CommonMark）：一段反引号串开、**等长**的反引号串闭；
  * 找不到等长闭合 ⇒ 不是代码段（这正是「不更激进」的关键：孤立的反引号
  * 不会把后半个消息吞成代码）。
+ *
+ * ⚠️ **围栏内的反引号不参与配对**（Sourcery 评审发现）：CommonMark 是
+ * **块结构先于行内解析**——围栏代码块里的反引号是**字面量**，不是分隔符。
+ * 若把它们也纳入配对，围栏内的一个反引号会和围栏外等长的一个配成一段，
+ * 把两者之间的正文（含真实提及）整段吞成代码 ⇒ 提及投影被漏掉。
+ * 例：`~~~` 围栏里一个反引号 + 围栏外一个反引号 + 中间的 `<@openid>`。
+ *
+ * ⚠️ **被转义的反引号同样不参与配对**（Sourcery 评审发现）：`\`` 是字面量。
+ * 若把它当分隔符，它会与后面等长的反引号配成一段，把中间的提及吞掉。
  */
-function findInlineCodeRegions(text: string): CodeRegion[] {
+function findInlineCodeRegions(text: string, fencedRegions: CodeRegion[]): CodeRegion[] {
   const runs: Array<{ start: number; end: number; length: number }> = [];
   const re = /`+/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
+    // 围栏内的 run（含围栏标记本身）跳过——见上方说明
+    if (fencedRegions.some((r) => m!.index >= r.start && m!.index < r.end)) continue;
+    // 被反斜杠转义的首反引号是字面量，不是分隔符
+    if (isEscapedBacktick(text, m.index)) continue;
+    // 独占一行的反引号串是围栏标记形态（块级构造），不参与行内配对
+    if (isStandaloneLineRun(text, m.index, m.index + m[0].length)) continue;
     runs.push({ start: m.index, end: m.index + m[0].length, length: m[0].length });
   }
 
@@ -179,7 +229,9 @@ export function readQQBotDisplayMentions(text: string): ChannelDisplayMention[] 
   if (!text || typeof text !== 'string') return [];
   if (!text.includes('<@')) return [];
 
-  const codeRegions = [...findFencedCodeRegions(text), ...findInlineCodeRegions(text)];
+  // 围栏先算：围栏内的反引号是字面量，不能参与行内代码配对
+  const fencedRegions = findFencedCodeRegions(text);
+  const codeRegions = [...fencedRegions, ...findInlineCodeRegions(text, fencedRegions)];
 
   const mentions: ChannelDisplayMention[] = [];
   const re = new RegExp(QQ_MENTION_PATTERN, 'g');

@@ -762,6 +762,33 @@ function normalizeInlineButtonsScope(raw: unknown): QQBotInlineButtonsScope | un
 }
 
 /**
+ * **无账号上下文**时的账号级作用域兜底。
+ *
+ * 钩子入参可能不带 accountId（框架在 CLI / 早期装配路径上就会缺）。
+ * 此时「猜一个账号」是猜测，而**账号级覆盖猜错 = 那个账号的开关被无声忽略**
+ * ⇒ 口径改为：看**所有显式声明了 inlineButtons 的账号**——
+ * - 没有账号声明 ⇒ 用通道级；
+ * - 声明一致 ⇒ 用它（覆盖通道级）；
+ * - 声明不一致 ⇒ 用通道级（没有账号上下文时，唯一有定义的答案是全局开关）。
+ *
+ * ⚠️ 这条路径**不能**走 `resolveDefaultQQBotAccountId`——它的「可运行」判定
+ * 会 `loadCredentialBackup` **同步读盘**（凭据只在账号启动时读一次，见根
+ * AGENTS.md § Security），而作用域解析在**每轮提示词装配 + 每次出站渲染**
+ * 都会走 ⇒ 必须无盘（Sourcery 评审发现）。
+ */
+function resolveUnscopedInlineButtonsScope(
+  qqbot: QQBotChannelConfig | undefined,
+): QQBotInlineButtonsScope | undefined {
+  const declared = new Set<QQBotInlineButtonsScope>();
+  for (const account of Object.values(qqbot?.accounts ?? {})) {
+    const scope = normalizeInlineButtonsScope(account?.capabilities?.inlineButtons);
+    if (scope) declared.add(scope);
+  }
+  if (declared.size === 1) return [...declared][0];
+  return undefined;
+}
+
+/**
  * 解析账号的内联按钮作用域。
  *
  * 判定源：**账号级配置**，回落到**通道级配置**，最后才是默认值——
@@ -770,6 +797,7 @@ function normalizeInlineButtonsScope(raw: unknown): QQBotInlineButtonsScope | un
  * - default 账号 → `channels.qqbot.capabilities.inlineButtons`
  * - 命名账号   → `channels.qqbot.accounts.<id>.capabilities.inlineButtons`
  *                 ?? `channels.qqbot.capabilities.inlineButtons`
+ * - 账号 id 缺省 → 见 `resolveUnscopedInlineButtonsScope`（无账号上下文的兜底）
  *
  * ⚠️ 「命名账号回落通道级」与框架的通用口径**同源**
  * （core `resolveChannelCapabilities`：`账号.capabilities ?? 通道.capabilities`）——
@@ -789,18 +817,45 @@ export function resolveQQBotInlineButtonsScope(
   // 绝不在这里抛错（抛错会让整轮 system prompt 装配失败）。
   const safeCfg = (cfg ?? {}) as OpenClawConfig;
   const qqbot = safeCfg.channels?.qqbot as QQBotChannelConfig | undefined;
-  const resolvedAccountId = accountId ?? resolveDefaultQQBotAccountId(safeCfg);
 
   // default 账号的配置就是通道顶层（见 resolveQQBotAccount），不重复读 accounts
-  const accountScope = resolvedAccountId === DEFAULT_ACCOUNT_ID
-    ? undefined
-    : qqbot?.accounts?.[resolvedAccountId]?.capabilities?.inlineButtons;
+  const accountScope = accountId
+    ? (accountId === DEFAULT_ACCOUNT_ID
+      ? undefined
+      : qqbot?.accounts?.[accountId]?.capabilities?.inlineButtons)
+    : resolveUnscopedInlineButtonsScope(qqbot);
 
   return (
     normalizeInlineButtonsScope(accountScope)
     ?? normalizeInlineButtonsScope(qqbot?.capabilities?.inlineButtons)
     ?? DEFAULT_QQBOT_INLINE_BUTTONS_SCOPE
   );
+}
+
+/**
+ * 归一化「白名单条目 / 目标 id」，供 allowlist 作用域比较。
+ *
+ * ⚠️ **必须大小写不敏感**（Sourcery 评审发现）：QQ openid 原生是大写十六进制，
+ * 而出站目标 `ctx.to` 可能派生自框架的 canonical session key
+ * （`normalizeSessionPeerId` 一律折叠为小写）⇒ 同一会话两侧大小写可能不同。
+ * 精确比较会让**已在白名单里的会话凭空丢掉按钮**。本仓库对群配置键早就是
+ * 大小写不敏感查找（见 `lookupGroupEntry`，2026-10-06 线上事故的修复）。
+ *
+ * ⚠️ **前缀形态也要归一**：白名单条目可能写成 `qqbot:group:<id>` /
+ * `group:<id>`，而 `parseTarget` 出来的 `targetId` 是**裸 id**。只剥
+ * **与目标 scope 一致**的前缀，避免跨 scope 误配。
+ *
+ * 注：这是**功能开关**的白名单，不是准入闸门——准入白名单
+ * （access-control 里的 `allowFrom` / `groupAllowFrom` 精确匹配）口径
+ * 故意不同，且不在本次改动范围。
+ */
+function normalizeInlineButtonsAllowKey(raw: string, scope: 'c2c' | 'group'): string {
+  const value = raw.trim();
+  const prefixed = /^(?:qqbot:)?(c2c|group):/i.exec(value);
+  if (prefixed && prefixed[1].toLowerCase() === scope) {
+    return value.slice(prefixed[0].length).toLowerCase();
+  }
+  return value.toLowerCase();
 }
 
 /**
@@ -812,7 +867,7 @@ export function resolveQQBotInlineButtonsScope(
  * - `group` —— 仅群
  * - `all` —— 一律允许
  * - `allowlist` —— 白名单会话：群 openid ∈ `groupAllowFrom`；私聊 openid ∈ `allowFrom`
- *   （`*` 通配视为命中）
+ *   （`*` 通配视为命中；比较前两侧都做归一，见 `normalizeInlineButtonsAllowKey`）
  *
  * @param scope 账号级作用域（`resolveQQBotInlineButtonsScope` 的结论）
  * @param to 出站目标（`qqbot:c2c:<openid>` / `qqbot:group:<groupOpenid>`）
@@ -836,5 +891,9 @@ export function isQQBotInlineButtonsEnabledForTarget(
     ? account.config?.groupAllowFrom ?? []
     : account.config?.allowFrom ?? [];
   if (allowList.includes('*')) return true;
-  return allowList.includes(target.targetId);
+  const targetScope = isGroup ? 'group' : 'c2c';
+  const targetKey = normalizeInlineButtonsAllowKey(target.targetId, targetScope);
+  return allowList.some(
+    (entry) => normalizeInlineButtonsAllowKey(entry, targetScope) === targetKey,
+  );
 }
