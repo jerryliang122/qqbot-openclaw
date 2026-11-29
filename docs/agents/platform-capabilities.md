@@ -76,6 +76,13 @@ QQ 跟 Telegram 的最大差异在**回复机制**:
 - 也支持 Webhook 模式(`transport: 'webhook'`)用于 HTTP 回调,见 `src/adapter/webhook.ts`。
 - 两种模式对中间件、事件监听、消息发送 API 是一致的;插件层的**消息处理行为无差异**——唯一例外是 webhook 模式专属的**准入跟踪**（op:0 detached 派发 + handleInboundMessage 在途登记，见 Key gotchas 的 issue #74 条目）：那是对「HTTP 请求级准入 vs 常驻连接级准入」这一宿主差异的补偿，不是行为分叉，websocket 路径完全不经过它。
 
+### 平台一级概念:队列与 steering 不是 QQ 能力,是宿主语义
+
+- **QQ 平台本身没有「steer / 插话 / 合并 turn」这类概念**——它是 openclaw 宿主的入站调度语义,任何通道都一样;QQ 侧只提供「消息来了」这个事实。
+- **本插件的群路径恒定请求宿主的 `queueModeOverride='collect'/'followup'`**(实测,2026-11-29)⇒ openclaw 11.12 的默认 `mode='steer'` + `allowCollaborativeSteering=true`（同会话内**他人**的消息默认能插进正在跑的 turn）**对 QQ 群路径不生效**——群里的每条消息都是**独立 turn**,「群里任务跑着发消息没反应」是预期语义(不丢消息),不是 QQ 的限制,也不是 bug。
+- **c2c 路径不传 override** ⇒ 落到宿主默认 `steer` ⇒ 跨用户协作 steering 在原则上可达(**本次未做端到端实测**);需要「他人消息绝不插进当前 turn」的用户配 `messages.queue.allowCollaborativeSteering: false`,或 `session.dmScope:'per-peer'` 按用户隔离会话。
+- 完整实测四问、证据链与复现步骤见 [`session-and-dispatch.md`](session-and-dispatch.md) §「11.x 队列与 steering 语义」。
+
 ### 与 Telegram 的能力映射(快速对照)
 
 | 能力 | Telegram | QQBot |

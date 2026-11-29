@@ -19,7 +19,7 @@ OpenClaw 通道插件：把 QQ Bot 官方 API 接入 OpenClaw framework（独立
 | 文件 | 覆盖范围 | 何时必读 |
 |---|---|---|
 | [docs/agents/sdk-compat.md](docs/agents/sdk-compat.md) | openclaw 版本盯版、plugin-sdk 子路径增删、ambient stub、守卫测试 | 动 `openclaw/plugin-sdk/*` 引用、升级钉版 |
-| [docs/agents/session-and-dispatch.md](docs/agents/session-and-dispatch.md) | canonical session key 文法、route 文法、10.5 指令/投递语义 | 动 session key 构造、路由回退、指令处理 |
+| [docs/agents/session-and-dispatch.md](docs/agents/session-and-dispatch.md) | canonical session key 文法、route 文法、**11.x 队列/steering 语义（实测）**、10.5 指令/投递历史 | 动 session key 构造、路由回退、**队列模式 / 指令准入** |
 | [docs/agents/ingress-custody.md](docs/agents/ingress-custody.md) | channelIngress admission evidence、spawn custody 契约、多参与者数组、群 busy 不变量 | 动 `src/dispatch/ingress-evidence.ts`、ctx-builder 的 channelIngress、合批参与者清单、群 busy 标记时序 |
 | [docs/agents/config-and-credentials.md](docs/agents/config-and-credentials.md) | 配置面、凭据读取、通道能力声明、manifest schema | 改 `src/types.ts` 配置类型、凭据路径、`capabilities` |
 | [docs/agents/outbound-and-quota.md](docs/agents/outbound-and-quota.md) | 被动/主动配额、msg_id 锚点、媒体投递、progress card | 动发送路径、配额扣减、媒体策略 |
@@ -169,7 +169,7 @@ Plugin exports include `qqbotPlugin`, `getBotForAccount`, `QQBotGateway`, `sendT
 - **canonical 过了不等于框架能反解出投递目标**——框架反解用 `parseSessionDeliveryRoute`，文法是 `<channel>[:<accountId>]:<peerKind>:<peerId>`，peer 段之后所有冒号分段都会被并进 peerId。兜底优先用框架原语 `runtime.channel.routing.buildAgentSessionKey`。
 - **群 key 不含 accountId**（框架自身就不按账号隔离群会话），插件兜底也不该塞。
 - **所有 c2c 用户默认共享 `agent:main:main` 一个 session**——要多用户隔离得让用户配 `session.dmScope: "per-peer"`。
-- **10.5 的 admission ticket 发生在 replyResolver 之前**——忙碌会话里非 abort 类指令要等活动 turn 结束才被解释，「群里任务跑着发指令没反应」是预期排队语义，不是丢消息。→ 实现见 [`src/dispatch/README.md`](src/dispatch/README.md)
+- **群消息恒定请求 `queueModeOverride='collect'/'followup'` ⇒ 11.x 的默认 `steer` 对本插件的群路径不生效**（2026-11-29 在 openclaw 2026.11.12 上实测）——上游 11.12 默认 `messages.queue.mode='steer'` + `allowCollaborativeSteering=true`（同会话内**他人**的消息默认能插进正在跑的 turn），但本插件对**每条群消息**都显式传 `replyOptions.queueModeOverride`（`coalesce.enabled=true`→`'collect'`，`false`→`'followup'`）⇒ core 侧 `resolvedQueue.mode !== 'steer'` ⇒ **steer 分支不可达**：「群里任务跑着发指令/发消息没反应」仍是预期语义（**独立 turn**，不丢消息），**但理由已不是 10.5 的 admission ticket 顺序**。**红线：不得删掉这个 override**——删掉即等于把 11.x 默认的协作 steering 交给群路径（他人消息将以**原发起人**的身份与权限插进活跃 turn）。**c2c 路径不传 override** ⇒ 落到 core 默认 steer（跨用户协作 steering 在原则上可达，**本次未做端到端实测**）；需要「他人消息绝不插进当前 turn」的用户配 `messages.queue.allowCollaborativeSteering: false`（或 `session.dmScope:'per-peer'` 从根上隔离会话）。→ 叙事、实测四问与未覆盖项见 [`docs/agents/session-and-dispatch.md`](docs/agents/session-and-dispatch.md) §「11.x 队列与 steering 语义」；实现见 [`src/dispatch/README.md`](src/dispatch/README.md)
 
 ### 入站 custody（channelIngress admission evidence，[详情](docs/agents/ingress-custody.md)）
 
@@ -190,6 +190,7 @@ Plugin exports include `qqbotPlugin`, `getBotForAccount`, `QQBotGateway`, `sendT
 - **room_event 的三处裁决必须同源**——门控（`src/middleware/policy-injector.ts`）、入站分类（`src/dispatch/`）、历史缓冲跳过三处共用 `resolveGroupRoomEventPolicy` 的一份结论，**三处各算各的必然出事**（门控放行 + 分类成 user_request = 刷屏；门控拦掉 + 分类成 room_event = 永远收不到消息）。
 - **群消息合并在插件侧做**——框架 collect 合批对「同群不同人」无效（分组键含 `senderId`，遇第一个不同 key 就 break）。**批次键按群不按人**。→ 实现见 [`src/features/README.md`](src/features/README.md)
 - **群聊入站是持久化队列（2026-11-16）**——群消息**先落盘再派发**（SQLite 队列 + lane 串行 + 租约续期 + 失败重投 + 幂等守卫），对齐 openclaw 2026.11.4 的 Telegram L1–L5。**排序权威是本地到达时刻**（不是平台 timestamp——QQ timestamp 是客户端发送时间，群成员设备时钟不一致 ⇒ 按它排就是排错）；**忙闲判据是 durable lane claim**（不是 dispatch promise 生命周期——框架把 turn defer 时 promise 就 resolve，旧口径会提前归零导致合批散架）。**红线：不得改回按平台 timestamp 排序、不得把 busy 判据换回 promise 生命周期、不得让群路径出现「绕过队列直接 dispatch」的快路径**（空闲群单条消息也走队列）。**合批窗口时长来源 = 框架 `resolveInboundDebounceMs(cfg,'qqbot')`**（默认 0 ⇒ 零延迟；用户旋钮直接生效）——**不得改回插件内硬编码常量、不得新增群专属配置键**。**单条批次（`kept.length===1 && dropped===0`）必须走「不合并」特判**——否则正文多出 `[消息 1/1]` 分节头、webBody 的 from 变成群 openid（内存路径有同条件特判，durable 路径必须对齐）。**日志里的群标识一律走 `shortId()`**（唯一事实源 `src/utils/redaction.ts`）——core drain 的内部日志内嵌 lane key（含群 openid）⇒ 桥接处须脱敏。**C2C 私聊零改动、配置面零变更、`strategy:'framework'` 保持 legacy**。→ 叙事见 [`docs/agents/durable-group-ingress.md`](docs/agents/durable-group-ingress.md)
+- **11.x 改的是 core 层 turn 归并语义，插件层合批不变量不变**（2026-11-29 实测）——插件层保证的仍是**到达序 / lane 串行 / 幂等 / 重投**；「这条消息会不会与上一轮合并成同一个 turn」由 core 的 mailbox + steering 规则决定——本插件用 `queueModeOverride` 把 steer 挡在门外（群 turn 恒为独立 turn），且 durable ingress 的 exclusive admission 让 core 的 collect 也不跨消息合并。**边界**：插件层的「lane 串行」**不等于**「每条消息一个 turn」——core 层的合并面插件看不见（c2c 路径就是例子：它不传 override）。→ 实测见 [`docs/agents/durable-group-ingress.md`](docs/agents/durable-group-ingress.md) §「两层关系」
 
 ### 交互面（[详情](docs/agents/interaction.md)）
 
