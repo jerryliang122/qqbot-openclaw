@@ -21,6 +21,7 @@
  */
 
 import assert from 'node:assert';
+import fs from 'node:fs';
 import { qqbotMessageAdapter } from '../src/message-adapter.js';
 import { qqbotAgentPromptAdapter } from '../src/agent-prompt-adapter.js';
 import {
@@ -270,9 +271,23 @@ async function main() {
   await test('messageToolHints 说明 QQ 只落地 4 种 action（不含 callback）', () => {
     const hints = qqbotAgentPromptAdapter.messageToolHints({ cfg: undefined, accountId: null });
     const joined = hints.join('\n');
-    for (const supported of ['url', 'command', 'approval', 'question']) {
-      assert.ok(joined.includes(supported), `指导里应说明 ${supported} 可落地`);
-    }
+
+    // ⚠️ 断言**可落地清单本身**，不是「某处出现过这个词」——只查子串的话，
+    // 一条「url 的地址必须是 https」这样的**约束**也能让 url 的检查通过，
+    // 而模型其实没被告知 url 可用（Sourcery 评审发现）。
+    const listMatch = /能落地\s*4\s*种按钮 action：(.+?)[；。]/.exec(joined);
+    assert.ok(listMatch, '指导里必须有一份显式的「可落地 action」清单');
+    const listed = listMatch[1]
+      .split('、')
+      .map((segment) => /^\s*([a-z][a-z-]*)/.exec(segment)?.[1])
+      .filter((name): name is string => Boolean(name));
+    assert.strictEqual(listed.length, 4, `清单应恰好 4 项，实际 ${JSON.stringify(listed)}`);
+    assert.deepStrictEqual(
+      [...listed].sort(),
+      ['approval', 'command', 'question', 'url'],
+      '可落地清单必须恰好是 url / command / approval / question',
+    );
+
     assert.ok(
       joined.includes('callback') && joined.includes('不可用'),
       '指导里必须写明 callback 不可用——否则模型仍会生成点了没反应的按钮',
@@ -381,6 +396,127 @@ async function main() {
       false,
       '群白名单未命中',
     );
+  });
+
+  await test('allowlist 比较前归一化：大小写 + 前缀形态', () => {
+    // QQ openid 原生大写，而出站目标可能派生自框架 session key（小写）；
+    // 白名单条目也可能写成 `qqbot:group:<id>` ⇒ 比较前两侧都要归一，
+    // 否则**已在白名单里的会话会凭空丢掉按钮**。
+    const account = {
+      config: {
+        allowFrom: ['ABCDEF0123456789ABCDEF0123456789'],
+        groupAllowFrom: ['qqbot:group:FAAB4EEF00000000FAAB4EEF00000000'],
+      },
+    };
+    assert.strictEqual(
+      isQQBotInlineButtonsEnabledForTarget(
+        'allowlist',
+        'qqbot:c2c:abcdef0123456789abcdef0123456789',
+        account,
+      ),
+      true,
+      'openid 大小写不同仍应命中白名单',
+    );
+    assert.strictEqual(
+      isQQBotInlineButtonsEnabledForTarget(
+        'allowlist',
+        'qqbot:group:faab4eef00000000faab4eef00000000',
+        account,
+      ),
+      true,
+      '白名单条目带 qqbot:group: 前缀、目标为小写，仍应命中',
+    );
+    assert.strictEqual(
+      isQQBotInlineButtonsEnabledForTarget(
+        'allowlist',
+        'qqbot:group:00000000000000000000000000000000',
+        account,
+      ),
+      false,
+      '归一化后仍不匹配 ⇒ 未命中',
+    );
+  });
+
+  await test('无账号上下文时的作用域兜底（不猜账号）', () => {
+    // 钩子入参可能不带 accountId（框架在 CLI / 早期装配路径上就会缺）。
+    // 此时「猜一个账号」= 那个账号的开关可能被无声忽略 ⇒ 口径是
+    // 「所有显式声明了 inlineButtons 的账号」：一致 ⇒ 用它；不一致 ⇒ 用通道级。
+    const single = {
+      channels: {
+        qqbot: {
+          capabilities: { inlineButtons: 'group' },
+          accounts: { main: { capabilities: { inlineButtons: 'off' } } },
+        },
+      },
+    };
+    assert.strictEqual(
+      resolveQQBotInlineButtonsScope(single as never, undefined),
+      'off',
+      '只有一个账号声明过 ⇒ 采用它的值（覆盖通道级）',
+    );
+
+    const conflicting = {
+      channels: {
+        qqbot: {
+          capabilities: { inlineButtons: 'group' },
+          accounts: {
+            main: { capabilities: { inlineButtons: 'off' } },
+            other: { capabilities: { inlineButtons: 'dm' } },
+          },
+        },
+      },
+    };
+    assert.strictEqual(
+      resolveQQBotInlineButtonsScope(conflicting as never, undefined),
+      'group',
+      '多个账号声明不一致 ⇒ 用通道级（没有账号上下文时唯一有定义的答案）',
+    );
+
+    const none = {
+      channels: { qqbot: { capabilities: { inlineButtons: 'group' }, accounts: { main: {} } } },
+    };
+    assert.strictEqual(
+      resolveQQBotInlineButtonsScope(none as never, null),
+      'group',
+      '没有账号声明 ⇒ 用通道级',
+    );
+  });
+
+  await test('作用域解析不读盘（账号 id 缺省时也不碰凭据备份）', () => {
+    // ⚠️ 凭据只在**账号启动时读一次**（根 AGENTS.md § Security）；作用域解析
+    // 在每轮提示词装配 + 每次出站渲染都会走 ⇒ 必须无盘，否则同步读盘会阻塞
+    // 事件循环（Sourcery 评审发现）。
+    const fsAny = fs as unknown as Record<string, unknown>;
+    const originalExistsSync = fsAny.existsSync;
+    const originalReadFileSync = fsAny.readFileSync;
+    let diskCalls = 0;
+    fsAny.existsSync = (...args: unknown[]) => {
+      diskCalls++;
+      return (originalExistsSync as (...a: unknown[]) => boolean)(...args);
+    };
+    fsAny.readFileSync = (...args: unknown[]) => {
+      diskCalls++;
+      return (originalReadFileSync as (...a: unknown[]) => string)(...args);
+    };
+    try {
+      resolveQQBotInlineButtonsScope(
+        {
+          channels: {
+            qqbot: {
+              // ⚠️ 必须带 appId：否则旧路径（resolveDefaultQQBotAccountId）
+              // 在「无可运行账号」分支上根本不会碰盘，这条守卫就成了空跑。
+              appId: '1234567890',
+              accounts: { main: { capabilities: { inlineButtons: 'off' } } },
+            },
+          },
+        } as never,
+        undefined,
+      );
+    } finally {
+      fsAny.existsSync = originalExistsSync;
+      fsAny.readFileSync = originalReadFileSync;
+    }
+    assert.strictEqual(diskCalls, 0, '作用域解析不得读盘');
   });
 
   await test('提示词侧与出站渲染侧共用同一份作用域结论', () => {

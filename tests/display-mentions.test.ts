@@ -118,7 +118,11 @@ async function main() {
 
   await test('fallbackLabel 必须是源文本里已有的字符串', () => {
     const text = `你好 <@!${OPENID_A}>`;
-    for (const mention of readQQBotDisplayMentions(text)) {
+    const mentions = readQQBotDisplayMentions(text);
+    // ⚠️ 先断言样例**确实解析出了提及**——否则下面的循环跑 0 次、断言空过
+    // （Sourcery 评审发现）。
+    assert.strictEqual(mentions.length, 1, '样例必须解析出 1 个提及，否则断言会空过');
+    for (const mention of mentions) {
       assert.ok(mention.fallbackLabel, '应给出 fallbackLabel');
       assert.ok(
         text.includes(mention.fallbackLabel!),
@@ -160,6 +164,43 @@ async function main() {
     const text = '前面有个 ` 符号 <@!0123456789abcdef0123456789abcdef>';
     const mentions = readQQBotDisplayMentions(text);
     assert.strictEqual(mentions.length, 1, '孤立反引号不应把后半个消息吞成代码');
+  });
+
+  await test('围栏内的反引号不与围栏外的配对（不得跨围栏吞掉真实提及）', () => {
+    // CommonMark：块结构先于行内解析——围栏里的反引号是**字面量**，不是分隔符。
+    // 若把它纳入行内配对，围栏内的一个反引号会与围栏外等长的那个配成一段，
+    // 把两者之间的正文（含真实提及）整段吞成代码 ⇒ 提及投影被漏掉。
+    const text = [
+      '~~~',
+      '代码里的 ` 反引号',
+      '~~~',
+      `<@!${OPENID_A}> 中间的提及`,
+      '尾巴上的 ` 反引号',
+    ].join('\n');
+    const mentions = readQQBotDisplayMentions(text);
+    assert.strictEqual(mentions.length, 1, '跨围栏的配对不应把围栏外的提及吞掉');
+    assert.strictEqual(mentions[0].senderId, OPENID_A);
+  });
+
+  await test('制表符缩进的 ``` 不是围栏（CommonMark：tab = 4 列 ⇒ 缩进代码块）', () => {
+    // 把它当围栏 ⇒ 围栏之后到下一个 ``` 之间的正文被整段排除 ⇒ 真丢引用。
+    const text = [
+      '\t```js',
+      `<@!${OPENID_A}> 在正文里`,
+      '```',
+    ].join('\n');
+    const mentions = readQQBotDisplayMentions(text);
+    assert.strictEqual(mentions.length, 1, '制表符缩进的标记不得把正文里的提及吞掉');
+    assert.strictEqual(mentions[0].senderId, OPENID_A);
+  });
+
+  await test('被转义的反引号不是代码段分隔符', () => {
+    // `\`` 是字面量；若把它当分隔符，它会与后面等长的反引号配成一段，
+    // 把中间的提及吞掉。
+    const text = '前面有个 \\` 符号 <@!' + OPENID_A + '> 中间的提及 尾巴 \\`';
+    const mentions = readQQBotDisplayMentions(text);
+    assert.strictEqual(mentions.length, 1, '转义的反引号不得吞掉中间的提及');
+    assert.strictEqual(mentions[0].senderId, OPENID_A);
   });
 
   await test('空输入 / 无提及文本返回空数组', () => {

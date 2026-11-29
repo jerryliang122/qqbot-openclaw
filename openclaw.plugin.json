@@ -507,7 +507,7 @@
               "inlineButtons": {
                 "type": "string",
                 "enum": ["off", "dm", "group", "all", "allowlist"],
-                "description": "内联按钮作用域：off=完全关闭 | dm=仅私聊 | group=仅群 | all=全部 | allowlist=仅白名单会话（默认 all）。"
+                "description": "内联按钮作用域：off=完全关闭 | dm=仅私聊 | group=仅群 | all=全部 | allowlist=仅白名单会话（默认 all）。作用域管的是「模型可用的按钮能力」（模型自发的内联按钮），不影响 ask_user 问题卡与审批卡（框架驱动的结构化交互）。"
               }
             }
           },
@@ -993,7 +993,7 @@
                     "inlineButtons": {
                       "type": "string",
                       "enum": ["off", "dm", "group", "all", "allowlist"],
-                      "description": "内联按钮作用域：off=完全关闭 | dm=仅私聊 | group=仅群 | all=全部 | allowlist=仅白名单会话（默认 all）。"
+                      "description": "内联按钮作用域：off=完全关闭 | dm=仅私聊 | group=仅群 | all=全部 | allowlist=仅白名单会话（默认 all）。作用域管的是「模型可用的按钮能力」（模型自发的内联按钮），不影响 ask_user 问题卡与审批卡（框架驱动的结构化交互）。"
                     }
                   }
                 },
@@ -1111,7 +1111,7 @@
         },
         "capabilities.inlineButtons": {
           "label": "QQ Bot 内联按钮作用域",
-          "help": "控制模型可用的按钮能力：off=完全关闭（不声明能力、不给按钮指导、出站不渲染按钮）| dm=仅私聊 | group=仅群 | all=全部 | allowlist=仅白名单会话（默认 all）。账号级配置覆盖通道级。"
+          "help": "控制模型可用的按钮能力：off=完全关闭（不声明能力、不给按钮指导、出站不渲染按钮）| dm=仅私聊 | group=仅群 | all=全部 | allowlist=仅白名单会话（默认 all）。账号级配置覆盖通道级。只管模型自发的内联按钮，不影响 ask_user 问题卡与审批卡。"
         }
       },
       "label": "QQ Bot",
