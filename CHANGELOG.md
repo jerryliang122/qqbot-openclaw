@@ -8,15 +8,15 @@
 
 ---
 
-## [未发布]
+## [7.0.0] - 2026-11-29
 
-> 本节汇总已合入 `main`、尚未打 tag 发版的条目。发版时由主人确认版本号与 tag。
+v7.0.0 = **openclaw 地板抬到 `2026.11.12`（运行要求变更，Breaking）** + 内联按钮指导自供 / `capabilities.inlineButtons` 作用域开关 / `mentions.readDisplayMentions`（PR #126）+ 11.x 队列 / steering 语义文档同步（PR #128）。**升级前先把 openclaw 升到 `>=2026.11.12`，并按下方提示跑一次 `openclaw doctor --fix`**。
 
 ### 变更
 
 - **抬 SDK 地板：openclaw `2026.10.5` → `2026.11.12`**（issue #122）。`peerDependencies.openclaw` → `>=2026.11.12`，`devDependencies.openclaw` → 精确钉版 `2026.11.12`（**两者恒等**——钉版必须恒等于 peer 承诺的最低版本，两者脱钩就测不出「误用旧版没有的 API」，虚假承诺只在用户运行时炸）。
   - ⚠️ **运行要求变更（Breaking）**：装本版插件**必须先把 openclaw 升到 `>=2026.11.12`**。peer 是硬性下限，低于它的 openclaw 装不上（或装上后行为未定义）。配置格式零变更，`channels.qqbot` 配置无需改动。
-  - **本版只抬地板，零功能改动**：审批 `*Async` 迁移见 #104；`customInlineButtonHint` / `readDisplayMentions` 落地见 #123；11.x 队列/steering 语义文档改写见 #124。
+  - **这条只抬地板、零功能改动**：审批 `*Async` 迁移见 #104（不在本版）；`customInlineButtonHint` / `readDisplayMentions` 的落地见本版下方「新增」（#123 / PR #126）；11.x 队列/steering 语义文档改写见本版下方「文档」（#124 / PR #128）。
   - **盯版结论（子路径增删全量 / 契约新增字段表 / ambient stub 现状 / 实测记录）见 [`docs/agents/sdk-compat.md`](docs/agents/sdk-compat.md) 的「2026.11.12 盯版结论」小节**。要点：`plugin-sdk` 子路径 344 → 369（+26 / −1），**唯一删除的 `heartbeat-runtime` 本插件零引用**；我们引用的 29 个子路径全部仍在；26 个新子路径里**只有 3 个是公开契约**（`runtime-profile` / `json-schema-validator` / `cron-tool-defaults`），其余标注为私有 runtime，**外部插件不得引用**。
   - **实测**：`npm run typecheck` / `npm run lint:runtime` / `npm run build` 全绿；`tests/sdk-surface.test.ts` 43/43 全绿（含钉版一致性 = 2026.11.12）；`require('./dist/index.cjs')` 零 warning。
   - ⚠️ **升级窗口的状态库迁移提示**（用户侧一次性动作，**非插件缺陷**）：11.12 把 openclaw 状态库 schema content version 从 `20` 提到 `40`，且**旧库里存在 client credential 时拒绝自动迁移**（上游报 `Client credentials require backed-up migration custody; stop the app and run openclaw doctor --fix.`）。此时本插件的持久化群入站队列（走框架 `runtime.state.openChannelIngressQueue`）打不开，插件**自动降级为内存合批路径**并打 warn——正常运行时消息照常派发，但 ⚠️ **降级期间不再有「进程重启不丢」的保证**：内存合批的待发批次挂在进程内存上（`src/features/group-merge.ts` 的 `debouncers` map），**进程重启会丢掉尚未 flush 的批次**（这正是持久化队列要修的三个缺陷之一，见 `docs/agents/durable-group-ingress.md` §1）；到达序与幂等保证也同时消失。**建议升级后先停机跑一次 `openclaw doctor --fix` 完成带备份的迁移**，再依赖持久化群入站。
@@ -25,6 +25,13 @@
     - `tests/fallback-route-key.test.ts` 的地板一致性用例**改为从 `package.json` 读钉版**（原先写死版本号，抬地板漏改就是一个与插件无关的纯环境性红）；与 `tests/sdk-surface.test.ts` 的「钉版一致性」互补——那条查「声明的钉版 == peer 最低版本」，这条查「**装进 node_modules 的**就是声明的那个版本」。
   - **附带确认（无代码改动）**：11.12 的官方 `findGraphemeChunkEnd` 与 10.5 基线在 `tests/chunker-grapheme.test.ts` 的 20 条差分用例上**逐例一致** ⇒ 本地 `Intl.Segmenter` 回退实现仍与官方对齐，无需改动。
   - **`ask_user` 的 `questionInputMode` 多了一道编译期信号**（无行为变更）：11.12 的框架类型 `ChannelAgentPromptAdapter` 自带 `questionInputMode?: "buttons"`，把值**写错**（如 `'native'`）现在会直接 typecheck 报错。⚠️ 但**删掉整行仍然编译通过**（字段可选）——issue #113 的红线「删掉这一行没有任何编译 / 运行期信号」**原样成立**，本地独立断言**不可撤**。
+
+### 新增
+
+- **内联按钮指导自供 + `capabilities.inlineButtons` 作用域开关 + `mentions.readDisplayMentions`**（issue #123 / PR #126）。
+  - **按钮指导自供（`agentPrompt.customInlineButtonHint` + `messageToolHints`）**：openclaw 2026.11.12 起 core 看到 `customInlineButtonHint: true` 就**省略**它的通用按钮指导（通用 callback 示例 + 能力配置提示），改读本频道的 `messageToolHints`。QQ 当前**无法承载 callback 型按钮**——**插件侧未接「按钮点击回流到会话」通道，不是平台限制**（补通道见 issue #127）——通用示例每轮都在误导模型。自供指导按实际能力矩阵写：可落地 `url` / `command` / `approval` / `question` 四种 action，`callback` / `web-app` / `model-picker` 不可用（框架丢弃控件、保留文本），并写明「按钮是锦上添花、不是依赖项」。**两者必须成对存在**（只置前者不实现后者 = 比现状更差；账号关闭按钮时 `messageToolHints` 必须返回 `[]`），配对守卫见 `tests/message-adapter-capabilities.test.ts`。
+  - **`capabilities.inlineButtons` 作用域开关**：配置面 `channels.qqbot.capabilities.inlineButtons` 与 `channels.qqbot.accounts.<id>.capabilities.inlineButtons`（**账号级覆盖通道级**），取值 `off | dm | group | all | allowlist`，**默认 `all`**（与此前「按钮恒可用」的行为一致，零行为回归）。此前 manifest 的 uiHints 已宣传该键、schema 里却没有（`additionalProperties: false` 会直接拒收用户配置）——现已补齐（顶层 + `accounts.<id>` 两处逐字一致）。提示词侧（`messageToolCapabilities` / `messageToolHints`）与出站侧（`resolvePresentationCapabilities` / `renderPresentation`）共用 `resolveQQBotInlineButtonsScope` 一份结论：`off` ⇒ 不向模型声明能力、不给指导、框架把按钮块降级为纯文本；`dm` / `group` / `allowlist` ⇒ 出站侧按投递目标收窄，不允许时**丢弃控件、保留正文**（`allowlist` = 群 openid ∈ `groupAllowFrom` / 私聊 openid ∈ `allowFrom`，`*` 通配命中）。作用域只管**模型自发的内联按钮**——ask_user 问题卡与审批卡由插件自发自送（`src/dispatch/dispatch.ts` 的 deliverHandler / `src/features/approval-capability.ts`），不经这条出站路径，不受影响。刻意**不**默认 `allowlist`：pairing 用户的 openid 只在框架 pairing store 里、不在白名单里，默认取它会让已配对用户的按钮静默消失。
+  - **`mentions.readDisplayMentions`（读取期展示投影）**：把归档文本里的 QQ 原生 `<@openid>` / `<@!openid>` 解析成有序、互不重叠的 UTF-16 区间 + canonical `senderId`（`src/features/display-mentions.ts`），core 在**读的时候**把区间替换成 `@显示名`；Markdown 代码区（围栏 / 行内代码）里的引用保持字面。**边界**：不改路由 / 授权 / 模型文本、不产生提及通知；与 `stripMentions`（入站清洗，加工的是模型看到的文本）是两个钩子、职责不同。
 
 ### 文档
 
