@@ -89,22 +89,31 @@ const shouldSteer = !M && ye && !l && resolvedQueue.mode === 'steer';
 |---|---|---|
 | **Q1** 群里有 turn 在跑时，**另一个成员**发消息 ⇒ steer 进活跃 turn 还是排成独立 turn？ | **排成独立 turn（不 steer）** | ①群消息恒带 `queueModeOverride='collect'`（实测）；②core 的 `shouldSteer` 要求 `resolvedQueue.mode==='steer'`（11.12 产物原文）；③durable ingress 的 exclusive admission ⇒ collect 不与其它消息合并 |
 | **Q2** 同 turn 内**同一成员**发消息 ⇒ steer 还是排队？ | **同 Q1：独立 turn（不 steer）** | 同上；插件侧同群同人的消息走**同一条 lane**（lane 按群不按人），不会因为发件人相同而获得 steer 待遇 |
+
+⚠️ **「独立 turn」不是「逐条消息一一对应」，有三条限定**：
+
+1. **abort 类命令不排队**：只有**非 abort 类**的消息/命令会排队等独立 turn。`/stop` 等控制命令是**旁路项**（`isBypassGroupItem`，`src/features/group-merge.ts`）⇒ 不参与合批、**不排队**，走框架 dispatch 层的 fast-abort **立即**处理（历史实测：忙碌会话下 `/stop` 秒级中止活动 turn）。所以「群里任务跑着发消息没反应」不适用于 `/stop`。
+2. **插件侧被合批的多条消息共享同一个 turn**：合批是**插件侧**行为（`src/features/ingress-batcher.ts` 的 `dispatchClaimedGroupEvent` 一次 `dispatchToOpenClaw` 派发整批）⇒ 同批的多条消息在 core 侧是**一个** turn，不是多个独立 turn。详见 [`durable-group-ingress.md`](durable-group-ingress.md)。
+3. **core 队列有上限，溢出会被摘要**：11.12 默认 `cap:20` + `drop:'summarize'` ⇒ 同一会话排队超过 20 条时，**最旧的条目被摘要汇总**（每个被摘要的条目保留自己的发送者与会话上下文），不是逐条独立处理 ⇒ 「每条消息都有独立回应」这个保证在队列溢出时不成立。
 | **Q3** 插件层持久化队列的**到达序**是否仍成立（第二条是否被塞进第一轮）？ | **成立**——第二条不会被塞进第一轮 | 插件层：lane 按群不按人 + 排序权威 = 本地到达时刻 `receivedAtMs` + lane 串行（守卫 `tests/ingress-queue.test.ts`、`tests/ingress-batch.test.ts`）；core 层：即便第二条已 dispatch，mode=`collect` + exclusive admission ⇒ core 不与上一轮合并成同一 turn |
 | **Q4** `messages.queue.allowCollaborativeSteering:false` 下行为是否回到「安静排队」？ | **对 QQ 群路径无行为差异**（本来就不 steer） | 该开关只在 **steer 尝试**里被读（`docs/concepts/queue-steering.md` §Scope）；群路径 mode≠steer ⇒ 开关不可达。它只影响 **mode=steer** 的路径——本插件的 **c2c**（不传 override ⇒ 落到 core 默认 steer） |
 
 ### 未覆盖项与边界（必须一起读）
 
 - **c2c 的跨用户协作 steering 本次没有端到端实测**。c2c 不传 override ⇒ 落到 core 默认 `mode='steer'`；而**所有 c2c 用户默认共享 `agent:main:main` 一个 session** ⇒ 原则上**用户 B 的私聊消息可以插进用户 A 正在跑的 turn**（执行身份与权限仍属 A，B 只是作者）。插件的 c2c lifecycle 是 `exclusive` 准入 + `abortSignal`（新消息中止旧 turn 的插嘴语义），但**这与 core 的 steer 路径谁先落地，本次未在真实 QQ + 真实模型上验证**。
-  - 需要绝对隔离的用户：**配 `session.dmScope:'per-peer'`**（按用户隔离会话，从根上断掉共享 session），或 **`messages.queue.allowCollaborativeSteering:false`**（他人的消息安静排队成独立 turn）。
+  - 需要绝对隔离的用户：**配 `session.dmScope:'per-peer'`**（按用户隔离会话，从根上断掉共享 session）。
+  - 退而求其次才用 **`messages.queue.allowCollaborativeSteering:false`**——它**只阻止协作式 steering，不改变会话隔离**：c2c 默认共享 `agent:main:main` 一个 session ⇒ **A 的对话上下文对 B 仍然可见**（B 的 turn 读的是同一份共享历史）。它保证的是「B 的消息不会插进 A 正在跑的 turn」，**不是**「B 看不到 A 说过什么」。
+  - ⚠️ 且该开关有前提：若同时配了 **`messages.queue.collaborativeSteeringFallback:'reject'`**，他人的消息会被**直接拒收**（不是安静排队成独立 turn）⇒ 发送方收不到任何回复、只收到一条拒收提示 ⇒ **该组合下不要用这个出口**；要「安静排队」就得让 fallback 保持可排队（默认）。
 - **本次不是端到端实测**：证据是**契约级 + 决策链级**（真实插件代码产出的 `replyOptions` + 已安装 11.12 产物里真实的队列解析/steer 门函数）。**真实 QQ 群的四问端到端复现步骤**（需 QQ 凭据 + 真实模型 + 两名群成员）见下。
 
 ### 端到端复现步骤（供主人在真实环境确认）
 
 1. openclaw 升到 `>=2026.11.12`，装本插件；`messages.queue` 显式配成 `mode:'steer'` + `allowCollaborativeSteering:true`（= 11.12 默认）。
-2. 群 A 里 @ bot 提一个耗时任务，让 turn 跑起来。
-3. 群成员 B 发言 ⇒ 预期：**不插入当前 turn**，等当前 turn 结束后作为**独立 turn** 处理（B 的发言被单独回应）。
+2. 群 A 里 @ bot 提一个耗时任务，让 turn 跑起来（该群保持默认的 `user_request` 模式；**不要用 room_event 群**——那里未 @ 的消息只作被动上下文，不会被单独回应）。
+3. 群成员 B **明确 @ bot** 发一条消息 ⇒ 预期：**不插入当前 turn**，等当前 turn 结束后作为**独立 turn** 处理（B 的发言被单独回应）。
+   - ⚠️ B **必须 @ bot**：默认 `requireMention=true`，未 @ 的消息在**提及门控**处就被拦下，压根进不了队列 ⇒ 不 @ 就测不出排队语义。
 4. 再加 `messages.queue.allowCollaborativeSteering:false` 复跑 ⇒ 预期：**群路径行为不变**（证明群路径与该开关无关）。
-5. 私聊场景：A 的长任务运行中，B 私聊 bot ⇒ **本次未验证**——观察 B 是否插进 A 的 turn；若插进去且需要隔离，按上面的 `dmScope` / `allowCollaborativeSteering` 处置。
+5. 私聊场景：A 的长任务运行中，B 私聊 bot ⇒ **本次未验证**——观察 B 是否插进 A 的 turn；若插进去且需要隔离，按上面的 `dmScope`（隔离会话，**首选**）/ `allowCollaborativeSteering`（仅阻止插话，**不隔离历史**）处置。
 
 ### 证据位置（钉版 2026.11.12 固定；core 侧 chunk 文件名随版本变）
 

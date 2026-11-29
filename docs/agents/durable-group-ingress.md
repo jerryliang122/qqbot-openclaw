@@ -155,13 +155,12 @@ drain 循环每小时调一次 `queue.prune`，保留策略**取框架默认** `
 ### 实测结论（openclaw 2026.11.12，2026-11-29）
 
 1. **插件层不变量全部不变**：排序权威 = 本地 `receivedAtMs`；lane 按群不按人；lane 串行；批次指纹幂等。守卫：`tests/ingress-queue.test.ts`、`tests/ingress-batch.test.ts`。
-2. **core 层不合并我们的群消息**——两条**互相独立**的原因：
-   - **模式**：群消息恒定带 `replyOptions.queueModeOverride='collect'`（`coalesce.enabled=false` 时 `'followup'`）⇒ core 侧 `resolvedQueue.mode !== 'steer'` ⇒ **steer 分支不可达**（core 产物原文：`queueModeOverride → inlineMode → resolveQueueSettings → updateSessionControllerSourcePolicy`，且 `shouldSteer` 要求 `resolvedQueue.mode==='steer'`）。
-   - **准入身份**：durable ingress 的 lifecycle 经 core 的 `bindIngressLifecycleToReplyOptions` 映射为 `admission:'exclusive'` ⇒ core 的 collect **不跨消息合并**（上游 `docs/concepts/queue.md` §Queue modes：durable ingress 通道的 collect 等价 followup）。
-3. ⇒ **「第二条消息会不会被塞进第一轮」的答案：不会**——它在插件层是独立的 lane 行（按到达序出队），在 core 层是独立的 turn。
+2. **一个插件批次 = 一个 turn**（本模块特有的事实）：`dispatchClaimedGroupEvent` 把领到的多行**装配成一条**正文、**只调一次** `dispatchToOpenClaw` ⇒ **同批的多条消息在 core 侧是同一个 turn**，不是「每条一个 turn」。所以「第二条消息不会被塞进第一轮」的正确表述是：**它不会被塞进上一批**，但它可能与后续几条**合并成同一批、共用一个 turn**。
+3. **core 层不把我们的两条消息合成一个 turn**——因为本插件的入站 lifecycle 是 `admission:'exclusive'`（durable ingress 路径经 core 的 `bindIngressLifecycleToReplyOptions` 映射；`strategy:'framework'` 路径由插件自带 exclusive）⇒ core 的 `collect` **不跨消息合并**（上游 `docs/concepts/queue.md` §Queue modes：durable ingress 通道的 collect 等价 followup）。
+4. ⇒ 队列模式与 steering 的完整叙事（override 怎么落到 session controller、为什么 steer 不可达、`cap`/`drop` 溢出行为、c2c 边界）见 [`session-and-dispatch.md`](session-and-dispatch.md) §「11.x 队列与 steering 语义」——**本节不重复**。
 
 ### 边界（别把两层混成一层）
 
-- 插件层的「lane 串行」**只保证插件层的处理顺序**，**不保证「每条消息一个 turn」**——后者取决于 core 的模式与准入身份。本插件的群路径恰好两者都满足（override + exclusive），但这是**两个独立机制**共同的结果：任何一个被改掉（删 override / 准入身份从 exclusive 变成 cancel-only），core 层的合并面就会打开。
-- **c2c 是反例**：c2c 不走本模块（零改动），也**不传** `queueModeOverride` ⇒ 落到 core 默认 `mode='steer'` ⇒ core 层的合并面是打开的（跨用户协作 steering 原则上可达——**本次未做端到端实测**，见 [`session-and-dispatch.md`](session-and-dispatch.md) §「未覆盖项与边界」）。
-- ⚠ **红线**：不得因为「上游默认改成 steer 了」就删掉群路径的 `queueModeOverride`——那等于把 11.x 默认的协作 steering 接管群路径（他人消息将以**原发起人**的身份与已准备权限插进活跃 turn）。
+- 插件层的「lane 串行」**只保证插件层的处理顺序**，**不保证「每条消息一个 turn」**——后者取决于 core 的模式与准入身份，也取决于**插件有没有把它合批**（见上 §2）。本插件的群路径恰好三者都成立（override + exclusive + 插件侧合批语义），但这是**三个独立机制**共同的结果。
+- **c2c 是反例**：c2c 不走本模块（零改动），也不传 `queueModeOverride` ⇒ 落到 core 默认模式（详见 [`session-and-dispatch.md`](session-and-dispatch.md) §「未覆盖项与边界」）。
+- ⚠ **红线**：不得因为「上游默认改了」就删掉群路径的 `queueModeOverride`（理由见 [`session-and-dispatch.md`](session-and-dispatch.md)）。
