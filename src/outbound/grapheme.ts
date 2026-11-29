@@ -18,7 +18,7 @@
  *
  * - 该子路径在 openclaw 发布包里**没有 .d.ts** → 类型靠本仓库的 ambient stub
  * - 仍保留能力探测 + 本地等价回退：子路径被上游移除时插件照常加载、照常分块
- *   （地板已抬至 2026.10.5，但守住"加载期不炸"这条底线仍有价值）
+ *   （地板已抬至 2026.11.12，但守住"加载期不炸"这条底线仍有价值）
  *
  * 故：优先用官方原语，取不到时回退到本地的 `Intl.Segmenter` 等价实现
  * （语义与官方一致：优先期望断点，吸附到字形簇边界，必要时代理对安全兜底）。
@@ -46,7 +46,7 @@ let cachedResolver: FindGraphemeChunkEnd | null | undefined;
 /**
  * 解析字形簇切点函数
  *
- * - 命中 openclaw ≥ 2026.10.5 → 用官方 `text-grapheme`
+ * - 命中 openclaw ≥ 2026.11.12 → 用官方 `text-grapheme`
  * - 未命中 → 本地 `Intl.Segmenter` 等价实现
  *
  * 探测失败（子路径不存在 / 抛错）一律静默回退，绝不让分块路径因可选能力失败。
@@ -88,6 +88,10 @@ function getSegmenter(): Intl.Segmenter | null {
  * 逐行对齐 openclaw 2026.10.5 的 `dist/grapheme-*.mjs`（含 `avoidTrailingHighSurrogateBreak`
  * 的「end+1 兜底」——缺了它，文本以 emoji 开头且预算很小时会**零进展**，
  * 分块循环卡死、消息原样超限被平台拒收）。
+ *
+ * 2026-11-29 在地板 2026.11.12 上复核：官方 `findGraphemeChunkEnd` 与 10.5 基线
+ * 在 `tests/chunker-grapheme.test.ts` 的 20 条差分用例上**逐例一致** ⇒ 本实现
+ * 仍与当前地板的官方实现对齐，无需改动。
  *
  * 官方契约：
  * 1. 期望切点落在两个 ASCII 字符之间且不是 CRLF 中间 → 直接用（不必分段）

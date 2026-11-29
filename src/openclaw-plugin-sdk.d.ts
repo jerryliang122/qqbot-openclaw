@@ -552,7 +552,7 @@ declare module "openclaw/plugin-sdk" {
 }
 
 // 2026.8.1-beta 起 openclaw 发布包明确排除该子路径的 .d.ts（files 列表
-// "!dist/plugin-sdk/text-utility-runtime.d.ts"），至当前钉版 2026.10.5 仍未恢复，
+// "!dist/plugin-sdk/text-utility-runtime.d.ts"），至当前钉版 2026.11.12 仍未恢复，
 // 运行时导出仍在。
 // 仅声明本项目实际使用的函数（签名对齐 dist/utf16-slice-*.js）。
 declare module "openclaw/plugin-sdk/text-utility-runtime" {
@@ -562,7 +562,7 @@ declare module "openclaw/plugin-sdk/text-utility-runtime" {
 // 2026.10.5 新增子路径。openclaw 发布包同样显式排除其 .d.ts（exports 里也没有
 // "types" 条件），故 TS 消费方必须自带 ambient 声明，否则 typecheck 报 TS7016。
 // 运行时导出：findGraphemeChunkEnd（按字形簇切块，emoji/ZWJ/组合符号不被切开）。
-// 地板已抬至 2026.10.5（该子路径恒在），但运行时仍保留能力探测 + 回退，
+// 地板已抬至 2026.11.12（该子路径恒在，2026-11-29 在 11.12 上复核仍在），但运行时仍保留能力探测 + 回退，
 // 见 src/outbound/grapheme.ts。
 declare module "openclaw/plugin-sdk/text-grapheme" {
   /**

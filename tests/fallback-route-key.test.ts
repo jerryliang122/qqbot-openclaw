@@ -293,9 +293,29 @@ await test('群聊路由 peerId 取 groupId 而非 senderId', () => {
   assert.equal(resolveDispatchPeerId('direct', 'GROUP_123', 'USER_A'), 'USER_A');
 });
 
-await test('已安装 openclaw 钉版为 2026.10.5（地板一致性）', () => {
-  const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'node_modules/openclaw/package.json'), 'utf8'));
-  assert.equal(pkg.version, '2026.10.5', `node_modules openclaw 版本漂移：${pkg.version}`);
+/**
+ * 已安装的 openclaw 必须**精确等于**仓库声明的钉版（地板一致性）。
+ *
+ * ⚠️ 这里刻意**从 package.json 读钉版**、而不是把版本号写死在用例里——
+ * 2026-11-29 抬地板到 2026.11.12 时，本用例因为写死 `2026.10.5` 直接变红
+ * （它与 `tests/sdk-surface.test.ts` 的「钉版一致性」是**互补**的两条：
+ * 那条查「声明的钉版是否 == peer 最低版本」，本条查「**装进 node_modules 的**
+ * 是否就是声明的那个版本」）。写死版本号意味着每次抬地板都要记得改这里——
+ * 漏改就是一个与插件无关、纯环境性的红，排查成本远高于收益。
+ */
+await test('已安装 openclaw 与仓库钉版逐字一致（地板一致性）', () => {
+  const installed = JSON.parse(
+    readFileSync(path.join(repoRoot, 'node_modules/openclaw/package.json'), 'utf8'),
+  ).version;
+  const repoPkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+  const pinned = repoPkg.devDependencies?.openclaw;
+  assert.ok(pinned, 'package.json 应声明 devDependencies.openclaw 钉版');
+  assert.equal(
+    installed,
+    pinned,
+    `node_modules openclaw 版本漂移：装的是 ${installed}，仓库钉版是 ${pinned}。` +
+      `\n    跑一次 \`npm install --no-fund --no-audit\` 对齐（**不要** \`npm ci\`）。`,
+  );
 });
 
 console.log('--------------------------------------------------');
