@@ -180,7 +180,7 @@ Measures end-to-end latency from QQ server push to plugin response, broken down 
 
 > **You**: `/bot-version`
 >
-> **QQBot**: 🦞 Framework: OpenClaw 2026.10.5 / 🤖 Plugin: v3.1.0 / 🌟 GitHub repo
+> **QQBot**: 🦞 Framework: OpenClaw 2026.11.12 / 🤖 Plugin: v6.0.1 / 🌟 GitHub repo
 
 Shows framework version, plugin version, and a direct link to the official repository.
 

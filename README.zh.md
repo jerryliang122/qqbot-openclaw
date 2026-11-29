@@ -177,7 +177,7 @@ AI 可直接发送视频，支持本地文件和公网 URL。
 
 > **你**：`/bot-version`
 >
-> **QQBot**：🦞框架版本：OpenClaw 2026.10.5 / 🤖QQBot 插件版本：v3.1.0 / 🌟GitHub 仓库
+> **QQBot**：🦞框架版本：OpenClaw 2026.11.12 / 🤖QQBot 插件版本：v6.0.1 / 🌟GitHub 仓库
 
 一目了然查看框架版本、插件版本，并可直接跳转官方仓库。
 

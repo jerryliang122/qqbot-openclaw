@@ -101,7 +101,7 @@ enqueueDurableGroupInbound() → 'handled' | 'not_applicable' | 'unavailable'
 | `not_applicable` | 非群消息 / `coalesce.strategy !== 'plugin'`（用户显式交回框架队列） | 直发（legacy 语义不变） |
 | `unavailable` | 队列 API 不可用或入队失败 | 回落内存合批（`enqueueGroupInboundMessage`），接不住再直发 |
 
-**宁可失去耐久性，不可丢消息**——入队失败时必须回落而不是静默丢弃。
+**宁可失去耐久性，不可丢消息**——入队失败时必须回落而不是静默丢弃。⚠️ 但**「不可丢」是就"入队那一刻"而言**：回落路径保证消息**在本次进程内照常被派发**，不等于「重启也不丢」——内存合批的待发批次挂在进程内存上（`src/features/group-merge.ts` 的 `debouncers` map），**进程重启会丢掉尚未 flush 的批次**。这正是持久化路径要修的三个缺陷之一（§1 表里的「重启即蒸发」），降级期间该缺陷**原样回来**；到达序与幂等保证同理消失。
 
 ## 7. 硬边界（本 PR 锁死）
 
