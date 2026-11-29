@@ -34,7 +34,7 @@
 - **canonical 过了 ≠ 框架能反解出投递目标**——框架反解用 `parseSessionDeliveryRoute`，文法是 `<channel>[:<accountId>]:<peerKind>:<peerId>`，peer 段之后所有冒号分段都会被并进 peerId。兜底优先用框架原语 `runtime.channel.routing.buildAgentSessionKey`。
 - **群 key 不含 accountId**——框架自身就不按账号隔离群会话，插件兜底也不该塞。
 - **所有 c2c 用户默认共享 `agent:main:main` 一个 session**——要多用户隔离得让用户配 `session.dmScope: "per-peer"`。
-- **10.5 的 admission ticket 发生在 replyResolver 之前**——忙碌会话里非 abort 类指令要等活动 turn 结束才被解释，「群里任务跑着发指令没反应」是预期排队语义，不是丢消息。
+- **群消息恒定请求 `queueModeOverride`（`collect`/`followup`）⇒ 11.x 默认的 steer 对群路径不生效**——忙碌会话里**非 abort 类**消息/命令会排队等**独立 turn**（不丢消息）；`/stop` 等 abort/控制命令是**旁路项**、走框架 fast-abort **立即**处理、不排队；插件侧被合批的多条消息**共享同一个 turn** → [`docs/agents/session-and-dispatch.md`](../../docs/agents/session-and-dispatch.md) §「11.x 队列与 steering 语义」
 - **合并后的历史必须取「批前基线」**（最早成员的快照）——直接拼 N 条 agentBody 会让 history 块重复 N 份。
 - **合并载体 = 按平台 timestamp 排序后最后一条消息的 ctx**——中间件链并发执行，入队顺序 ≠ 到达顺序。
 - **`#ROBOT1.0_<id>! ` 前缀是框架 `formatRoomEventLine` 把消息 id 合并进正文**，不是平台塞进 content。修复方向是改写格式（传 `AmbientTranscriptBody`）而非剥离入站正文。**刻意不设 `AmbientTranscriptWatermarkKey`**——那是 telegram 专属路径。
