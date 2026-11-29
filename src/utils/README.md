@@ -30,6 +30,7 @@
 
 - **不要直接 `console.*`**——用 `createPluginLogger()`（`src/utils/plugin-logger.ts`）。唯一例外是早期 `register()` 路径（runtime logger 尚未接好）。
 - **`@ 提及判定必须与 mentionGate 同源**——`mention.ts` 的判定和 `middleware` 里的 mention gate 要用同一套逻辑，否则会出现「门控认为被 @ 了但正文没剥掉 @」之类的不一致。
+- **`mention.ts` 是「入站清洗」，不是「展示投影」**——`stripMentions` 加工的是**模型看到的那份文本**；框架的 `mentions.readDisplayMentions`（**读取期**展示投影，只影响归档消息的显示形态）是**另一个钩子**，实现在 [`src/features/display-mentions.ts`](../features/display-mentions.ts)——两者**职责不同、不要合并** → [`docs/agents/interaction.md`](../../docs/agents/interaction.md) §「`mentions.readDisplayMentions`」
 - **`ssrf-guard.ts` 的判定口径与平台解析器可能不一致**——`HTTP://` / `http:/` / 前导空格三种拼写能绕过字面量前缀判定；当前决定暂不加固，触发条件见 [`docs/agents/platform-capabilities.md`](../../docs/agents/platform-capabilities.md)。
 - **`stt.ts` 的 `hasLegacySttConfig` 只用于识别废弃配置**——`channels.qqbot.stt` 整块已被忽略，不要复活它。
 - **`platform.ts` 的路径函数要考虑 Windows**——别在别处直接拼 `~` 或 `/tmp`。

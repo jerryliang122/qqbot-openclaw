@@ -42,6 +42,7 @@
 | `question-flow.ts` | `renderSequentialCard` / `sendSequentialQuestionCard` / `submitSequentialAnswers` |
 | `question-helpers.ts` | 多题解析与运行时对接（`parseMultiQuestionPrompt` / `questionGatewayRuntime`） |
 | `question-submit.ts` | `submitMultiQuestionAnswer`——走框架官方 `claimPendingAgentQuestionAnswer` 通道 |
+| `display-mentions.ts` | `readQQBotDisplayMentions`——QQ 原生 @提及的**读取期展示投影**（框架契约 `mentions.readDisplayMentions`） |
 | `approval-capability.ts` | SDK-native 审批能力声明（availability / presentation / transport 回调） |
 | `approval-helpers.ts` | 审批目标解析与决策 |
 | `command-panel.ts` | QQ Bot 指令面板自动同步（`/v2/panels`） |
@@ -66,6 +67,8 @@
 - **出站锚点模型 / 反应式配额**（根级）→ 根 [`AGENTS.md`](../../AGENTS.md) §「出站锚点与配额」
 - **群合批必须在载体 ctx.state 写 `ingressParticipants`**（到达序去重、载体 sender 末位；`group-merge.ts` / `ingress-batcher.ts` 两个组批路径同构，单成员批不写）——那是 channelIngress 多参与者证据的唯一来源 → [`docs/agents/ingress-custody.md`](../../docs/agents/ingress-custody.md) §「插件实现」
 - **多题问答进行中的入站文本本地暂存、不转发框架** → [`docs/agents/interaction.md`](../../docs/agents/interaction.md) §「多题问答进行中」
+- **`customInlineButtonHint` 必须与 `messageToolHints` 成对存在**（按钮指导自供，core 省略通用 callback 示例）→ [`docs/agents/interaction.md`](../../docs/agents/interaction.md) §「`agentPrompt.customInlineButtonHint`」
+- **`readDisplayMentions` 是读取期展示投影，不是入站清洗**——不改路由 / 授权 / 模型文本，不产生提及通知；与 `src/utils/mention.ts` 的 `stripMentions` 职责不同、**不要合并** → [`docs/agents/interaction.md`](../../docs/agents/interaction.md) §「`mentions.readDisplayMentions`」
 - **Secret input 消息绝不进 AI transcript** → [`docs/agents/interaction.md`](../../docs/agents/interaction.md) §「Secret input flow」
 - **群消息合并在插件侧做** → [`docs/agents/group-and-room-event.md`](../../docs/agents/group-and-room-event.md) §「群消息合并在插件侧做」
 - **room_event 完整支持** → [`docs/agents/group-and-room-event.md`](../../docs/agents/group-and-room-event.md)

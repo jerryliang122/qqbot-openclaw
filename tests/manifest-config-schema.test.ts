@@ -223,6 +223,7 @@ async function main() {
       ['inboundDebounce', 'InboundDebounceConfig'],
       ['groupCoalesce', 'GroupCoalesceConfig'],
       ['commands', 'CommandsConfig'],
+      ['capabilities', 'QQBotCapabilities'],
     ];
     for (const [key, iface] of checks) {
       const truth = readInterfaceKeys(iface);
@@ -256,6 +257,7 @@ async function main() {
       'commands',
       'streaming',
       'progressCard',
+      'capabilities',
     ]) {
       assert.deepStrictEqual(
         accountProps[key],
@@ -520,6 +522,52 @@ async function main() {
         r.ok,
         true,
         `sendMode='${member}' 应能通过真实校验器（errors=${JSON.stringify(r.errors)}）`,
+      );
+    }
+  });
+
+  await test('capabilities.inlineButtons：TS 联合类型与两份 schema enum 逐值一致', () => {
+    const tsUnion = readInlineUnion('inlineButtons');
+    const schemaEnumOf = (source: Record<string, unknown>) =>
+      ((source.capabilities as { properties?: { inlineButtons?: { enum?: string[] } } })
+        ?.properties?.inlineButtons?.enum ?? []);
+    for (const [where, source] of [['顶层', topProps], ['accounts 段', accountProps]] as const) {
+      const schemaEnum = schemaEnumOf(source);
+      const missingInSchema = tsUnion.filter((v) => !schemaEnum.includes(v));
+      const extraInSchema = schemaEnum.filter((v) => !tsUnion.includes(v));
+      assert.strictEqual(
+        missingInSchema.length,
+        0,
+        `${where} schema.capabilities.inlineButtons.enum 缺少 TS 联合类型的值：${missingInSchema.join(', ')}——` +
+          `用户配了会被直接拒`,
+      );
+      assert.strictEqual(
+        extraInSchema.length,
+        0,
+        `${where} schema.capabilities.inlineButtons.enum 有 TS 联合类型之外的值：${extraInSchema.join(', ')}——` +
+          `配了会被运行时静默按默认值处理`,
+      );
+    }
+  });
+
+  await test('capabilities.inlineButtons：每个枚举成员都能通过真实校验器', () => {
+    const validator = fw.validator;
+    for (const member of readInlineUnion('inlineButtons')) {
+      const r = validator.r({
+        origin: 'test',
+        schema: qqbotSchema,
+        cacheKey: `qqbot-capabilities-${member}`,
+        value: {
+          appId: '123',
+          clientSecret: 'sec',
+          capabilities: { inlineButtons: member },
+        },
+        applyDefaults: true,
+      });
+      assert.strictEqual(
+        r.ok,
+        true,
+        `inlineButtons='${member}' 应能通过真实校验器（errors=${JSON.stringify(r.errors)}）`,
       );
     }
   });

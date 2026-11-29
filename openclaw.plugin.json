@@ -499,6 +499,18 @@
             "type": "string",
             "description": "User-Agent 尾部追加内容（私有化部署标识等）"
           },
+          "capabilities": {
+            "type": "object",
+            "description": "通道能力开关。",
+            "additionalProperties": false,
+            "properties": {
+              "inlineButtons": {
+                "type": "string",
+                "enum": ["off", "dm", "group", "all", "allowlist"],
+                "description": "内联按钮作用域：off=完全关闭 | dm=仅私聊 | group=仅群 | all=全部 | allowlist=仅白名单会话（默认 all）。"
+              }
+            }
+          },
           "mediaMaxMb": {
             "type": "number",
             "exclusiveMinimum": 0,
@@ -973,6 +985,18 @@
                   "type": "string",
                   "description": "User-Agent 尾部追加内容"
                 },
+                "capabilities": {
+                  "type": "object",
+                  "description": "通道能力开关。",
+                  "additionalProperties": false,
+                  "properties": {
+                    "inlineButtons": {
+                      "type": "string",
+                      "enum": ["off", "dm", "group", "all", "allowlist"],
+                      "description": "内联按钮作用域：off=完全关闭 | dm=仅私聊 | group=仅群 | all=全部 | allowlist=仅白名单会话（默认 all）。"
+                    }
+                  }
+                },
                 "mediaMaxMb": {
                   "type": "number",
                   "exclusiveMinimum": 0,
@@ -1087,7 +1111,7 @@
         },
         "capabilities.inlineButtons": {
           "label": "QQ Bot 内联按钮作用域",
-          "help": "控制模型可用的按钮能力：off=关闭 | dm=仅私聊 | group=仅群 | all=全部 | allowlist=仅白名单会话（默认 allowlist）。"
+          "help": "控制模型可用的按钮能力：off=完全关闭（不声明能力、不给按钮指导、出站不渲染按钮）| dm=仅私聊 | group=仅群 | all=全部 | allowlist=仅白名单会话（默认 all）。账号级配置覆盖通道级。"
         }
       },
       "label": "QQ Bot",

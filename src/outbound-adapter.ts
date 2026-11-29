@@ -24,7 +24,7 @@ import type { SendMediaParams, SendMediaResult } from './outbound/media-send.js'
 import type { SendResult } from './outbound/outbound-service.js';
 import type { OpenClawConfig } from 'openclaw/plugin-sdk';
 import type { MessagePresentation } from 'openclaw/plugin-sdk/interactive-runtime';
-import { resolveQQBotAccount } from './config.js';
+import { resolveQQBotAccount, resolveQQBotInlineButtonsScope, isQQBotInlineButtonsEnabledForTarget } from './config.js';
 import { parseTarget } from './outbound/target.js';
 import { sanitizeQQBotText } from './outbound/sanitize.js';
 import { chunkQQBotMarkdown } from './outbound/chunker.js';
@@ -445,6 +445,27 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
     presentationCapabilities: QQBOT_PRESENTATION_CAPABILITIES,
 
     /**
+     * **按账号**解析 presentation 能力（框架契约：优先于静态声明）。
+     *
+     * 账号把内联按钮关掉（`capabilities.inlineButtons: "off"`）时，
+     * 这里把 `buttons` 置 false ⇒ 框架在适配阶段就把按钮块**自动降级为纯文本**
+     * （`adaptMessagePresentationForChannel`），模型写的正文一字不丢。
+     *
+     * ⚠️ 会话级收窄（dm / group / allowlist）**不在这里做**——本钩子拿不到投递
+     * 目标（只有 cfg / accountId / formatting），故那部分由 `renderPresentation`
+     * 按 `ctx.to` 判定。两处都走 `resolveQQBotInlineButtonsScope` 这一份结论。
+     */
+    resolvePresentationCapabilities: ({ cfg, accountId }: {
+      cfg: OpenClawConfig;
+      accountId?: string | null;
+    }) => {
+      if (resolveQQBotInlineButtonsScope(cfg, accountId) === 'off') {
+        return { ...QQBOT_PRESENTATION_CAPABILITIES, buttons: false };
+      }
+      return QQBOT_PRESENTATION_CAPABILITIES;
+    },
+
+    /**
      * 把框架的 presentation 渲染为 QQ 原生 keyboard。
      *
      * 产物挂在 `payload.channelData.qqbot.keyboard`（与 Telegram 的
@@ -453,15 +474,37 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
      * 失败语义：**绝不抛错**。任何映射异常都降级为「保留文本、丢弃按钮」，
      * 因为 QQ 消息一旦因异常丢失不可恢复。
      */
-    renderPresentation: ({ payload, presentation }: {
+    renderPresentation: ({ payload, presentation, ctx }: {
       payload: Record<string, unknown>;
       presentation: MessagePresentation;
+      ctx: { cfg?: OpenClawConfig; to?: string; accountId?: string | null };
     }) => {
       try {
         // 防御层：fallback 模式下框架会把 payload.text 置空后再调本钩子
         //（期待通道自行合成文本，Telegram 即如此），先回填避免空正文。
         // 详见 presentation-buttons.ts 的 backfillQQBotPresentationFallbackText。
         const effectivePayload = backfillQQBotPresentationFallbackText(payload, presentation);
+
+        // ── 会话级收窄（issue #123）────────────────────────────────
+        // 账号的 `capabilities.inlineButtons` 作用域若不允许本次投递带按钮，
+        // 就**丢弃控件、保留正文**（框架惯例）——正文一字不丢，用户看到的
+        // 是纯文本而不是按钮。
+        //
+        // ⚠️ 判定与提示词侧（`messageToolHints` / `messageToolCapabilities`）
+        // **同源**：都走 `resolveQQBotInlineButtonsScope`。两处各算各的必然出现
+        // 「提示词说有按钮、实际发不出去」的错配。
+        //
+        // ⚠️ 账号只解析**一次**：把解析出的 `accountId` 再喂给作用域解析器，
+        // 避免「默认账号 id 解析」在两条路径上各算一遍（accountId 缺省时
+        // 解析默认账号会读凭据备份，不该在渲染路径上重复付这个代价）。
+        const outboundCfg = (ctx.cfg ?? {}) as OpenClawConfig;
+        const account = resolveQQBotAccount(outboundCfg, ctx.accountId ?? undefined);
+        const scope = resolveQQBotInlineButtonsScope(outboundCfg, account.accountId);
+        if (scope !== 'all' && !isQQBotInlineButtonsEnabledForTarget(scope, ctx.to, account)) {
+          const { presentation: _p, ...rest } = effectivePayload;
+          return rest as typeof payload;
+        }
+
         const channelData = effectivePayload.channelData as Record<string, unknown> | undefined;
         // ask_user 上下文：把框架 question action 的 optionValue 映射回
         // QQ 回调所需的选项索引（无此上下文时 question 按钮被丢弃）。

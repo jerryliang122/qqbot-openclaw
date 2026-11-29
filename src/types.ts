@@ -307,6 +307,37 @@ export interface QQBotAccountConfig {
    * 追加在 `QQBotPlugin/{version} (Node/{nodeVersion}; {os}; OpenClaw/{version})` 之后
    */
   userAgentSuffix?: string;
+  /**
+   * 通道能力开关（issue #123）。
+   *
+   * ⚠️ **配置面是唯一的**：`channels.qqbot.capabilities.inlineButtons` 与
+   * `channels.qqbot.accounts.<id>.capabilities.inlineButtons` 两处都合法，
+   * 账号级覆盖通道级（`??` 链）。默认 `all`（按钮全开，与 2026-11 之前的行为一致）。
+   *
+   * 判定口径与出站渲染的**同一份**结论必须同源——见
+   * `src/config.ts` 的 `resolveQQBotInlineButtonsScope` /
+   * `isQQBotInlineButtonsEnabledForTarget`。
+   */
+  capabilities?: QQBotCapabilities;
+}
+
+/**
+ * QQ Bot 通道能力开关
+ *
+ * `inlineButtons` —— 内联按钮（QQ 原生 keyboard）的作用域。
+ *
+ * 取值与框架 Telegram 侧的 `capabilities.inlineButtons` **同形**
+ * （`off | dm | group | all | allowlist`），便于两个通道的配置心智一致：
+ * - `off` —— 完全关闭：不向模型声明按钮能力、不给按钮指导、出站不渲染按钮
+ * - `dm` —— 仅私聊（c2c）
+ * - `group` —— 仅群
+ * - `all` —— 全部（**默认**，保持 2026-11 之前的行为）
+ * - `allowlist` —— 仅白名单会话（群 openid ∈ `groupAllowFrom` / 私聊 openid ∈ `allowFrom`）
+ */
+export type QQBotInlineButtonsScope = 'off' | 'dm' | 'group' | 'all' | 'allowlist';
+
+export interface QQBotCapabilities {
+  inlineButtons?: QQBotInlineButtonsScope;
 }
 
 /**

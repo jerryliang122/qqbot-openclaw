@@ -1,7 +1,8 @@
-import type { ResolvedQQBotAccount, QQBotAccountConfig, ToolPolicy, GroupConfig, GroupCoalesceConfig, GroupToolPolicy, ProgressCardConfig } from "./types.js";
+import type { ResolvedQQBotAccount, QQBotAccountConfig, ToolPolicy, GroupConfig, GroupCoalesceConfig, GroupToolPolicy, ProgressCardConfig, QQBotInlineButtonsScope } from "./types.js";
 import type { OpenClawConfig, GroupPolicy } from "openclaw/plugin-sdk";
 import fs from "node:fs";
 import { loadCredentialBackup } from "./features/credential-backup.js";
+import { parseTarget } from "./outbound/target.js";
 
 // ============ Agent-aware mentionPatterns 解析 ============
 
@@ -729,4 +730,111 @@ export function resolveProgressCardConfig(
     maxPerTurn: typeof cfg?.maxPerTurn === 'number' && cfg.maxPerTurn >= 0 ? Math.floor(cfg.maxPerTurn) : 3,
     maxLines: typeof cfg?.maxLines === 'number' && cfg.maxLines >= 1 ? Math.floor(cfg.maxLines) : 8,
   };
+}
+
+// ============ 内联按钮作用域（issue #123）============
+
+/**
+ * 内联按钮作用域取值。
+ *
+ * 与框架 Telegram 侧的 `capabilities.inlineButtons` **同形**（off/dm/group/all/allowlist），
+ * 让两个通道的配置心智一致；QQ 侧的落地见 `isQQBotInlineButtonsEnabledForTarget`。
+ */
+export const QQBOT_INLINE_BUTTONS_SCOPES = ['off', 'dm', 'group', 'all', 'allowlist'] as const;
+
+/**
+ * 默认作用域 = `all`（按钮全开）。
+ *
+ * ⚠️ **刻意不是 `allowlist`**：`allowlist` 的语义依赖「该会话本来就被服务」，
+ * 而 pairing 用户（`dmPolicy: pairing`）的 openid 只在框架 pairing store 里、
+ * 不在 `allowFrom` 白名单里 ⇒ 默认取 `allowlist` 会让**已配对用户的按钮静默消失**。
+ * 默认取 `all` = 与 2026-11 之前（按钮恒可用）的行为一致，不引入行为回归。
+ */
+export const DEFAULT_QQBOT_INLINE_BUTTONS_SCOPE: QQBotInlineButtonsScope = 'all';
+
+/** 归一化用户写入的作用域值；非法值回落到 undefined（⇒ 走默认） */
+function normalizeInlineButtonsScope(raw: unknown): QQBotInlineButtonsScope | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const normalized = raw.trim().toLowerCase();
+  return (QQBOT_INLINE_BUTTONS_SCOPES as readonly string[]).includes(normalized)
+    ? (normalized as QQBotInlineButtonsScope)
+    : undefined;
+}
+
+/**
+ * 解析账号的内联按钮作用域。
+ *
+ * 判定源：**账号级配置**，回落到**通道级配置**，最后才是默认值——
+ * `账号级 ?? 通道级 ?? 默认`。
+ *
+ * - default 账号 → `channels.qqbot.capabilities.inlineButtons`
+ * - 命名账号   → `channels.qqbot.accounts.<id>.capabilities.inlineButtons`
+ *                 ?? `channels.qqbot.capabilities.inlineButtons`
+ *
+ * ⚠️ 「命名账号回落通道级」与框架的通用口径**同源**
+ * （core `resolveChannelCapabilities`：`账号.capabilities ?? 通道.capabilities`）——
+ * 两边口径不一致会出现「顶层关了、某个账号还开着按钮」的割裂。
+ * 这与 `dmPolicy` / `groupPolicy` 的「命名账号自包含」口径**故意不同**：
+ * 那几个是准入策略，本键是**全局开关**，继承更符合直觉也更安全。
+ *
+ * ⚠️ **唯一事实源**：提示词侧（`messageToolCapabilities` / `messageToolHints`）与
+ * 出站渲染侧（`resolvePresentationCapabilities` / `renderPresentation`）必须都走这里——
+ * 两处各算各的必然出现「提示词说有按钮、实际发不出去」的错配。
+ */
+export function resolveQQBotInlineButtonsScope(
+  cfg: OpenClawConfig,
+  accountId?: string | null,
+): QQBotInlineButtonsScope {
+  // 钩子入参可能缺 cfg（测试直调 / 框架早期装配）⇒ 兜底成空配置，
+  // 绝不在这里抛错（抛错会让整轮 system prompt 装配失败）。
+  const safeCfg = (cfg ?? {}) as OpenClawConfig;
+  const qqbot = safeCfg.channels?.qqbot as QQBotChannelConfig | undefined;
+  const resolvedAccountId = accountId ?? resolveDefaultQQBotAccountId(safeCfg);
+
+  // default 账号的配置就是通道顶层（见 resolveQQBotAccount），不重复读 accounts
+  const accountScope = resolvedAccountId === DEFAULT_ACCOUNT_ID
+    ? undefined
+    : qqbot?.accounts?.[resolvedAccountId]?.capabilities?.inlineButtons;
+
+  return (
+    normalizeInlineButtonsScope(accountScope)
+    ?? normalizeInlineButtonsScope(qqbot?.capabilities?.inlineButtons)
+    ?? DEFAULT_QQBOT_INLINE_BUTTONS_SCOPE
+  );
+}
+
+/**
+ * 按**投递目标**判定本次投递是否允许渲染内联按钮。
+ *
+ * 作用域语义：
+ * - `off` —— 一律不允许
+ * - `dm` —— 仅 c2c 私聊
+ * - `group` —— 仅群
+ * - `all` —— 一律允许
+ * - `allowlist` —— 白名单会话：群 openid ∈ `groupAllowFrom`；私聊 openid ∈ `allowFrom`
+ *   （`*` 通配视为命中）
+ *
+ * @param scope 账号级作用域（`resolveQQBotInlineButtonsScope` 的结论）
+ * @param to 出站目标（`qqbot:c2c:<openid>` / `qqbot:group:<groupOpenid>`）
+ * @param account 解析后的账号（取 `allowFrom` / `groupAllowFrom` 白名单）
+ */
+export function isQQBotInlineButtonsEnabledForTarget(
+  scope: QQBotInlineButtonsScope,
+  to: string | undefined,
+  account: { config?: QQBotAccountConfig },
+): boolean {
+  if (scope === 'off') return false;
+  if (scope === 'all') return true;
+
+  const target = parseTarget(to ?? '');
+  const isGroup = target.scope === 'group';
+  if (scope === 'dm') return !isGroup;
+  if (scope === 'group') return isGroup;
+
+  // allowlist：群看群白名单、私聊看用户白名单
+  const allowList = isGroup
+    ? account.config?.groupAllowFrom ?? []
+    : account.config?.allowFrom ?? [];
+  if (allowList.includes('*')) return true;
+  return allowList.includes(target.targetId);
 }
