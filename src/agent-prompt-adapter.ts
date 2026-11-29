@@ -20,7 +20,7 @@ import { resolveQQBotInlineButtonsScope } from './config.js';
 const QQ_INLINE_BUTTON_HINTS = [
   'QQ 支持原生内联按钮：message(action=send) 带 presentation={"blocks":[{"type":"buttons","buttons":[{"label":"…","action":{"type":"url","url":"https://…"}}]}]}。',
   'QQ 只能落地 4 种按钮 action：url（跳转链接）、command（指令型）、approval（审批）、question（ask_user 选项）；url 的地址必须是 https/http 链接。',
-  'callback / web-app / model-picker 三类控件在 QQ 上不可用（QQ 没有「按钮点击回流到会话」的通道，也没有 web app / 模型选择器）——框架会丢弃控件、只保留按钮文本。',
+  'callback / web-app / model-picker 三类控件在 QQ 上不可用（QQ 目前还没有「按钮点击回流到会话」的通道，也没有 web app / 模型选择器）——框架会丢弃控件、只保留按钮文本。',
   '因此按钮是锦上添花、不是依赖项：正文必须自成完整可读，删掉按钮后信息不能缺失；正文之外再给 1~3 个可点的选项。',
 ] as const;
 
@@ -77,8 +77,9 @@ export const qqbotAgentPromptAdapter = {
    * 段时，有两条**通用**按钮指导：
    *
    * 1. 通用 callback 示例（`action={"type":"callback","value":"yes"}`）——
-   *    **QQ 压根不支持 callback 型按钮**（QQ 没有「按钮点击回流到会话」的
-   *    通道），每轮都在给模型一段对 QQ 无效甚至误导的指导；
+   *    **QQ 当前无法承载 callback 型按钮**（插件侧还没接「按钮点击回流到
+   *    会话」这条通道，模型按通用示例生成的控件会被丢弃），每轮都在给
+   *    模型一段注定无效甚至误导的指导；
    * 2. 「Inline buttons OFF for qqbot; ask owner for
    *    qqbot.capabilities.inlineButtons=...」的能力配置提示。
    *
@@ -161,8 +162,9 @@ export const qqbotAgentPromptAdapter = {
    * `api.registerInteractiveHandler({channel, namespace, handler})`
    * （`openclaw/plugin-sdk/plugin-runtime`）+ `createChannelInteractiveDispatcher`
    * ——handler 能拿到 `senderId` / `auth.isAuthorizedSender` / `respond`
-   * （回话 / 改按钮 / 清按钮），`afterInvoke` 返回 `submitText` 可让 core
-   * 合成一条**用户消息**再派发（⇒ 真正的「点击回流到新一轮」），
+   * （回话 / 改按钮 / 清按钮），handler 返回 `submitText` 时由频道侧的
+   * `afterInvoke` 钩子把它当成一条**用户消息**走正常入站路径再派发
+   * （⇒ 真正的「点击回流到新一轮」，且不会合成假入站消息），
    * 且内置 **dedupe**（QQ 会重推 interaction 事件）。Telegram 侧就是走这套。
    *
    * ⇒ **缺口在插件侧**：本插件的 interaction 路由只认三个固定前缀
