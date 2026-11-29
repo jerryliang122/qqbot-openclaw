@@ -227,8 +227,9 @@ async function main() {
   //
   // ⚠️ openclaw 2026.11.12 起，core 在拼 system prompt 的 `### message tool`
   // 段时有两条**通用**按钮指导：
-  //   1. 通用 callback 示例 —— **QQ 压根不支持 callback 型按钮**
-  //      （QQ 没有「按钮点击回流到会话」的通道），每轮都在给模型无效指导；
+  //   1. 通用 callback 示例 —— **QQ 当前无法承载 callback 型按钮**
+  //      （插件侧还没接「按钮点击回流到会话」这条通道），每轮都在给模型
+  //      注定无效的指导；
   //   2. 「Inline buttons OFF for qqbot; ask owner for ...」的能力配置提示。
   //
   // core 的判定是 `const omit = !customInlineButtonHint`——**只认这一个布尔**：

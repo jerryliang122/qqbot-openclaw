@@ -214,7 +214,7 @@ async function main() {
 
   // ── 不可落地的控件 ────────────────────────────────────────────────
 
-  await test('callback 按钮被丢弃（QQ 无按钮点击回流通道）', () => {
+  await test('callback 按钮被丢弃（插件侧未接按钮点击回流通道）', () => {
     const kb = renderQQBotKeyboard(
       presentationWithButtons([{ label: '回调', value: 'some-value' }]),
     );
