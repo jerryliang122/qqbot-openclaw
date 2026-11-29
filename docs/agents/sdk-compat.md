@@ -46,7 +46,7 @@
 - ⚠️ **状态库 schema 迁移（升级窗口内的一次性降级，**不是插件缺陷**）**：
   - 11.12 把 state schema content version 从 10.5 的 `20`（agent `25`）提到 **`40`**（agent `42`）。升级后首次打开旧状态库会进入迁移流程。
   - **若旧库里存在 client credential**，11.12 **拒绝自动迁移**，直接抛：`Client credentials require backed-up migration custody; stop the app and run openclaw doctor --fix.`（框架在 `assertStateDatabaseIntegrityBeforeMutation` 侧先打印 `state database schema migration pending; verifying integrity first`）。
-  - **对本插件的影响面**：持久化群入站队列走框架 `runtime.state.openChannelIngressQueue`（队列落在 openclaw 状态库里）⇒ 打开失败时 `src/features/ingress-queue.ts:246-252` 的 catch 兜底生效，降级为**内存合批**路径并打 warn（**不丢消息**，但丢到达序与幂等保证）。
+  - **对本插件的影响面**：持久化群入站队列走框架 `runtime.state.openChannelIngressQueue`（队列落在 openclaw 状态库里）⇒ 打开失败时 `src/features/ingress-queue.ts:246-252` 的 catch 兜底生效，降级为**内存合批**路径并打 warn。正常运行时消息照常派发，但 ⚠️ **降级期间不再有「进程重启不丢」的保证**——内存合批的待发批次挂在进程内存上（`src/features/group-merge.ts` 的 `debouncers` map），**进程重启会丢掉尚未 flush 的批次**；到达序与幂等保证也同时消失（持久化队列提供的正是这两条 + 重启不丢，见 [`docs/agents/durable-group-ingress.md`](durable-group-ingress.md) §1）。
   - **A/B 实测（2026-11-29，同一台机器、同一份状态库）**：
 
     | 组合 | `tests/ingress-batch.test.ts` 结果 |
@@ -56,7 +56,7 @@
     | openclaw 2026.11.12 + **全新状态目录**（`OPENCLAW_STATE_DIR` 指向空目录，等价 CI 新机） | **17 passed / 0 failed**（新库直接建成 version 40，无迁移待办） |
 
     ⇒ **失败来自本机遗留的 10.5 旧状态库，不是插件缺陷**；CI 新机无此状态 ⇒ 测试全绿。**判读回归时先看这条**：本地报 `Failed to open the plugin state database.` 先查状态库版本，别急着改插件。
-  - **运维动作**：升级后先停机跑 `openclaw doctor --fix` 完成带备份的迁移，再依赖持久化群入站；未迁移期间插件自动降级到内存合批（可用、不丢消息、但无到达序 / 幂等保证）。
+  - **运维动作**：升级后先停机跑 `openclaw doctor --fix` 完成带备份的迁移，再依赖持久化群入站；未迁移期间插件自动降级到内存合批（正常可用，但**无「进程重启不丢」保证**，且无到达序 / 幂等保证）。
 
 **2026-10-22 抬地板（9.1 → 10.5）实证结论**（**历史结论，已被 2026-11-29 抬地板取代**）：抬地板判据满足「上游明确放弃旧版本」（10.2 起删除 9 个子路径、10.5 语义代差）+「主要部署环境已切 10.x」。换版后 typecheck / lint:runtime / build / sdk-surface 守卫 / dispatch 系与 debounce 系单测全绿（**用例数已随守卫增长，现状以 `npx tsx tests/sdk-surface.test.ts` 实跑为准——2026-10-22 记录时为 38 例**）。**10.5 的 canonical session key 文法是本次换版最重要的运行时语义**（详见下条目）。
 
