@@ -98,8 +98,12 @@ export const qqbotAgentPromptAdapter = {
  * 一旦退化成 `string`，抬钉版时 typecheck 会**响亮报错**（而不是等到线上
  * 静默降级）——所以这里把该失败前移到编译期。
  *
- * 注意：钉版 `2026.10.5` 的 `ChannelAgentPromptAdapter` 还没有这个字段，
- * 故本守卫走「独立断言」而非依赖框架类型（框架类型抬上来后两者同时成立）。
+ * 注意：地板抬到 `2026.11.12` 后，框架的 `ChannelAgentPromptAdapter`
+ * **已经带这个字段**（`questionInputMode?: "buttons"`），`createChatChannelPlugin`
+ * 会拿它做类型检查——实测把值改成 `'native'` 会红：
+ * `src/channel.ts(250,5): Type '"native"' is not assignable to type '"buttons"'`。
+ * 但**删掉整行仍然编译通过**（字段是可选的）⇒「静默降级」这条风险原样保留，
+ * 框架类型只拦「写错」、拦不住「不写」。故本处的独立断言**继续留着**。
  */
 const _assertQuestionInputModeIsLiteral: 'buttons' =
   qqbotAgentPromptAdapter.questionInputMode;

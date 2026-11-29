@@ -26,7 +26,7 @@ sessions_spawn（带 requester）
           → custody 缺失 → 撞守卫
 ```
 
-**关键事实：修复所需的插件侧 API 不是 11.5 新增的**。`channel.inbound.ingress.{createResolver,resolve,resolveStable}`（owner 绑定，core registry 的 `createHostChannelIngressRuntime(owner)` 注入）与 `plugin-sdk/channel-ingress-runtime` 子路径（`defineStableChannelIngressIdentity` 等值导出）**自 10.5 起就存在**（10.5 dist `registry-*.mjs:3307/3313` 同一套装配）；11.5 的新增物只是 core 侧守卫。因此本修复跨 10.5–11.6 工作，**无需抬 peer 地板**（peer 恒 `>=2026.10.5`）。
+**关键事实：修复所需的插件侧 API 不是 11.5 新增的**。`channel.inbound.ingress.{createResolver,resolve,resolveStable}`（owner 绑定，core registry 的 `createHostChannelIngressRuntime(owner)` 注入）与 `plugin-sdk/channel-ingress-runtime` 子路径（`defineStableChannelIngressIdentity` 等值导出）**自 10.5 起就存在**（10.5 dist `registry-*.mjs:3307/3313` 同一套装配）；11.5 的新增物只是 core 侧守卫。因此本修复跨 10.5–11.6 工作，**其本身不构成抬 peer 地板的理由**（peer 地板已于 2026-11-29 因**别的**原因——上游新契约 + state schema 待迁移——抬至 `>=2026.11.12`，见 [`docs/agents/sdk-compat.md`](sdk-compat.md)）。
 
 **owner 同源性（issue 里「需实测确认」的点，已从源码坐实）**：registry 把 owner 绑定的 ingress runtime 与 evidence 包装的 buildContext 装在**同一个 owner 对象**下——插件从同一个 runtime 对象上 probe 到的两者天然通过 `ownerMatches`（`s?.owner === e.owner`）校验。不要分别从不同来源拿这两个能力。
 

@@ -107,7 +107,7 @@ let questionRuntimePromise: Promise<QuestionGatewayRuntime> | undefined;
 
 /**
  * question gateway runtime（openclaw/plugin-sdk/question-gateway-runtime，
- * peer 已要求 >=2026.10.5 ⇒ 该子路径恒存在）。
+ * peer 已要求 >=2026.11.12 ⇒ 该子路径恒存在）。
  */
 export function getQuestionGatewayRuntime(): Promise<QuestionGatewayRuntime> {
   questionRuntimePromise ??= import('openclaw/plugin-sdk/question-gateway-runtime')

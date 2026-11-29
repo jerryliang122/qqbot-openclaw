@@ -4,13 +4,27 @@
 
 - 发版流程：推送 `v*` tag → GitHub Actions 自动校验版本一致性、跑全量检查、构建产物 → **自动发布 npm**（`@jerryliang122/openclaw-qqbot`，OIDC Trusted Publishing 免 token）→ 创建 GitHub Release 并附 `npm pack` 产物
 - 版本规则：语义化版本（SemVer）。Major 位变更意味着存在 Breaking Change（配置格式 / 运行要求 / 公开 API）
-- 运行要求：**OpenClaw >= 2026.10.5**（peer 依赖硬性要求，见 package.json）
+- 运行要求：**OpenClaw >= 2026.11.12**（peer 依赖硬性要求，见 package.json）
 
 ---
 
 ## [未发布]
 
 > 本节汇总已合入 `main`、尚未打 tag 发版的条目。发版时由主人确认版本号与 tag。
+
+### 变更
+
+- **抬 SDK 地板：openclaw `2026.10.5` → `2026.11.12`**（issue #122）。`peerDependencies.openclaw` → `>=2026.11.12`，`devDependencies.openclaw` → 精确钉版 `2026.11.12`（**两者恒等**——钉版必须恒等于 peer 承诺的最低版本，两者脱钩就测不出「误用旧版没有的 API」，虚假承诺只在用户运行时炸）。
+  - ⚠️ **运行要求变更（Breaking）**：装本版插件**必须先把 openclaw 升到 `>=2026.11.12`**。peer 是硬性下限，低于它的 openclaw 装不上（或装上后行为未定义）。配置格式零变更，`channels.qqbot` 配置无需改动。
+  - **本版只抬地板，零功能改动**：审批 `*Async` 迁移见 #104；`customInlineButtonHint` / `readDisplayMentions` 落地见 #123；11.x 队列/steering 语义文档改写见 #124。
+  - **盯版结论（子路径增删全量 / 契约新增字段表 / ambient stub 现状 / 实测记录）见 [`docs/agents/sdk-compat.md`](docs/agents/sdk-compat.md) 的「2026.11.12 盯版结论」小节**。要点：`plugin-sdk` 子路径 344 → 369（+26 / −1），**唯一删除的 `heartbeat-runtime` 本插件零引用**；我们引用的 29 个子路径全部仍在；26 个新子路径里**只有 3 个是公开契约**（`runtime-profile` / `json-schema-validator` / `cron-tool-defaults`），其余标注为私有 runtime，**外部插件不得引用**。
+  - **实测**：`npm run typecheck` / `npm run lint:runtime` / `npm run build` 全绿；`tests/sdk-surface.test.ts` 43/43 全绿（含钉版一致性 = 2026.11.12）；`require('./dist/index.cjs')` 零 warning。
+  - ⚠️ **升级窗口的状态库迁移提示**（用户侧一次性动作，**非插件缺陷**）：11.12 把 openclaw 状态库 schema content version 从 `20` 提到 `40`，且**旧库里存在 client credential 时拒绝自动迁移**（上游报 `Client credentials require backed-up migration custody; stop the app and run openclaw doctor --fix.`）。此时本插件的持久化群入站队列（走框架 `runtime.state.openChannelIngressQueue`）打不开，插件**自动降级为内存合批路径**并打 warn——**不丢消息**，但丢到达序与幂等保证。**建议升级后先停机跑一次 `openclaw doctor --fix` 完成带备份的迁移**，再依赖持久化群入站。
+  - **顺带把「地板」这个事实的全仓副本对齐**（避免代码里写着旧地板、文档里写着新地板）：
+    - `src/` 里 14 处「peer 地板 / 构建基线 / 地板 X 起该子路径恒在」的注释与 **`2 条用户可见的运行时错误消息**（`persistAuthConfig: ... requires openclaw >= X` / `runtime adapter inboundRun/dispatchReply not available (... requires >=X)`）同步到新地板——旧值会让排障时被指向一个**低于受支持地板**的版本。
+    - `tests/fallback-route-key.test.ts` 的地板一致性用例**改为从 `package.json` 读钉版**（原先写死版本号，抬地板漏改就是一个与插件无关的纯环境性红）；与 `tests/sdk-surface.test.ts` 的「钉版一致性」互补——那条查「声明的钉版 == peer 最低版本」，这条查「**装进 node_modules 的**就是声明的那个版本」。
+  - **附带确认（无代码改动）**：11.12 的官方 `findGraphemeChunkEnd` 与 10.5 基线在 `tests/chunker-grapheme.test.ts` 的 20 条差分用例上**逐例一致** ⇒ 本地 `Intl.Segmenter` 回退实现仍与官方对齐，无需改动。
+  - **`ask_user` 的 `questionInputMode` 多了一道编译期信号**（无行为变更）：11.12 的框架类型 `ChannelAgentPromptAdapter` 自带 `questionInputMode?: "buttons"`，把值**写错**（如 `'native'`）现在会直接 typecheck 报错。⚠️ 但**删掉整行仍然编译通过**（字段可选）——issue #113 的红线「删掉这一行没有任何编译 / 运行期信号」**原样成立**，本地独立断言**不可撤**。
 
 ## [6.0.1] - 2026-11-22
 
