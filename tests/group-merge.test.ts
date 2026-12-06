@@ -86,6 +86,7 @@ const { assembleMergedGroupBody } = await import('../src/dispatch/body-assembler
 const { formatVoiceText } = await import('../src/utils/voice-text.ts');
 const { resolveGroupConfigFromAccount } = await import('../src/config.ts');
 const { _resetAdaptersCache } = await import('../src/adapter/resolve.ts');
+const { shortId } = await import('../src/utils/redaction.ts');
 const { registerGateway } = await import('../src/outbound/outbound-service.ts');
 
 // ── 测试基础设施（对齐 inbound-debounce.test.ts）──
@@ -1172,6 +1173,67 @@ await test('框架配了窗口 → busy 期间攒批合并（窗口来自框架�
   assert.ok(merged.includes('[消息 1/2]'), '应出现合批分节头');
   assert.ok(merged.includes('问题二'), '缺问题二');
   assert.ok(merged.includes('问题三'), '缺问题三');
+});
+
+// ── 10. 日志脱敏：群标识走 shortId（issue #131）──
+
+group('日志脱敏：群标识走 shortId（issue #131）');
+
+await test('合批日志里的群标识是 shortId，不是完整 openid', async () => {
+  let release!: () => void;
+  const hang = new Promise<void>((r) => { release = r; });
+  const scenario = setupScenario({ hang, captureLogs: true });
+  const groupId = 'GROUP_OPENID_0123456789ABCDEF';
+
+  const pa = fire(scenario, makeGroupMsgAndCtx({
+    content: '问题一', senderId: 'U_A', mentioned: true, groupId,
+  }));
+  await sleep(30);
+  // 两条进缓冲 ⇒ 才会走「merged」日志分支
+  await fire(scenario, makeGroupMsgAndCtx({
+    content: '问题二', senderId: 'U_B', groupId,
+  }));
+  await fire(scenario, makeGroupMsgAndCtx({
+    content: '问题三', senderId: 'U_C', groupId,
+  }));
+  await sleep(20);
+
+  release();
+  await keepAlive(pa);
+  await keepAlive(sleep(120));
+
+  const mergedLogs = scenario.logLines.filter((l) => l.includes('[group-merge] merged'));
+  assert.equal(mergedLogs.length, 1, `expected 1 merged log, got ${mergedLogs.length}: ${scenario.logLines.join(' | ')}`);
+  const line = mergedLogs[0]!;
+  assert.ok(!line.includes(groupId), `日志不得落完整群 openid: ${line}`);
+  assert.ok(line.includes(shortId(groupId)), `日志应保留可排障的短标识: ${line}`);
+});
+
+await test('丢弃日志里的群标识是 shortId，不是完整 openid', async () => {
+  let release!: () => void;
+  const hang = new Promise<void>((r) => { release = r; });
+  const scenario = setupScenario({ hang, coalesce: { maxBatchSize: 2 }, captureLogs: true });
+  const groupId = 'GROUP_OPENID_0123456789ABCDEF';
+
+  const pa = fire(scenario, makeGroupMsgAndCtx({
+    content: '问题零', senderId: 'U_A', mentioned: true, groupId,
+  }));
+  await sleep(30);
+  // 攒 4 条 ⇒ 超出 maxBatchSize=2 ⇒ 触发「dropped」日志
+  for (let i = 1; i <= 4; i += 1) {
+    await fire(scenario, makeGroupMsgAndCtx({ content: `问题${i}`, senderId: `U_${i}`, groupId }));
+  }
+  await sleep(20);
+
+  release();
+  await keepAlive(pa);
+  await keepAlive(sleep(120));
+
+  const dropLogs = scenario.logLines.filter((l) => l.includes('[group-merge] dropped'));
+  assert.equal(dropLogs.length, 1, `expected 1 dropped log, got ${dropLogs.length}: ${scenario.logLines.join(' | ')}`);
+  const line = dropLogs[0]!;
+  assert.ok(!line.includes(groupId), `日志不得落完整群 openid: ${line}`);
+  assert.ok(line.includes(shortId(groupId)), `日志应保留可排障的短标识: ${line}`);
 });
 
 // ── 汇总 ──
