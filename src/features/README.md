@@ -58,7 +58,6 @@
 | `typing-refresh.ts` | 出站消息 → typing 续期信号 |
 | `webhook-dispatch-tracker.ts` | `beginWebhookDispatchScope` / `settleWebhookDispatchScope`——detached 派发跟踪 |
 | `detached-webhook-work.ts` | `loadDetachedWebhookGuards` / `withDetachedWebhookWork`——共享加载器与降级 |
-| `credential-backup.ts` | 凭据备份读写 |
 
 ## 相关红线
 

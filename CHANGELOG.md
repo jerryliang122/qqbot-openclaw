@@ -23,7 +23,20 @@
 - **无需改配置的用户**：若你从未用过 `/bot-*` 命令，本次升级**不需要改动 `openclaw.json`**——`/bot-streaming`、`/bot-group-always` 当年写入配置的值（`streaming.mode` / `defaultRequireMention`）继续生效，流式与群 @ 行为不变；只是今后切换这两个开关要直接改配置（命令入口已移除）。
 - **不受影响的能力**：ask_user 按钮问答、命令执行审批（按钮流）、房间事件、群合批、流式回复、STT/TTS、进度卡、typing、Webhook/WebSocket 双传输、用户输入 `/` 开头文本的通用斜杠旁路（openclaw 原生文本指令仍正常路由）均保持不变。
 
+### ⚠️ 破坏性变更（Breaking）：移除凭据暂存备份机制
+
+- **移除凭据暂存备份**（`src/features/credential-backup.ts` 删除）：网关启动后不再把 `appId` + `clientSecret` 明文快照到 `~/.openclaw/qqbot/data/credential-backup/current.json`，启动期也不再从该快照自动恢复凭据（issue #143）。
+  - **迁移**：此前依赖「配置热更新被打断后自动恢复凭据」的用户，需重新执行凭据配置（`openclaw channels add --token "appid:secret"` 或 `clientSecretFile`）；遗留的 `~/.openclaw/qqbot/data/credential-backup/current.json` **不会被自动删除**，请手动删除（其中是明文 secret）。
+  - **语义变化**：配置里只有 `appId`、既无内联 secret 也无 `clientSecretFile` 的账号，现在**不再被视为已配置/可运行**（`isConfigured` 返回 false、`inspectAccount` 的 `secretStatus` 为 `missing`）；`resolveQQBotAccount` 及其调用链**不再有任何同步读盘**（issue #140 红线随之满足）。
+  - `config.inspectAccount` 仍是只读巡检面（不 materialize 凭据）；内联密钥与凭据文件强制互斥、`secretStatus` 三态语义不变（`configured_unavailable` 现在只来自 `clientSecretFile`）。
+
 ### 修复
+
+- **账号解析热路径不再同步读盘**（issue #140）：`resolveQQBotAccount` / `resolveDefaultQQBotAccountId` / `inspectQQBotAccount` 全部改为纯内存判定，新增 `tests/hotpath-no-disk-io.test.ts` 锁定「零同步 FS 调用」。
+- **proactive 已知用户记账不再每条消息同步全量写盘**（issue #133）：`recordKnownUser` 只更新内存表并攒增量，落盘改为 5s 去抖（leading-edge，不重排）+ 异步原子写（tmp + rename）；新增条数上限 5000（按 `lastInteractionAt` 淘汰最旧）与 30 天 TTL；修复「在途加载覆盖新记录」的竞态（加载代次守卫）；该文件的 `Recorded user:` 等 INFO 日志改走 `shortId()`（issue #131 的站点）。运维脚本契约（文件路径与 `KnownUser[]` 形状）不变，仅 JSON 改为紧凑格式。
+- **持久化入站队列不再「一次初始化失败即永久降级」**（issue #144）：区分「框架未提供队列 API」（永久不可用）与「本次初始化失败」（瞬时）——后者按指数退避（1s → 3s → 9s …，上限 5 分钟）重试，退避窗口内不探测（不热循环、不刷屏），探测成功即清零并打「已恢复」日志。**内存回落路径的排序与合批窗口来源由另一 PR 修正**（`group-merge.ts`）。
+- **批次指纹改为全量内容哈希，消除幂等键碰撞**（issue #142）：`batchFingerprint` 从「laneKey + 最小/最大 messageId + 条数」改为对**排序后的完整 id 列表**取 sha256（长度前缀编码，避免 id 含分隔符时折叠）。⚠️ 指纹格式变化会使升级前落盘的幂等记录失效——跨升级重投的同一批消息可能被再派发一次。
+- **去掉 `src/channel.ts` 两处已无必要的双重类型断言**（issue #136）：`setupWizard` / `auth.login` 直接按框架契约类型赋值（钉版 `2026.11.12` 下 typecheck 绿），并加守卫测试防止断言被重新引入——双重断言会遮蔽契约漂移。
 
 - **审批 native runtime 迁到 `*Async` 变体（清掉 openclaw doctor 的 `qqbot Uses older OpenClaw APIs`）**（issue #104）。
   - 上游对两个同步审批工厂标了 `@deprecated`——`openclaw/plugin-sdk/approval-handler-runtime.createChannelApprovalNativeRuntimeAdapter` 与 `openclaw/plugin-sdk/approval-handler-adapter-runtime.createLazyChannelApprovalNativeRuntimeAdapter`——**最终兼容日 2026-12-31，移除随首个 2027 年 1 月 stable 版**（不走 Plugin SDK major）。两者都在上游 `approval-routing-sync-preparation` 弃用家族内，替代品是对应的 `*Async` 变体。
