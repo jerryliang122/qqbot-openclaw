@@ -9,6 +9,13 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# 最小权限：CI 只读代码，不写仓库。
+# 关键理由：smoke-latest job 会装 registry 上的 **latest** openclaw 并 import 它
+# ——若 latest 被投毒，包代码可从 .git/config 读到 checkout 持久化的 GITHUB_TOKEN，
+# 凭写权限篡改仓库。收窄到 contents: read + 不持久化凭据把这条路径堵死。
+permissions:
+  contents: read
+
 jobs:
   check:
     name: Typecheck · Lint · Build · Test
@@ -78,7 +85,11 @@ jobs:
     continue-on-error: true
 
     steps:
+      # persist-credentials: false ⇒ 不把 GITHUB_TOKEN 写进 .git/config。
+      # 本 job 会 import 从 registry 装的 latest openclaw，投毒的包不该拿到令牌。
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
