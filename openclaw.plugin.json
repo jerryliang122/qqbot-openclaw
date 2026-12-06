@@ -327,11 +327,6 @@
               }
             }
           },
-          "urlDirectUpload": {
-            "type": "boolean",
-            "default": true,
-            "description": "是否启用公网 URL 直传 QQ 平台（失败自动回退为下载后 Base64 上传）"
-          },
           "groupCoalesce": {
             "type": "object",
             "additionalProperties": false,
@@ -799,10 +794,6 @@
                     }
                   }
                 },
-                "urlDirectUpload": {
-                  "type": "boolean",
-                  "description": "是否启用公网 URL 直传"
-                },
                 "defaultRequireMention": {
                   "type": "boolean",
                   "description": "群消息是否默认需要 @机器人才响应"
@@ -1060,10 +1051,6 @@
         "inboundDebounce": {
           "label": "私聊入站防抖",
           "help": "仅 C2C 生效。QQ 私聊的文件与文字是两条独立消息，防抖把连续消息合并成一次 dispatch。debounceMs 钳制范围 [0, 60000]。"
-        },
-        "urlDirectUpload": {
-          "label": "公网 URL 直传",
-          "help": "默认 true。平台自行拉取公网 URL；失败自动回退为插件下载后 Base64 上传。"
         },
         "accounts": {
           "label": "QQ Bot 多账号",

@@ -210,12 +210,6 @@ export interface QQBotAccountConfig {
    */
   audioFormatPolicy?: AudioFormatPolicy;
   /**
-   * 是否启用公网 URL 直传 QQ 平台（默认 true）
-   * 启用时：公网 URL 先直传给 QQ 开放平台的富媒体 API，平台自行拉取；失败后自动 fallback 到插件下载再 Base64 上传
-   * 禁用时：公网 URL 始终由插件先下载到本地，再以 Base64 上传（适用于 QQ 平台无法访问目标 URL 的场景）
-   */
-  urlDirectUpload?: boolean;
-  /**
    * 群消息是否默认需要 @机器人才响应（默认 true）
    * 优先级低于 groups.{groupId}.requireMention 和 groups."*".requireMention
    * 设为 false 时，所有群默认无需 @ 即触发回复（仍可被群级配置覆盖）

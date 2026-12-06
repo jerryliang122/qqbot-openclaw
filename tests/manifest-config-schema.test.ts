@@ -133,6 +133,244 @@ function readInterfaceKeys(iface: string): string[] {
   return [...seg.matchAll(/^\s{2}([a-zA-Z][a-zA-Z0-9]*)\??:/gm)].map((m) => m[1]);
 }
 
+// ── 通用守卫：manifest 声明面 ↔ src/ 实现面的「声明漂移」防线 ──────────
+//
+// 背景（issue #141）：`urlDirectUpload` 在 manifest 三处完整声明、UI 文案
+// 还承诺「失败自动回退为下载后 Base64 上传」，但 `src/` 内**零实现** ⇒
+// 用户按 manifest / Control UI 配这个键完全无效，是一句假承诺。本组用例
+// 防同类漂移复发（与 #136 同类：都属于「声明面漂移」）。
+//
+// 口径（缺一条守卫就会漏，三条都硬）：
+// 1. **键集合 = manifest schema 递归全量**——顶层 + `accounts.<id>` +
+//    `groups.<id>` + 各类嵌套块的 `properties` 全收。只取顶层会让**群级键
+//    整体逃逸**，而群配置正是漂移高发区（`groups.<id>.*`）。
+// 2. **扫描面 = `src/**` 的实现文件 + 仓库根 `*.ts`**——框架侧 adapter
+//    可能落在根（AGENTS.md § Project layout）；漏掉根会让只在根级被读取
+//    的键**误红**。`*.d.ts` 是纯类型声明面（ambient stub / 类型增强），
+//    不算实现，排除。
+// 3. **只认真实读取**——先剥离注释、字符串字面量、`interface` / `type`
+//    **声明体**，再匹配。`urlDirectUpload` 原本只躲在 `src/types.ts` 的
+//    interface 里；不剥声明体它就会被当成「有引用」而漏判。
+//    模板字面量的 `${}` 插值**保留**（插值里是真实代码），边界解析沿用
+//    `tests/log-redaction-lint.test.ts` 的帧栈手法（string / template /
+//    interp / regex 四种帧），不写朴素正则剥离。
+
+/** 守卫用的扫描语料：`src/**` 实现文件（排除 `*.d.ts`）+ 仓库根 `*.ts`。 */
+function collectScanCorpus(): string[] {
+  const root = process.cwd();
+  const files: string[] = [];
+  for (const rel of readdirSync(join(root, 'src'), { recursive: true })) {
+    if (typeof rel !== 'string') continue;
+    // `*.d.ts` = ambient stub / 类型增强（纯类型声明面），不算实现
+    if (!rel.endsWith('.ts') || rel.endsWith('.d.ts')) continue;
+    files.push(join(root, 'src', rel));
+  }
+  for (const name of readdirSync(root)) {
+    if (typeof name !== 'string' || !name.endsWith('.ts')) continue;
+    // 构建配置不是插件实现，排除
+    if (name === 'tsup.config.ts') continue;
+    files.push(join(root, name));
+  }
+  return files.sort();
+}
+
+/** 帧栈边界解析的帧种类（与 log-redaction-lint 同款手法 + regex 帧）。 */
+type GuardFrame =
+  | { kind: 'string'; quote: string }
+  | { kind: 'template' }
+  | { kind: 'interp'; depth: number }
+  | { kind: 'regex'; inClass: boolean };
+
+/** 出现在正则字面量之前时允许开启 regex 的关键字（`return /re/` 形态）。 */
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void',
+  'throw', 'case', 'do', 'else', 'yield', 'await',
+]);
+
+/**
+ * 把源码剥成「只剩真实代码」：注释、字符串字面量、正则字面量内容全部去掉；
+ * **模板字面量的 `${}` 插值内容保留**（那是真实代码，可能就读着配置键）。
+ *
+ * 正则字面量必须单独成帧：裸 `/` 既可能是除法也可能是正则，靠「上一个
+ * 有效符号」启发式区分（`(` `=` `,` `return` 等之后是正则，其余是除法）。
+ * 漏掉 regex 帧会让 `src/` 里 4 个文件的括号配对失衡，进而把声明体边界
+ * 切错——已实测：无 regex 帧时 `src/adapter/lint.ts`、`src/dispatch/dispatch.ts`、
+ * `src/features/approval-helpers.ts`、`src/features/display-mentions.ts` 失衡。
+ */
+function lexToCodeOnly(src: string): string {
+  let out = '';
+  let i = 0;
+  const stack: GuardFrame[] = [];
+  // 上一个有效符号（判定 `/` 是除法还是正则）
+  let lastSig = '';
+  let lastWord = '';
+  const emit = (ch: string): void => {
+    out += ch;
+    if (/\s/.test(ch)) return;
+    lastSig = ch;
+    if (/[A-Za-z0-9_$]/.test(ch)) lastWord += ch;
+    else lastWord = '';
+  };
+  const regexAllowed = (): boolean =>
+    lastSig === '' ||
+    REGEX_PRECEDING_KEYWORDS.has(lastWord) ||
+    '(,=:[!&|?{};+-*%^~<>'.includes(lastSig);
+
+  while (i < src.length) {
+    const frame = stack[stack.length - 1];
+    const ch = src[i];
+
+    // interp 帧：插值内部是真实代码，继续按 code 处理
+    if (frame?.kind === 'interp') {
+      if (ch === '{') { frame.depth++; emit(ch); i++; continue; }
+      if (ch === '}') {
+        if (frame.depth === 0) { stack.pop(); i++; continue; }
+        frame.depth--; emit(ch); i++; continue;
+      }
+    } else if (frame?.kind === 'string') {
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === frame.quote) { stack.pop(); i++; continue; }
+      i++; continue;
+    } else if (frame?.kind === 'template') {
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === '`') { stack.pop(); i++; continue; }
+      if (ch === '$' && src[i + 1] === '{') { stack.push({ kind: 'interp', depth: 0 }); i += 2; continue; }
+      i++; continue; // 模板的字面文本不算代码
+    } else if (frame?.kind === 'regex') {
+      if (ch === '\\') { i += 2; continue; }
+      if (ch === '[') { frame.inClass = true; i++; continue; }
+      if (ch === ']') { frame.inClass = false; i++; continue; }
+      if (ch === '/' && !frame.inClass) {
+        stack.pop(); i++;
+        while (i < src.length && /[a-z]/.test(src[i])) i++;
+        continue;
+      }
+      if (ch === '\n') { stack.pop(); continue; } // 其实不是正则
+      i++; continue;
+    }
+
+    // code 帧
+    if (ch === '/' && src[i + 1] === '/') {
+      while (i < src.length && src[i] !== '\n') i++;
+      out += ' ';
+      continue;
+    }
+    if (ch === '/' && src[i + 1] === '*') {
+      const end = src.indexOf('*/', i + 2);
+      i = end < 0 ? src.length : end + 2;
+      out += ' ';
+      continue;
+    }
+    if (ch === "'" || ch === '"') { stack.push({ kind: 'string', quote: ch }); i++; continue; }
+    if (ch === '`') { stack.push({ kind: 'template' }); i++; continue; }
+    if (ch === '/' && regexAllowed()) { stack.push({ kind: 'regex', inClass: false }); i++; continue; }
+    emit(ch);
+    i++;
+  }
+  return out;
+}
+
+/** 配对大括号：返回与 `open` 处 `{` 对应的 `}` 下标；未闭合返回 -1。 */
+function matchBrace(src: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < src.length; i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}') {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * 剥掉 `interface` / `type X = {…}` 的**声明体**——类型声明不是「读取」。
+ * 已在 lexToCodeOnly 之后调用（字符串/注释/正则已消失），括号配对可靠。
+ */
+function stripDeclarationBodies(code: string): string {
+  let out = code;
+  const cut = (re: RegExp): boolean => {
+    const m = re.exec(out);
+    if (!m) return false;
+    const open = out.indexOf('{', m.index);
+    const end = matchBrace(out, open);
+    if (end < 0) return false;
+    out = out.slice(0, m.index) + ' '.repeat(end - m.index + 1) + out.slice(end + 1);
+    return true;
+  };
+  // interface Foo { … } / interface Foo extends Bar { … }
+  while (cut(/(?<![\w$.])(?:export\s+)?(?:declare\s+)?interface\s+[A-Za-z_$][\w$]*(?:<[^>]*>)?(?:\s+extends\s+[^{]+)?\s*\{/)) {
+    /* 反复剥到没有为止 */
+  }
+  // type Foo = { … }
+  while (cut(/(?<![\w$.])(?:export\s+)?type\s+[A-Za-z_$][\w$]*(?:<[^>]*>)?\s*=\s*\{/)) {
+    /* 同上 */
+  }
+  return out;
+}
+
+/** 递归收集 manifest schema 声明的全部键（含嵌套块与映射值型）。 */
+function collectManifestSchemaKeys(
+  node: unknown,
+  path: string,
+  into: Map<string, string[]>,
+): void {
+  if (!node || typeof node !== 'object') return;
+  const rec = node as Record<string, unknown>;
+  const props = rec.properties;
+  if (props && typeof props === 'object') {
+    for (const [key, value] of Object.entries(props as Record<string, unknown>)) {
+      const paths = into.get(key) ?? [];
+      paths.push(`${path}.${key}`);
+      into.set(key, paths);
+      collectManifestSchemaKeys(value, `${path}.${key}`, into);
+    }
+  }
+  // 映射值型（accounts.<id> / groups.<id>）
+  const addl = rec.additionalProperties;
+  if (addl && typeof addl === 'object') {
+    collectManifestSchemaKeys(addl, `${path}.<id>`, into);
+  }
+}
+
+/** 正则元字符转义（键名一般是 camelCase，但别赌）。 */
+function escapeRe(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * 配置键豁免白名单：**显式**列出 manifest 声明了、但插件 `src/` 内确实
+ * 没有实现引用的键。每条都必须写明「谁消费它」的证据路径。
+ *
+ * 严禁「扫不到就跳过」的隐式逻辑——新增豁免必须同时改下面那条
+ * 「豁免集合恰好是 defaultAccount」的断言，让放宽显式可见。
+ */
+const CONFIG_KEY_EXEMPTIONS: Record<string, string> = {
+  defaultAccount:
+    '框架侧消费，插件不读。证据：openclaw 钉版 2026.11.12 的 ' +
+    'node_modules/openclaw/dist/account-helpers-*.mjs 内 resolveConfiguredDefaultAccountId() ' +
+    '读 channels?.[e]?.defaultAccount；同 dist/spawn-plan-*.mjs 的 ' +
+    'resolveSpawnChannelAccountId() 读 cfg.channels?.[t]?.defaultAccount；' +
+    '且框架 bundled-channel-config-schema.js 里 WhatsApp / GoogleChat 等内置通道同样声明该键' +
+    '（属框架统一的通道账号约定，非插件自有配置）。插件侧走 resolveDefaultQQBotAccountId()。',
+};
+
+/**
+ * 键的「有实现」判据：出现在**成员访问**（`cfg.key`）或**对象字面量 /
+ * 解构**（`{ key: … }` / `{ key }`）位置。
+ *
+ * 只认标识符出现会太松（`name` / `max` / `path` 这类通用词在无关代码里
+ * 满地都是）；只认成员访问又会太紧（`mediaMaxMb` 只在 setup 里以字面量
+ * 写下、交给框架读）。两者取并集，既排除「只在注释/字符串/类型声明里
+ * 出现」，又不误伤合法写法。
+ */
+function hasImplementationEvidence(code: string, key: string): boolean {
+  const k = escapeRe(key);
+  if (new RegExp(`\\.${k}\\b`).test(code)) return true;
+  if (new RegExp(`[{,]\\s*${k}\\s*[:,}]`).test(code)) return true;
+  return false;
+}
+
 // ── manifest 加载 ───────────────────────────────────────────────────
 
 type Manifest = {
@@ -365,6 +603,94 @@ async function main() {
   await test('schema 顶层保留框架约定的 accounts / defaultAccount 字段', () => {
     assert.ok('accounts' in topProps, '应声明 accounts（多账号）');
     assert.ok('defaultAccount' in topProps, '应声明 defaultAccount');
+  });
+
+  // ── 通用守卫：manifest 声明的每个键都必须在 src/ 内有实现引用 ─────────
+  //
+  // issue #141：`urlDirectUpload` 在 manifest 三处完整声明、UI 文案还承诺
+  // 「失败自动回退为下载后 Base64 上传」，src/ 内却零实现 ⇒ 用户配了完全
+  // 无效。本组用例防同类漂移复发。
+
+  await test('manifest 声明的每个配置键在 src/ 内至少有一处实现引用（#141 通用守卫）', () => {
+    // 键集合：递归全量（顶层 + accounts.<id> + groups.<id> + 各嵌套块）
+    const declared = new Map<string, string[]>();
+    collectManifestSchemaKeys(qqbotSchema, 'schema', declared);
+
+    // 扫描面：src/** 实现文件 + 仓库根 *.ts
+    const corpus = collectScanCorpus();
+    assert.ok(
+      corpus.length > 50,
+      `扫描语料只有 ${corpus.length} 个文件，扫描面可能漏了目录`,
+    );
+    const code = corpus.map((f) => stripDeclarationBodies(lexToCodeOnly(readFileSync(f, 'utf8'))));
+
+    const missing: string[] = [];
+    for (const [key, paths] of declared) {
+      if (key in CONFIG_KEY_EXEMPTIONS) continue;
+      const found = code.some((c) => hasImplementationEvidence(c, key));
+      if (!found) missing.push(`${key}（声明于 ${paths.join(' / ')}）`);
+    }
+
+    assert.strictEqual(
+      missing.length,
+      0,
+      `manifest 声明了但 src/ 内没有任何实现引用的配置键：${missing.join('; ')}。\n` +
+        `这正是 issue #141 的形态（urlDirectUpload：声明完整、实现为零、UI 文案假承诺）。\n` +
+        `修法二选一：① 在 src/ 内真正实现它；② 从 manifest schema + src/types.ts 一并删除。\n` +
+        `若确属框架侧消费 / 动态键访问，加进本文件的 CONFIG_KEY_EXEMPTIONS 并写明理由。`,
+    );
+  });
+
+  await test('配置键豁免清单恰好是 defaultAccount（新增豁免必须显式改这条断言）', () => {
+    // 豁免是「显式、带理由」的白名单，不是「扫不到就跳过」的隐式逻辑。
+    // 锁死集合大小，防止日后静默放宽。
+    assert.deepStrictEqual(
+      Object.keys(CONFIG_KEY_EXEMPTIONS).sort(),
+      ['defaultAccount'],
+      `配置键豁免清单应恰好是 ['defaultAccount']，实际是 ${JSON.stringify(Object.keys(CONFIG_KEY_EXEMPTIONS))}。` +
+        `新增豁免必须同时更新本条断言（并在本文件里写明理由与证据路径）。`,
+    );
+    // 每条豁免都必须带非空理由
+    for (const [key, reason] of Object.entries(CONFIG_KEY_EXEMPTIONS)) {
+      assert.ok(
+        reason.trim().length > 20,
+        `豁免 ${key} 必须写明理由与证据路径（不得留空或只写一句话）`,
+      );
+    }
+  });
+
+  await test('豁免键 defaultAccount 在 src/ 内确实零引用（豁免仍然成立）', () => {
+    // 反向断言：防止「插件哪天自己开始消费 defaultAccount 了、豁免却还留着」
+    // ——那种情况下豁免应当被删掉（走正常的「有实现引用」路径），而不是继续挂豁免。
+    const corpus = collectScanCorpus();
+    const raw = corpus.map((f) => readFileSync(f, 'utf8'));
+    const hits = corpus.filter((_, i) => new RegExp('\\bdefaultAccount\\b').test(raw[i]));
+    assert.deepStrictEqual(
+      hits,
+      [],
+      `defaultAccount 在以下文件里出现了，豁免已不成立（应删掉豁免、走实现引用路径）：${hits.join(', ')}`,
+    );
+  });
+
+  await test('manifest 声明的键集合覆盖群级配置（groups.<id>.* 不许逃逸）', () => {
+    // 只查顶层会让群级键整体逃逸，而群配置正是漂移高发区。
+    const declared = new Map<string, string[]>();
+    collectManifestSchemaKeys(qqbotSchema, 'schema', declared);
+    const groupKeys = Object.keys(
+      (topProps.groups as { additionalProperties?: { properties?: Record<string, unknown> } } | undefined)
+        ?.additionalProperties?.properties ?? {},
+    );
+    assert.ok(groupKeys.length > 0, 'groups.<id> 应有子字段');
+    for (const key of groupKeys) {
+      assert.ok(
+        declared.has(key),
+        `群级键 ${key} 未被递归枚举到——通用守卫会漏掉群配置（漂移高发区）`,
+      );
+    }
+    // 群级块的嵌套对象（groups.<id>.coalesce）也要覆盖到
+    for (const key of ['coalesce', 'tools']) {
+      assert.ok(declared.has(key), `群级嵌套键 ${key} 未被递归枚举到`);
+    }
   });
 
   // ── schema 本身合法 ───────────────────────────────────────────────
