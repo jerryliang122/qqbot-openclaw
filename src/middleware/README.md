@@ -12,6 +12,7 @@
 | 文件 | 作用 |
 |---|---|
 | `access-control.ts` | `dynamicAccessControl`——allowFrom / pairing 判定 |
+| `access-policy.ts` | `resolveQqbotAccessPolicy`——账户级准入策略**单一事实源**（中间件与 `src/channel.ts` 的 security 适配器共用，issue #135） |
 | `attachment.ts` | `attachmentProcessor` / `processAttachments`——入站附件解析与媒体事实提取 |
 | `inbound-guard.ts` | `inboundGuard`——出站回声 / 重复推送 / 空内容三类守卫 |
 | `policy-injector.ts` | `createPolicyInjector`——room_event 门控与策略注入 |
