@@ -121,5 +121,6 @@
 - **`quota-manager.ts` 的观测计数只升不降**——判死时不得回截 count（证据保全）。
 - **`secret-store-cli.ts` 的 kind 恒为 `env`**——`secret` 存储会让 AI 读不到（2026-08-30 用户反馈）。
 - **`approval-capability.ts` 的日志一律 `shortId()`**——审批路径曾把点击者 openid 原样落盘（PR #102 修）。
+- **`approval-capability.ts` 只用 `*Async` 审批工厂，且适配器必须挂 `nativeRuntimeAsync` 槽位**——两个同步工厂（`createChannelApprovalNativeRuntimeAdapter` / `createLazyChannelApprovalNativeRuntimeAdapter`）上游已弃用（最终兼容日 2026-12-31，移除随首个 2027.1 stable），且弃用期是**静默降级**（doctor 报 `Uses older OpenClaw APIs`，不影响运行），到期后是**加载期**炸（插件整个不加载、审批全灭）。框架侧读的是 `nativeRuntimeAsync ?? nativeRuntime` ⇒ **挂错槽位（挂 `nativeRuntime`）类型上不报错、运行时适配器静默不被使用**。守卫 `tests/sdk-deprecated-approval-api.test.ts`。→ 叙事见 [`docs/agents/sdk-compat.md`](../../docs/agents/sdk-compat.md) §「审批 native runtime 的同步工厂已弃用」
 - **`access-notice.ts` 只在 allowlist 拒绝分支回话**——`dmPolicy/groupPolicy: "disabled"` 是管理员显式拉下的总闸，此时保持静默。
 - **`command-panel.ts` 有平台硬限**——面板项 name ≤14 字符、desc ≤30 字符、每面板 ≤20 项、每 bot ≤20 个面板；`POST /v2/panels` 限 10 QPM。

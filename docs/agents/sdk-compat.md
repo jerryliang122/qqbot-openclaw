@@ -43,6 +43,21 @@
   - **2026-12-31** —— **同步 SQLite API 的最后兼容日**；移除随**第一个 2027 年 1 月 stable 版**发布，**不走 Plugin SDK major**（上游 `docs/plugins/sdk-migration.md`）。
   - ⇒ 本插件目前**不直接引用**同步 SQLite API（持久化队列走框架 `runtime.state.openChannelIngressQueue`），但这两个日期是**下一轮抬地板的触发器**。
 
+- ⚠️ **审批 native runtime 的同步工厂已弃用（2026-12-31 最终兼容日）**——**这是本插件唯一一条已弃用的 SDK API**（其余 SDK 用法实测零弃用告警）：
+  - **弃用的两个工厂**（上游 `approval-routing-sync-preparation` 弃用家族）：
+    | 已弃用 | 替代品 | 所在子路径 |
+    |---|---|---|
+    | `createChannelApprovalNativeRuntimeAdapter` | `createChannelApprovalNativeRuntimeAdapterAsync` | `plugin-sdk/approval-handler-runtime` |
+    | `createLazyChannelApprovalNativeRuntimeAdapter` | `createLazyChannelApprovalNativeRuntimeAdapterAsync` | `plugin-sdk/approval-handler-adapter-runtime` |
+  - **最终兼容日 2026-12-31**，移除随**首个 2027 年 1 月 stable 版**发布，**不走 Plugin SDK major**。
+  - **危险形态是「静默降级」而非立即报错**：同步工厂在兼容期内**仍能工作**（行为不变），但 openclaw 会记下 `deprecated-sdk-api` 使用 ⇒ **`openclaw doctor` 报 `qqbot Uses older OpenClaw APIs`（info 级，不影响运行）**。真正的断点在移除日之后：同步工厂从 exports 消失 ⇒ 插件**加载期**就抛 `ERR_PACKAGE_PATH_NOT_EXPORTED` ⇒ **审批卡投递路径整体失效**（exec / plugin / system-agent 三类审批全灭，且因为是加载期失败，表现为「插件整个不加载」而非「审批不工作」）。
+  - **迁移动作（2026-12-06 落地，`src/features/approval-capability.ts`）**：
+    1. 两个工厂换成对应的 `*Async` 变体；**两个 `*Async` 变体在钉版 2026.11.12 上就已存在**（抬地板时引入，见上方 2026-11-29 盯版结论）⇒ **本次迁移零地板变更**。
+    2. capability 的适配器从 `nativeRuntime` 槽位改挂 **`nativeRuntimeAsync`**——框架侧 `createChannelApprovalHandlerFromCapability` 读的是 **`nativeRuntimeAsync ?? nativeRuntime`**，只挂 `nativeRuntime` 会让 async 适配器拿不到（**这是迁移里唯一容易漏的一步**：类型上 `nativeRuntime` 仍接受，只是适配器静默不被使用）。
+    3. `createLazyChannelApprovalNativeRuntimeAdapterAsync` 带 `capabilityBoundary: true` 选项（抹掉 payload 泛型，用于注册到非泛型的 `ChannelApprovalCapability`）——与上游 Telegram 通道的用法一致。
+  - **迁移后实测（2026-12-06，钉版 2026.11.12）**：`npm run typecheck` / `lint:runtime` / `build` 全绿；`require('./dist/index.cjs')` **零 warning**（迁移前加载即打印 2 条 `DEP_PLUGIN_SDK` DeprecationWarning，已实测对照确认）；`tests/sdk-surface.test.ts` 44/44、审批系测试全绿；**新增守卫 `tests/sdk-deprecated-approval-api.test.ts`**（源码零引用已弃用工厂 + 必须用 `*Async` 变体 + 必须挂 `nativeRuntimeAsync` 槽位 + 钉版须同时具备两个 `*Async` 变体）。
+  - ⚠️ **未迁的其余同步审批 API**：上游同家族还弃用了 `createApproverRestrictedNativeApprovalCapability` / `createNativeApprovalChannelRouteGates` / `resolveApprovalRequestAccountId` / `doesApprovalRequestMatchChannelAccount` 等——**本插件一个都没用**（用的是 `createChannelApprovalCapability` 这条非弃用装配路径 + `resolveApprovalRequestSessionConversation`），故**无需迁移**。`ChannelApprovalCapability.authorizeActorAction`（同步授权回调）虽在类型层标了 `@deprecated Prefer authorizeActorActionAsync`，但**框架侧是 `authorizeActorActionAsync ?? authorizeActorAction` 二选一**、**不产生运行时弃用告警**，且移除日未公开 ⇒ 暂不动。
+
 - ⚠️ **状态库 schema 迁移（升级窗口内的一次性降级，**不是插件缺陷**）**：
   - 11.12 把 state schema content version 从 10.5 的 `20`（agent `25`）提到 **`40`**（agent `42`）。升级后首次打开旧状态库会进入迁移流程。
   - **若旧库里存在 client credential**，11.12 **拒绝自动迁移**，直接抛：`Client credentials require backed-up migration custody; stop the app and run openclaw doctor --fix.`（框架在 `assertStateDatabaseIntegrityBeforeMutation` 侧先打印 `state database schema migration pending; verifying integrity first`）。

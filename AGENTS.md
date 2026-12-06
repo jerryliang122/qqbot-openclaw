@@ -154,6 +154,7 @@ Plugin exports include `qqbotPlugin`, `getBotForAccount`, `QQBotGateway`, `sendT
 - **`preload.cjs` 不能删改名**——它同步建 `node_modules/openclaw` junction，删了插件在框架里加载失败。
 - **tsup post-build 的 `sanitizeDist()` 是承重的**（见 Code style），别剥。
 - **钉版必须恒等于 peer 承诺的最低版本**——两者脱钩就测不出「误用旧版没有的 API」，虚假承诺只在用户运行时炸。
+- **已弃用的 SDK API 是「静默降级」不是立即报错**——弃用期内旧工厂仍能工作，但 `openclaw doctor` 会报 `Uses older OpenClaw APIs`（info 级）；真正的断点在移除日之后：工厂从 exports 消失 ⇒ **加载期**抛 `ERR_PACKAGE_PATH_NOT_EXPORTED` ⇒ 插件整体不加载。本插件当前唯一一条已弃用 SDK API = 审批 native runtime 的两个同步工厂（最终兼容日 **2026-12-31**，移除随首个 2027.1 stable），已于 2026-12-06 迁到 `*Async` 变体；**红线：不得改回同步工厂，也不得把适配器挂回 `nativeRuntime` 槽位**（框架读 `nativeRuntimeAsync ?? nativeRuntime`，挂错槽位 = 适配器静默不被使用）。守卫 `tests/sdk-deprecated-approval-api.test.ts`。→ 叙事见 [`docs/agents/sdk-compat.md`](docs/agents/sdk-compat.md) §「审批 native runtime 的同步工厂已弃用」
 - **Runtime contract probe 的 `REQUIRED` 列表是空的**，全部能力按 `OPTIONAL` 处理，别指望它 fail-fast。→ 细节见 [`src/adapter/README.md`](src/adapter/README.md)
 
 ### 配置面与凭据（[详情](docs/agents/config-and-credentials.md)）

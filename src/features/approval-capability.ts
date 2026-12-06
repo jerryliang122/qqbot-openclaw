@@ -17,13 +17,10 @@
 import { createChannelApprovalCapability } from "openclaw/plugin-sdk/approval-delivery-runtime";
 import { resolveApprovalRequestSessionConversation } from "openclaw/plugin-sdk/approval-native-runtime";
 import {
-  createChannelApprovalNativeRuntimeAdapter,
-  createLazyChannelApprovalNativeRuntimeAdapter,
+  createChannelApprovalNativeRuntimeAdapterAsync,
   CHANNEL_APPROVAL_NATIVE_RUNTIME_CONTEXT_CAPABILITY,
 } from "openclaw/plugin-sdk/approval-handler-runtime";
-import type {
-  ChannelApprovalNativeRuntimeAdapter,
-} from "openclaw/plugin-sdk/approval-handler-runtime";
+import { createLazyChannelApprovalNativeRuntimeAdapterAsync } from "openclaw/plugin-sdk/approval-handler-adapter-runtime";
 import type {
   ChannelApprovalCapability,
 } from "openclaw/plugin-sdk/channel-contract";
@@ -148,7 +145,7 @@ type QQBotPendingPayload = { text: string; keyboard: InlineKeyboard };
 type QQBotPreparedTarget = { type: "c2c" | "group"; id: string };
 type QQBotPendingEntry = { messageId?: string; targetType: "c2c" | "group"; targetId: string };
 
-const qqbotApprovalNativeRuntime = createChannelApprovalNativeRuntimeAdapter<
+const qqbotApprovalNativeRuntime = createChannelApprovalNativeRuntimeAdapterAsync<
   QQBotPendingPayload,
   QQBotPreparedTarget,
   QQBotPendingEntry
@@ -293,7 +290,8 @@ function createQQBotApprovalCapability(): ChannelApprovalCapability {
       },
     },
 
-    nativeRuntime: createLazyChannelApprovalNativeRuntimeAdapter({
+    nativeRuntimeAsync: createLazyChannelApprovalNativeRuntimeAdapterAsync({
+      capabilityBoundary: true,
       eventKinds: ["exec", "plugin", "system-agent"],
       isConfigured: ({ cfg, accountId }) => isNativeDeliveryEnabled(cfg, accountId),
       shouldHandle: ({ cfg, accountId, request }) => {
@@ -301,8 +299,7 @@ function createQQBotApprovalCapability(): ChannelApprovalCapability {
         if (!target) return false;
         return matchesAccount(cfg, accountId, request as never);
       },
-      load: async () =>
-        qqbotApprovalNativeRuntime as unknown as ChannelApprovalNativeRuntimeAdapter,
+      load: async () => qqbotApprovalNativeRuntime,
     }),
   });
 }
