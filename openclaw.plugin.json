@@ -62,7 +62,7 @@
               "disabled"
             ],
             "default": "allowlist",
-            "description": "私聊准入策略：pairing=配对码 | allowlist=白名单 | open=开放 | disabled=关闭"
+            "description": "私聊准入策略：pairing=配对码 | allowlist=白名单（allowFrom 为空时不施加限制，等于 open） | open=无条件开放（无需配置 allowFrom） | disabled=关闭"
           },
           "allowFrom": {
             "type": "array",
@@ -76,7 +76,7 @@
                 }
               ]
             },
-            "description": "私聊白名单（openid；dmPolicy=allowlist 时生效；大写 / qqbot: 前缀 / 空白变体自动归一后匹配）"
+            "description": "私聊白名单（openid；dmPolicy=allowlist/pairing 时生效；为空 ⇒ 不施加限制，等于开放；纯空白条目不算空、会照常拦截；大写 / qqbot: 前缀 / 空白变体自动归一后匹配，* 通配含 qqbot:* 变体）"
           },
           "groupPolicy": {
             "type": "string",
@@ -86,7 +86,7 @@
               "disabled"
             ],
             "default": "allowlist",
-            "description": "群消息策略：open=全响应 | allowlist=白名单 | disabled=不响应"
+            "description": "群消息策略：open=全响应 | allowlist=白名单（groupAllowFrom 为空时不施加限制，等于 open） | disabled=不响应"
           },
           "groupAllowFrom": {
             "type": "array",
@@ -100,7 +100,7 @@
                 }
               ]
             },
-            "description": "群白名单（groupOpenid；groupPolicy=allowlist 时生效；变体形态自动归一后匹配）"
+            "description": "群白名单（匹配群 openid 本身，不是群内某个成员；groupPolicy=allowlist 时生效；为空 ⇒ 不施加限制，等于 open；纯空白条目不算空、会照常拦截；变体形态自动归一后匹配，* 通配含 qqbot:* 变体）"
           },
           "groups": {
             "type": "object",
@@ -534,7 +534,7 @@
                     "disabled"
                   ],
                   "default": "allowlist",
-                  "description": "私聊准入策略"
+                  "description": "私聊准入策略：pairing=配对码 | allowlist=白名单（allowFrom 为空时不施加限制，等于 open） | open=无条件开放（无需配置 allowFrom） | disabled=关闭"
                 },
                 "allowFrom": {
                   "type": "array",
@@ -548,7 +548,7 @@
                       }
                     ]
                   },
-                  "description": "私聊白名单（openid；变体形态自动归一后匹配）"
+                  "description": "私聊白名单（openid；dmPolicy=allowlist/pairing 时生效；为空 ⇒ 不施加限制，等于开放；纯空白条目不算空、会照常拦截；大写 / qqbot: 前缀 / 空白变体自动归一后匹配，* 通配含 qqbot:* 变体）"
                 },
                 "groupPolicy": {
                   "type": "string",
@@ -558,7 +558,7 @@
                     "disabled"
                   ],
                   "default": "allowlist",
-                  "description": "群消息策略"
+                  "description": "群消息策略：open=全响应 | allowlist=白名单（groupAllowFrom 为空时不施加限制，等于 open） | disabled=不响应"
                 },
                 "groupAllowFrom": {
                   "type": "array",
@@ -572,7 +572,7 @@
                       }
                     ]
                   },
-                  "description": "群白名单（groupOpenid；变体形态自动归一后匹配）"
+                  "description": "群白名单（匹配群 openid 本身，不是群内某个成员；groupPolicy=allowlist 时生效；为空 ⇒ 不施加限制，等于 open；纯空白条目不算空、会照常拦截；变体形态自动归一后匹配，* 通配含 qqbot:* 变体）"
                 },
                 "transport": {
                   "type": "string",
@@ -982,19 +982,19 @@
         },
         "dmPolicy": {
           "label": "QQ Bot 私聊准入策略",
-          "help": "pairing=配对码（推荐）| allowlist=白名单 | open=开放（需 allowFrom=[\"*\"]）| disabled=关闭私聊。"
+          "help": "pairing=配对码（推荐）| allowlist=白名单（allowFrom 为空时不施加限制——默认安装即开放）| open=无条件开放（无需配置 allowFrom）| disabled=关闭私聊。"
         },
         "allowFrom": {
           "label": "QQ Bot 私聊白名单",
-          "help": "允许私聊的用户 openid 列表。openid 按账号隔离——A 账号的 openid 在 B 账号无效。大写、qqbot: 前缀或首尾空白会自动归一后匹配。"
+          "help": "允许私聊的用户 openid 列表。为空时不施加限制（所有人均可私聊）；纯空白条目（如 [\"\"])不算空、会照常拦截。openid 按账号隔离——A 账号的 openid 在 B 账号无效。大写、qqbot: 前缀或首尾空白会自动归一后匹配；含 * 即全放行（qqbot:* 变体同样生效）。"
         },
         "groupPolicy": {
           "label": "QQ Bot 群消息策略",
-          "help": "open=全响应 | allowlist=白名单 | disabled=不响应。注意：群主在 QQ 客户端选的推送模式（AT 纯模式 / AT+最近N / 全量模式）插件不可控。"
+          "help": "open=全响应 | allowlist=白名单（groupAllowFrom 为空时不施加限制——默认安装即开放）| disabled=不响应。注意：群主在 QQ 客户端选的推送模式（AT 纯模式 / AT+最近N / 全量模式）插件不可控。"
         },
         "groupAllowFrom": {
           "label": "QQ Bot 群白名单",
-          "help": "允许响应的群 openid 列表。群 openid 同样按账号隔离。变体形态（大写 / 前缀 / 空白）自动归一后匹配。"
+          "help": "允许响应的群 openid 列表（匹配群本身，不是群内某个成员）。为空时不施加限制（所有群均可响应）；纯空白条目（如 [\"\"])不算空、会照常拦截。群 openid 同样按账号隔离。变体形态（大写 / 前缀 / 空白）自动归一后匹配；含 * 即全放行（qqbot:* 变体同样生效）。"
         },
         "groups": {
           "label": "QQ Bot 群配置",
