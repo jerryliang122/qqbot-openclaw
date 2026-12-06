@@ -154,6 +154,21 @@ function readInterfaceKeys(iface: string): string[] {
 //    模板字面量的 `${}` 插值**保留**（插值里是真实代码），边界解析沿用
 //    `tests/log-redaction-lint.test.ts` 的帧栈手法（string / template /
 //    interp / regex 四种帧），不写朴素正则剥离。
+//
+// **已知限制**（评审合成注入实测；本守卫是「名字级下限」防线，不是语义
+// 审计——不要夸大它的能力，放宽或收紧判据都要先想清楚这四类）：
+// - **通用词键名近乎无效**：`enabled` / `max` / `name` / `mode` / `scope` /
+//   `path` 这类键在多个无关文件里都有 `.key` 成员访问，任何无关代码都能
+//   满足「有实现引用」——对这类键测不出「块级零实现」。
+// - **三类形态会假绿**：① 必选成员藏在交叉类型别名（`type X = A & {…}`）
+//   或函数参数类型字面量里（`stripDeclarationBodies` 只剥 `interface` /
+//   `type X = {…}` 直接形态）；② 键只在 setup 的 defaults 对象字面量里被
+//   写、无人读（只写不读）；③ 新增嵌套块后代码只读 `cfg.zzBlock`，块内
+//   子键零实现。
+// - **会误红（fail-closed）**：真实读取走 `cfg['key']` 字符串下标会被漏判
+//   （当前树无此形态；真出现时按红提示人工复核，不要为过测改写实现）。
+// - **正则启发式两处失手**（合成用例证实，当前语料未触发）：`if (…)
+//   /re/.test(x)` 的 `/re/` 被当成除法、`x! / 2` 的 `/` 被当成正则开头。
 
 /** 守卫用的扫描语料：`src/**` 实现文件（排除 `*.d.ts`）+ 仓库根 `*.ts`。 */
 function collectScanCorpus(): string[] {
@@ -343,7 +358,7 @@ function escapeRe(s: string): string {
  * 没有实现引用的键。每条都必须写明「谁消费它」的证据路径。
  *
  * 严禁「扫不到就跳过」的隐式逻辑——新增豁免必须同时改下面那条
- * 「豁免集合恰好是 defaultAccount」的断言，让放宽显式可见。
+ * 「豁免集合恰好是 defaultAccount + mediaMaxMb」的断言，让放宽显式可见。
  */
 const CONFIG_KEY_EXEMPTIONS: Record<string, string> = {
   defaultAccount:
@@ -351,23 +366,35 @@ const CONFIG_KEY_EXEMPTIONS: Record<string, string> = {
     'node_modules/openclaw/dist/account-helpers-*.mjs 内 resolveConfiguredDefaultAccountId() ' +
     '读 channels?.[e]?.defaultAccount；同 dist/spawn-plan-*.mjs 的 ' +
     'resolveSpawnChannelAccountId() 读 cfg.channels?.[t]?.defaultAccount；' +
-    '且框架 bundled-channel-config-schema.js 里 WhatsApp / GoogleChat 等内置通道同样声明该键' +
-    '（属框架统一的通道账号约定，非插件自有配置）。插件侧走 resolveDefaultQQBotAccountId()。',
+    '且框架 dist/plugin-sdk/bundled-channel-config-schema.js 里 WhatsApp / GoogleChat ' +
+    '等内置通道的 config schema 同样声明该键' +
+    '（属框架统一的通道账号约定，非插件自有配置；同目录 ' +
+    'dist/bundled-channel-config-metadata.generated-*.mjs 亦可交叉核对）。' +
+    '插件侧走 resolveDefaultQQBotAccountId()。',
+  mediaMaxMb:
+    '框架侧消费，插件不读。证据：node_modules/openclaw/dist/media-runtime-*.mjs 按 ' +
+    'accounts[acct].mediaMaxMb ?? channels[id].mediaMaxMb 兜底读取（媒体大小上限）；' +
+    '框架内置通道 schema（dist/plugin-sdk/bundled-channel-config-schema.js 的 ' +
+    'WhatsAppConfigSchema）同样声明该键。插件侧只在 src/setup/finalize.ts 的 ' +
+    'defaults 字面量写下默认值交给框架读——属「只写不读」，见守卫头注释已知限制②。',
 };
 
 /**
- * 键的「有实现」判据：出现在**成员访问**（`cfg.key`）或**对象字面量 /
- * 解构**（`{ key: … }` / `{ key }`）位置。
+ * 键的「有实现」判据：出现在**成员访问**（`cfg.key`）或**解构**（`{ key }` /
+ * `const { key } = cfg`）位置。
  *
  * 只认标识符出现会太松（`name` / `max` / `path` 这类通用词在无关代码里
- * 满地都是）；只认成员访问又会太紧（`mediaMaxMb` 只在 setup 里以字面量
- * 写下、交给框架读）。两者取并集，既排除「只在注释/字符串/类型声明里
- * 出现」，又不误伤合法写法。
+ * 满地都是）；**不认 `{ key: value }` 这种纯写入**——写进 defaults 字面量
+ * 交给框架读的键（如 `mediaMaxMb`）走 CONFIG_KEY_EXEMPTIONS 显式豁免，
+ * 而不是靠写入位置侥幸过关（那正是守卫头注释已知限制②「只写不读」的
+ * 来源）。两者取并集，既排除「只在注释/字符串/类型声明里出现」，又排除
+ * 「只写不读」。
  */
 function hasImplementationEvidence(code: string, key: string): boolean {
   const k = escapeRe(key);
   if (new RegExp(`\\.${k}\\b`).test(code)) return true;
-  if (new RegExp(`[{,]\\s*${k}\\s*[:,}]`).test(code)) return true;
+  // 只认解构/简写位置（`{ key }`、`{ key, … }`、`{ …, key }`），不认 `{ key: value }` 写入
+  if (new RegExp(`[{,]\\s*${k}\\s*[,}]`).test(code)) return true;
   return false;
 }
 
@@ -641,13 +668,13 @@ async function main() {
     );
   });
 
-  await test('配置键豁免清单恰好是 defaultAccount（新增豁免必须显式改这条断言）', () => {
+  await test('配置键豁免清单恰好是 defaultAccount + mediaMaxMb（新增豁免必须显式改这条断言）', () => {
     // 豁免是「显式、带理由」的白名单，不是「扫不到就跳过」的隐式逻辑。
     // 锁死集合大小，防止日后静默放宽。
     assert.deepStrictEqual(
       Object.keys(CONFIG_KEY_EXEMPTIONS).sort(),
-      ['defaultAccount'],
-      `配置键豁免清单应恰好是 ['defaultAccount']，实际是 ${JSON.stringify(Object.keys(CONFIG_KEY_EXEMPTIONS))}。` +
+      ['defaultAccount', 'mediaMaxMb'],
+      `配置键豁免清单应恰好是 ['defaultAccount', 'mediaMaxMb']，实际是 ${JSON.stringify(Object.keys(CONFIG_KEY_EXEMPTIONS))}。` +
         `新增豁免必须同时更新本条断言（并在本文件里写明理由与证据路径）。`,
     );
     // 每条豁免都必须带非空理由
@@ -659,16 +686,21 @@ async function main() {
     }
   });
 
-  await test('豁免键 defaultAccount 在 src/ 内确实零引用（豁免仍然成立）', () => {
+  await test('豁免键 defaultAccount 在 src/ 内确实零代码引用（豁免仍然成立）', () => {
     // 反向断言：防止「插件哪天自己开始消费 defaultAccount 了、豁免却还留着」
     // ——那种情况下豁免应当被删掉（走正常的「有实现引用」路径），而不是继续挂豁免。
+    // 扫的是剥掉注释/字符串/正则/类型声明体**之后**的代码文本：注释或类型
+    // 声明里提到 defaultAccount 不算消费（否则 src/ 里一句注释就能把豁免
+    // 误判成失效）。
     const corpus = collectScanCorpus();
-    const raw = corpus.map((f) => readFileSync(f, 'utf8'));
-    const hits = corpus.filter((_, i) => new RegExp('\\bdefaultAccount\\b').test(raw[i]));
+    const code = corpus.map((f) => stripDeclarationBodies(lexToCodeOnly(readFileSync(f, 'utf8'))));
+    const hits = corpus.filter((_, i) => new RegExp('\\bdefaultAccount\\b').test(code[i]));
     assert.deepStrictEqual(
       hits,
       [],
-      `defaultAccount 在以下文件里出现了，豁免已不成立（应删掉豁免、走实现引用路径）：${hits.join(', ')}`,
+      `defaultAccount 在以下文件的代码（剥除注释/字符串/类型声明体后）里出现了：${hits.join(', ')}。` +
+        `若属插件侧真实消费，豁免已不成立——应删掉豁免、改走实现引用路径；` +
+        `若只是同名巧合标识符，请人工复核后在 CONFIG_KEY_EXEMPTIONS 的理由里说明。`,
     );
   });
 
@@ -961,6 +993,58 @@ async function main() {
       r.ok,
       false,
       'progressCard.reserveQuota 应已从 schema 删除（残留配置被拒收是升级可见的 Breaking 信号，CHANGELOG 已注明）',
+    );
+  });
+
+  await test('urlDirectUpload 已删除（顶层残留会被真实校验器拒收，#141）', () => {
+    // #141：urlDirectUpload 曾被完整声明（TS 类型 + manifest 顶层/accounts.<id>/
+    // uiHints 三处，UI 文案还承诺自动回退）但 src/ 内零实现，本分支连同声明面
+    // 一并删除。反向断言：升级后老配置若残留该键，必须被真实校验器拒收
+    // （validatePluginSchemaValue，与 config validate / Control UI 同源）——
+    // 否则它会变成「留着被静默忽略」的死配置面。
+    const validator = fw.validator;
+    const r = validator.r({
+      origin: 'external',
+      schema: qqbotSchema,
+      cacheKey: 'channel:qqbot',
+      value: {
+        appId: '102030405',
+        clientSecret: 'x'.repeat(32),
+        urlDirectUpload: true,
+      },
+      applyDefaults: true,
+    });
+    assert.strictEqual(
+      r.ok,
+      false,
+      'channels.qqbot.urlDirectUpload 应已从 schema 删除：升级后残留该键会导致配置被拒收' +
+        '（config validate 报 must not have additional properties，网关 loadConfig 抛 ' +
+        'InvalidConfigError、无法启动）——升级可见的 Breaking 信号，CHANGELOG 已注明',
+    );
+  });
+
+  await test('urlDirectUpload 已删除（accounts.<id> 残留会被真实校验器拒收，#141）', () => {
+    // 同上，但落在多账号段里：accounts.<id> 的 schema 是独立一份，须单独
+    // 证明残留键同样被拒收。
+    const validator = fw.validator;
+    const r = validator.r({
+      origin: 'external',
+      schema: qqbotSchema,
+      cacheKey: 'channel:qqbot',
+      value: {
+        appId: '102030405',
+        clientSecret: 'x'.repeat(32),
+        accounts: {
+          legacy: { appId: '209030406', clientSecret: 'y'.repeat(32), urlDirectUpload: true },
+        },
+      },
+      applyDefaults: true,
+    });
+    assert.strictEqual(
+      r.ok,
+      false,
+      'channels.qqbot.accounts.<id>.urlDirectUpload 应已从 schema 删除：升级后残留该键会导致配置被拒收' +
+        '（网关 loadConfig 抛 InvalidConfigError、无法启动）——CHANGELOG 已注明',
     );
   });
 
