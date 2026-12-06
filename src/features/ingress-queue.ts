@@ -52,6 +52,7 @@ import { shortId } from '../utils/redaction.js';
 import type { ResolvedQQBotAccount } from '../types.js';
 import { getAdapters } from '../adapter/resolve.js';
 import { resolveGroupConfigFromAccount } from '../config.js';
+import { captureLocalArrivalMs } from './arrival-stamp.js';
 import { buildIngressPayload, type QQBotIngressPayload } from './ingress-payload.js';
 
 /** 插件 id（同时是队列的 channelId——core 按插件隔离队列） */
@@ -490,11 +491,16 @@ export async function enqueueDurableGroupInbound(params: {
   if (groupCfg.coalesce.strategy !== 'plugin') return 'not_applicable';
 
   const cfg = (getAdapters(runtime).getConfig?.() ?? {}) as Record<string, unknown>;
+  // 到达戳必须在**任何 await 之前**同步捕获（issue #159）——与内存合批 /
+  // c2c 防抖同源共用 `arrival-stamp.ts`。`ctx.receivedAt` 是消息进入 SDK 的
+  // 本地时刻（早于整条中间件链）；缺它 `buildIngressPayload` 会回落
+  // `Date.now()`，取到链尾时刻、被附件下载耗时污染 ⇒ durable 行到达序被拖后。
   const payload = buildIngressPayload({
     ctx,
     msg,
     accountId: account.accountId,
     groupOpenid,
+    receivedAtMs: captureLocalArrivalMs(ctx),
     cfg,
   });
   const queued = await enqueueGroupInbound(runtime, account.accountId, payload, log);
