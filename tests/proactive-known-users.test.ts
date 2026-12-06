@@ -9,7 +9,13 @@
  * 4. **TTL**：超过 TTL 未交互的条目被淘汰；
  * 5. **语义不变**：键仍是 `accountId:type:openid`，`firstInteractionAt`
  *    保留首次交互时刻，昵称沿用最近一次非空昵称；
- * 6. **日志脱敏**：INFO 日志不得落完整 openid（根级 Security 红线）。
+ * 6. **日志脱敏**：INFO 日志不得落完整 openid（根级 Security 红线）；
+ * 7. **读错保护（#151 review）**：非 ENOENT 读错不得把空表当权威快照——
+ *    已有 `known-users.json` 不被空内容覆盖，查询面不抛；
+ * 8. **写失败重试（#151 review）**：写/rename 失败保留 dirty 退避重试
+ *    （3 次上限，之后等下次 recordKnownUser 重新计次）；
+ * 9. **唯一临时文件（#151 review）**：tmp 文件名带 pid+UUID、`wx` 独占创建、
+ *    失败后不留遗留 tmp。
  *
  * 运行方式: npx tsx tests/proactive-known-users.test.ts
  */
@@ -42,6 +48,7 @@ const {
   flushKnownUsers,
   setKnownUsersStorageDirForTest,
   resetKnownUsersStateForTest,
+  setFlushDebounceMsForTest,
 } = await import('../src/features/proactive.ts');
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqbot-known-users-'));
@@ -80,6 +87,38 @@ function countWrites<T>(fn: () => Promise<T>): Promise<{ result: T; writes: numb
     .finally(() => {
       (fs.promises as unknown as Record<string, unknown>).writeFile = original;
     });
+}
+
+const sleep = (ms: number): Promise<void> => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/** 轮询等待条件成立（供异步重试链路的断言用） */
+async function waitFor(cond: () => boolean, label: string, timeoutMs = 3_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (cond()) return;
+    await sleep(20);
+  }
+  throw new Error(`waitFor 超时：${label}`);
+}
+
+/** 临时替换对象上的方法（沿用 countWrites 的猴子补丁做法），返回恢复函数 */
+function patchFn(obj: object, name: string, impl: (...args: never[]) => unknown): () => void {
+  const holder = obj as unknown as Record<string, unknown>;
+  const original = holder[name];
+  holder[name] = impl as unknown;
+  return () => {
+    holder[name] = original;
+  };
+}
+
+/** 构造带 code 的注入错误（模拟 EACCES 等非 ENOENT 读错） */
+function errWithCode(code: string): Error {
+  return Object.assign(new Error(`${code}: injected by test`), { code });
+}
+
+/** 列出数据目录里遗留的 tmp 文件 */
+function leftoverTmpFiles(): string[] {
+  return fs.readdirSync(tmpDir).filter((f) => f.startsWith('known-users.json.') && f.endsWith('.tmp'));
 }
 
 console.log('\n=== proactive 已知用户记账（issue #133） ===');
@@ -224,7 +263,183 @@ await test('落盘是原子写（临时文件 + rename），不留半截文件',
   });
   await flushKnownUsers();
   assert.ok(fs.existsSync(knownUsersFile), '目标文件应存在');
-  assert.ok(!fs.existsSync(`${knownUsersFile}.tmp`), '临时文件应已被 rename 掉');
+  assert.deepEqual(
+    leftoverTmpFiles(),
+    [],
+    `临时文件应已被 rename 掉（唯一文件名形态 known-users.json.<pid>.<uuid>.tmp），实际遗留: ${leftoverTmpFiles().join(', ')}`,
+  );
+});
+
+// ===== #151 review：读错保护 / 写失败重试 / 唯一临时文件 =====
+
+await test('读错保护：非 ENOENT 读错不得把空表当权威快照（已有文件不被覆盖，查询面不抛）', async () => {
+  setKnownUsersStorageDirForTest(tmpDir);
+  resetKnownUsersStateForTest();
+  setFlushDebounceMsForTest(25); // 加速退避重试窗口
+  fs.rmSync(knownUsersFile, { force: true });
+  const existing = [
+    { type: 'c2c', openid: 'KEEP-1', accountId: 'default', firstInteractionAt: Date.now(), lastInteractionAt: Date.now() },
+    { type: 'group', openid: 'KEEP-2', accountId: 'acc1', firstInteractionAt: Date.now(), lastInteractionAt: Date.now() },
+  ];
+  fs.writeFileSync(knownUsersFile, JSON.stringify(existing), 'utf-8');
+  const before = fs.readFileSync(knownUsersFile, 'utf-8');
+
+  // 同时注入异步（fs.promises.readFile）与同步（fs.readFileSync）读错（EACCES）。
+  // 断言用读走补丁前的原函数，避免注入错误把断言本身炸掉。
+  const realReadFileSync = fs.readFileSync.bind(fs);
+  const restoreAsyncRead = patchFn(fs.promises, 'readFile', async () => {
+    throw errWithCode('EACCES');
+  });
+  const restoreSyncRead = patchFn(fs, 'readFileSync', () => {
+    throw errWithCode('EACCES');
+  });
+  try {
+    // 查询面（ensureLoadedSync）：读错不得抛，退化为 pending 视图
+    const found = getKnownUser('c2c', 'KEEP-1', 'default');
+    assert.equal(found, undefined, '读错时查询退化为临时视图（不抛错即可）');
+
+    // 异步路径：record + flush 必须被阻塞，不能把空表写回
+    recordKnownUser({
+      type: 'c2c', openid: 'NEWBIE', accountId: 'default', lastInteractionAt: Date.now(),
+    });
+    await flushKnownUsers(); // 应被「无权威快照」守卫跳过
+    // 覆盖两次退避重试（25×2=50ms、25×4=100ms）直至暂停
+    await sleep(600);
+    assert.equal(
+      realReadFileSync(knownUsersFile, 'utf-8'),
+      before,
+      '读错期间 known-users.json 必须保持原样（不得被空表覆盖）',
+    );
+    assert.deepEqual(leftoverTmpFiles(), [], '读错期间不得产生遗留 tmp 文件');
+  } finally {
+    restoreAsyncRead();
+    restoreSyncRead();
+  }
+
+  // 恢复后：既有用户 + 读错期间的增量都必须保住（无数据丢失）
+  await flushKnownUsers();
+  const after = JSON.parse(fs.readFileSync(knownUsersFile, 'utf-8')) as Array<{ openid: string }>;
+  const openids = after.map((u) => u.openid).sort();
+  assert.deepEqual(openids, ['KEEP-1', 'KEEP-2', 'NEWBIE'], '恢复后既有用户与增量应合并落盘');
+  setFlushDebounceMsForTest(null);
+});
+
+await test('写失败重试：写盘失败保留 dirty 退避重试，最终成功落盘', async () => {
+  setKnownUsersStorageDirForTest(tmpDir);
+  resetKnownUsersStateForTest();
+  setFlushDebounceMsForTest(25);
+  fs.rmSync(knownUsersFile, { force: true });
+  const original = fs.promises.writeFile;
+  let writeCalls = 0;
+  const restore = patchFn(fs.promises, 'writeFile', async (...args: never[]) => {
+    writeCalls += 1;
+    if (writeCalls === 1) throw errWithCode('EACCES'); // 第一次失败，其后放行
+    return (original as (...a: never[]) => unknown)(...args);
+  });
+  try {
+    recordKnownUser({
+      type: 'c2c', openid: 'RETRY-1', accountId: 'default', lastInteractionAt: Date.now(),
+    });
+    await waitFor(
+      () => fs.existsSync(knownUsersFile)
+        && JSON.parse(fs.readFileSync(knownUsersFile, 'utf-8') as string).some((u: { openid: string }) => u.openid === 'RETRY-1'),
+      '写失败后重试应最终落盘 RETRY-1',
+    );
+    assert.ok(writeCalls >= 2, `应至少重试过一次（实际写盘调用 ${writeCalls} 次）`);
+    assert.deepEqual(leftoverTmpFiles(), [], '重试成功后不得遗留 tmp 文件');
+  } finally {
+    restore();
+  }
+  setFlushDebounceMsForTest(null);
+});
+
+await test('写失败上限：连续失败 3 次后暂停自动重试，新的 recordKnownUser 重新计次', async () => {
+  setKnownUsersStorageDirForTest(tmpDir);
+  resetKnownUsersStateForTest();
+  setFlushDebounceMsForTest(25);
+  fs.rmSync(knownUsersFile, { force: true });
+  let writeCalls = 0;
+  const restore = patchFn(fs.promises, 'writeFile', async () => {
+    writeCalls += 1;
+    throw errWithCode('EACCES'); // 一直失败
+  });
+  try {
+    recordKnownUser({
+      type: 'c2c', openid: 'FAIL-1', accountId: 'default', lastInteractionAt: Date.now(),
+    });
+    // 尝试序列：去抖 25ms → 退避 50ms → 退避 100ms = 3 次尝试后暂停
+    await sleep(1_000);
+    assert.equal(writeCalls, 3, `连续失败应在 3 次尝试后暂停（实际 ${writeCalls} 次）`);
+    await sleep(600);
+    assert.equal(writeCalls, 3, '暂停后不得继续自动重试');
+
+    // 新的记账活动 ⇒ 重新计次再试
+    recordKnownUser({
+      type: 'c2c', openid: 'FAIL-2', accountId: 'default', lastInteractionAt: Date.now(),
+    });
+    await waitFor(() => writeCalls > 3, '新 recordKnownUser 后应重新尝试落盘');
+  } finally {
+    restore();
+  }
+  setFlushDebounceMsForTest(null);
+});
+
+await test('唯一临时文件名 + wx 独占创建：两次落盘的 tmp 路径互不相同', async () => {
+  setKnownUsersStorageDirForTest(tmpDir);
+  resetKnownUsersStateForTest();
+  fs.rmSync(knownUsersFile, { force: true });
+  const tmpPaths: string[] = [];
+  const flags: unknown[] = [];
+  const original = fs.promises.writeFile;
+  const restore = patchFn(fs.promises, 'writeFile', async (file: never, _data: never, opts: never) => {
+    tmpPaths.push(String(file));
+    flags.push((opts as { flag?: string } | undefined)?.flag);
+    return (original as (...a: never[]) => unknown)(file, _data, opts);
+  });
+  try {
+    recordKnownUser({ type: 'c2c', openid: 'TMP-A', accountId: 'default', lastInteractionAt: Date.now() });
+    await flushKnownUsers();
+    recordKnownUser({ type: 'c2c', openid: 'TMP-B', accountId: 'default', lastInteractionAt: Date.now() });
+    await flushKnownUsers();
+  } finally {
+    restore();
+  }
+  assert.ok(tmpPaths.length >= 2, `应捕获到两次 tmp 写入（实际 ${tmpPaths.length} 次）`);
+  assert.notEqual(tmpPaths[0], tmpPaths[1], '两次落盘的 tmp 路径必须互不相同（不得用固定 .tmp）');
+  for (const p of tmpPaths) {
+    assert.match(p, /known-users\.json\.\d+\.[0-9a-f-]+\.tmp$/, `tmp 文件名应带 pid + 随机后缀：${p}`);
+  }
+  for (const flag of flags) {
+    assert.equal(flag, 'wx', 'tmp 写入必须用独占创建（flag: wx）');
+  }
+});
+
+await test('rename 失败：遗留 tmp 必须被清理，随后重试成功落盘', async () => {
+  setKnownUsersStorageDirForTest(tmpDir);
+  resetKnownUsersStateForTest();
+  setFlushDebounceMsForTest(25);
+  fs.rmSync(knownUsersFile, { force: true });
+  const original = fs.promises.rename;
+  let renameCalls = 0;
+  const restore = patchFn(fs.promises, 'rename', async (...args: never[]) => {
+    renameCalls += 1;
+    if (renameCalls === 1) throw errWithCode('EIO'); // 首次 rename 失败
+    return (original as (...a: never[]) => unknown)(...args);
+  });
+  try {
+    recordKnownUser({ type: 'c2c', openid: 'RN-1', accountId: 'default', lastInteractionAt: Date.now() });
+    await flushKnownUsers(); // 本次失败 ⇒ catch 内应 rm 掉 tmp
+    assert.deepEqual(leftoverTmpFiles(), [], 'rename 失败后不得遗留 tmp 文件');
+  } finally {
+    restore();
+  }
+  // 退避重试（rename 已恢复）应最终成功
+  await waitFor(
+    () => fs.existsSync(knownUsersFile)
+      && JSON.parse(fs.readFileSync(knownUsersFile, 'utf-8') as string).some((u: { openid: string }) => u.openid === 'RN-1'),
+    'rename 失败重试后应落盘 RN-1',
+  );
+  setFlushDebounceMsForTest(null);
 });
 
 fs.rmSync(tmpDir, { recursive: true, force: true });

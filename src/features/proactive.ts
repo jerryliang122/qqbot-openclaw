@@ -13,6 +13,7 @@ const log = createPluginLogger({ prefix: '[proactive]' });
 
 import fs from "node:fs";
 import path from "node:path";
+import { randomUUID } from "node:crypto";
 import type { ResolvedQQBotAccount } from "../types.js";
 
 // ============ 类型定义（本地） ============
@@ -98,8 +99,11 @@ import { getQQBotDataDir } from "../utils/platform.js";
 let storageDir = getQQBotDataDir("data");
 let knownUsersFile = path.join(storageDir, "known-users.json");
 
-/** 落盘去抖窗口（毫秒）：窗口内的多条消息合并成 1 次写盘 */
-const FLUSH_DEBOUNCE_MS = 5_000;
+/** 落盘去抖窗口（毫秒）：窗口内的多条消息合并成 1 次写盘（测试钩子可临时覆盖） */
+let flushDebounceMs = 5_000;
+
+/** 落盘连续失败上限：达到后暂停自动重试，等下次 recordKnownUser 再重新计次 */
+const FLUSH_MAX_ATTEMPTS = 3;
 
 /** 内存与落盘的条数上限（超限按 lastInteractionAt 淘汰最旧的） */
 const MAX_KNOWN_USERS = 5_000;
@@ -124,6 +128,8 @@ let loadGeneration = 0;
 const pendingRecords = new Map<string, Omit<KnownUser, "firstInteractionAt">>();
 /** 是否有未落盘的变更 */
 let dirty = false;
+/** 落盘连续失败次数（成功清零；达到 FLUSH_MAX_ATTEMPTS 暂停自动重试） */
+let flushFailures = 0;
 /** 去抖定时器 */
 let flushTimer: NodeJS.Timeout | null = null;
 /** 串行化的落盘链（避免并发写同一个文件） */
@@ -213,18 +219,25 @@ async function ensureLoadedAsync(): Promise<void> {
   if (!loadPromise) {
     const generation = loadGeneration;
     loadPromise = (async () => {
-      let users = new Map<string, KnownUser>();
+      // null = 没有权威快照（非 ENOENT 读错）；空 Map = 文件不存在（ENOENT）⇒ 空表即权威
+      let users: Map<string, KnownUser> | null = new Map<string, KnownUser>();
       try {
-        const raw = await fsp.readFile(knownUsersFile, "utf-8");
-        users = parseKnownUsers(raw);
+        users = parseKnownUsers(await fsp.readFile(knownUsersFile, "utf-8"));
       } catch (err) {
         const code = (err as { code?: string } | null)?.code;
         if (code !== "ENOENT") {
-          log.warn(`Failed to load known users: ${err instanceof Error ? err.message : String(err)}`);
+          // 非 ENOENT 读错（权限 / IO 等）⇒ **不能把空表当权威快照装进内存**：
+          // 否则后续落盘会把空表写回、抹掉磁盘上的既有用户。这里不装表、
+          // 不触发落盘（knownUsersLoaded 保持 false ⇒ flushKnownUsers 跳过写盘），
+          // pendingRecords 保留，下次 ensureLoadedAsync 调用（或落盘重试）再读。
+          log.warn(`Failed to load known users (file kept untouched, will retry): ${err instanceof Error ? err.message : String(err)}`);
+          users = null;
         }
+        // ENOENT ⇒ 文件不存在：空表就是权威快照（首次安装形态）
       }
       // 状态已被重置（代次变化）⇒ 本次结果作废，交给下一次加载
       if (generation !== loadGeneration) return;
+      if (!users) return;
       installLoaded(users);
       if (dirty) scheduleFlush();
     })().finally(() => {
@@ -232,6 +245,23 @@ async function ensureLoadedAsync(): Promise<void> {
     });
   }
   await loadPromise;
+}
+
+/**
+ * 同步读盘的尽力而为结果：null = 非 ENOENT 读错（无权威快照，文件保持不动）；
+ * 空 Map = 文件不存在（ENOENT）/ 空 JSON 数组 / JSON 损坏（损坏沿既有口径视为空表）。
+ */
+function readKnownUsersSyncBestEffort(): Map<string, KnownUser> | null {
+  try {
+    return parseKnownUsers(fs.readFileSync(knownUsersFile, "utf-8"));
+  } catch (err) {
+    const code = (err as { code?: string } | null)?.code;
+    if (code !== "ENOENT") {
+      log.warn(`Failed to load known users (file kept untouched, will retry): ${err instanceof Error ? err.message : String(err)}`);
+      return null;
+    }
+    return new Map<string, KnownUser>();
+  }
 }
 
 /**
@@ -243,57 +273,83 @@ function ensureLoadedSync(): Map<string, KnownUser> {
   if (knownUsersLoaded && knownUsersCache) return knownUsersCache;
   // 异步加载正在进行 ⇒ 不抢共享状态（避免把刚并入的增量覆盖掉）
   if (loadPromise) {
-    let users = new Map<string, KnownUser>();
-    try {
-      users = parseKnownUsers(fs.readFileSync(knownUsersFile, "utf-8"));
-    } catch {
-      /* 文件不存在/损坏 ⇒ 空表 */
-    }
+    // 只读出尽力而为的临时视图（不装表）：无论读成功与否都不动共享状态
+    const users = readKnownUsersSyncBestEffort() ?? new Map<string, KnownUser>();
     for (const [key, user] of pendingRecords) applyRecord(users, key, user);
     return users;
   }
-  let users = new Map<string, KnownUser>();
-  try {
-    users = parseKnownUsers(fs.readFileSync(knownUsersFile, "utf-8"));
-  } catch {
-    /* 文件不存在/损坏 ⇒ 空表 */
+  const loaded = readKnownUsersSyncBestEffort();
+  if (!loaded) {
+    // 非 ENOENT 读错 ⇒ 不能把空表装成权威快照（否则落盘会抹掉既有文件）：
+    // 退化为只看 pending 增量的临时视图，不标记已加载 ⇒ flush 保持阻塞，下次查询重试。
+    const view = new Map<string, KnownUser>();
+    for (const [key, user] of pendingRecords) applyRecord(view, key, user);
+    return view;
   }
-  return installLoaded(users);
+  return installLoaded(loaded);
 }
 
 /**
- * 安排一次去抖落盘（窗口内的多条记录合并成 1 次写盘）
+ * 安排一次去抖落盘（窗口内的多条记录合并成 1 次写盘）。
+ * `delayMs` 供写失败退避重试复用（去抖窗口 × 2^失败数）；不传即普通去抖窗口。
  */
-function scheduleFlush(): void {
+function scheduleFlush(delayMs = flushDebounceMs): void {
   dirty = true;
   if (flushTimer) return; // 窗口内已有定时器 ⇒ 合并进同一次写盘
   flushTimer = setTimeout(() => {
     flushTimer = null;
     void flushKnownUsers();
-  }, FLUSH_DEBOUNCE_MS);
+  }, delayMs);
   // unref：不让落盘定时器吊住进程退出
   if (typeof flushTimer.unref === "function") flushTimer.unref();
 }
 
 /**
  * 立即落盘（异步）。返回的 promise 可被 await（测试 / 运维脚本用）。
+ *
+ * 失败语义：写 / rename / 「读盘失败导致无法安全落盘」都算本次落盘失败——
+ * **保留 dirty** 并按退避窗口重试（去抖 × 2^连续失败数），连续失败达
+ * `FLUSH_MAX_ATTEMPTS` 后暂停自动重试；下次 `recordKnownUser` 会重新计次再试。
+ * 成功才清 `dirty` / 计数，不会因重试产生重复内容。
  */
 export function flushKnownUsers(): Promise<void> {
   flushChain = flushChain
     .then(async () => {
       if (!knownUsersLoaded) await ensureLoadedAsync();
-      const users = knownUsersCache ?? new Map<string, KnownUser>();
+      // 读盘失败（非 ENOENT）⇒ 内存里没有权威快照。此时落盘会把空表写回、
+      // 抹掉磁盘上的既有用户 ⇒ 视为本次落盘失败：保留 dirty，走退避重试/上限。
+      if (!knownUsersLoaded || !knownUsersCache) {
+        throw new Error("skip flush: no authoritative known-users snapshot (previous read failed)");
+      }
+      const users = knownUsersCache;
       pruneUsers(users);
-      const data = Array.from(users.values());
-      await fsp.mkdir(storageDir, { recursive: true });
-      // 原子写：先写临时文件再 rename（避免半截文件）
-      const tmpFile = `${knownUsersFile}.tmp`;
-      await fsp.writeFile(tmpFile, JSON.stringify(data), "utf-8");
-      await fsp.rename(tmpFile, knownUsersFile);
+      const data = JSON.stringify(Array.from(users.values()));
+      // 唯一临时文件名 + 独占创建（wx）：固定 `<file>.tmp` 会跟随低权限本地
+      // 用户预置的符号链接（writeFile 截断任意可写文件），并发写也会互相踩同一路径。
+      const tmpFile = `${knownUsersFile}.${process.pid}.${randomUUID()}.tmp`;
+      try {
+        await fsp.mkdir(storageDir, { recursive: true });
+        await fsp.writeFile(tmpFile, data, { encoding: "utf-8", flag: "wx" });
+        await fsp.rename(tmpFile, knownUsersFile);
+      } catch (err) {
+        // 写 / rename 失败 ⇒ 清理遗留临时文件（不掩盖原错误）
+        await fsp.rm(tmpFile, { force: true }).catch(() => {});
+        throw err;
+      }
       dirty = false;
+      flushFailures = 0;
     })
     .catch((err) => {
-      log.error(`Failed to save known users: ${err instanceof Error ? err.message : String(err)}`);
+      flushFailures += 1;
+      const message = err instanceof Error ? err.message : String(err);
+      if (flushFailures >= FLUSH_MAX_ATTEMPTS) {
+        // 达上限：暂停自动重试（不再排定时器），dirty 保持 true；
+        // 下次 recordKnownUser 会重新计次并再试。
+        log.error(`Failed to save known users (${flushFailures} consecutive failures; pausing auto-retry until next record): ${message}`);
+      } else {
+        log.error(`Failed to save known users (retry scheduled): ${message}`);
+        scheduleFlush(flushDebounceMs * 2 ** flushFailures); // 退避：去抖窗口 × 2^失败数
+      }
     });
   return flushChain;
 }
@@ -308,6 +364,8 @@ export function flushKnownUsers(): Promise<void> {
  */
 export function recordKnownUser(user: Omit<KnownUser, "firstInteractionAt">): void {
   const key = getUserKey(user.type, user.openid, user.accountId);
+  // 新的记账活动 ⇒ 重新给落盘重试预算（连续失败上限只在「无新活动」时生效）
+  flushFailures = 0;
 
   if (!knownUsersLoaded) {
     // 首次加载未完成 ⇒ 先攒着，等加载完再合并（否则会覆盖掉文件里的旧记录）
@@ -382,6 +440,7 @@ export function setKnownUsersStorageDirForTest(dir: string | null): void {
   loadGeneration += 1;
   pendingRecords.clear();
   dirty = false;
+  flushFailures = 0;
   if (flushTimer) {
     clearTimeout(flushTimer);
     flushTimer = null;
@@ -398,6 +457,15 @@ export function resetKnownUsersStateForTest(): void {
   loadGeneration += 1;
   pendingRecords.clear();
   dirty = false;
+  flushFailures = 0;
+}
+
+/**
+ * 测试用：覆盖落盘去抖窗口（毫秒），让写失败退避重试在测试里足够快。
+ * 生产路径不调用；传 `null` 恢复默认值。
+ */
+export function setFlushDebounceMsForTest(ms: number | null): void {
+  flushDebounceMs = ms ?? 5_000;
 }
 
 // ============ 主动发送消息 ============

@@ -364,6 +364,24 @@ await test('A9: 凭据暂存备份机制已移除（issue #143）——只有 ap
   assert.strictEqual(resolveDefaultQQBotAccountId(cfg), 'live');
 });
 
+await test('A10: 命名账号全部无 appId → 回退 default，而不是第一个命名账户（#151 review：backup 兼容分支已删）', () => {
+  const cfg = {
+    channels: {
+      qqbot: {
+        accounts: {
+          ghost1: { clientSecret: 's' }, // 无 appId：listQQBotAccountIds 不枚举 → 永不被启动
+          ghost2: { appId: '', clientSecret: 's' }, // 空 appId 同样不可运行
+        },
+      },
+    },
+  } as never;
+  assert.strictEqual(
+    resolveDefaultQQBotAccountId(cfg),
+    'default',
+    '命名账号均无 appId 时必须走旧回退返回 default（选中一个永不被启动的账号 = 框架主动发送解析到死账号）',
+  );
+});
+
 // ── 汇总 ──
 
 console.log(`\n${passed} passed, ${failed} failed`);
