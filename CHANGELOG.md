@@ -19,7 +19,7 @@
 - **移除 3 个 agent 工具及 secret-input 链路**：`qqbot_platform_api`（平台 REST 通用调用）、`qqbot_remind`（定时提醒）、`qqbot_secret_input`（聊天密钥输入）不再注册；`src/tools/**`、`src/middleware/secret-capture.ts`、`src/features/secret-input-store.ts` 一并删除，`openclaw.plugin.json` 的 `contracts.tools` 与 `skills` 声明同步移除。
   - **迁移**：定时提醒改用框架 `cron` 工具；密钥写入改用 `openclaw secrets` CLI；QQ 平台 REST API 不再随插件提供调用工具（SDK `bot.api` 通用网关仍在，但插件侧无暴露面）；频道/子频道 API 的 skill（`skills/qqbot-channel`）一并移除，见下条。
 - **移除 `skills/qqbot-channel`**（频道 API skill：notes / posts / schedules）：宿主 AI 不再加载该 skill。
-- **配置面**：账户级配置键 `channels.qqbot.commands`（`commands.native`，指令面板开关）随面板同步退役，manifest schema 已同步删除，插件不再读取该键。**残留该键不会导致配置被拒收**（框架不对 `channels.qqbot` 做未知键强制校验，插件侧也只读已知字段 ⇒ 该键被忽略），但建议从配置中删除以免误导；`openclaw doctor` 是否会提示未知键未经验证。
+- **配置面**：账户级配置键 `channels.qqbot.commands`（`commands.native`，指令面板开关）随面板同步退役，manifest schema 已同步删除，插件不再读取该键。⚠️ **残留该键会被框架拒收**（钉版 2026.11.12 实测：`openclaw config validate` 报 `must not have additional properties: "commands"`，网关 `loadConfig` 抛 `InvalidConfigError` ⇒ 网关起不来）——**升级前必须从 `openclaw.json` 删除**。框架会把插件 manifest 的 `channelConfigs.<id>.schema` 登记为该通道的校验 schema 并强制校验未知键（`additionalProperties: false`），不是「未知键被忽略」。
 - **无需改配置的用户**：若你从未用过 `/bot-*` 命令，本次升级**不需要改动 `openclaw.json`**——`/bot-streaming`、`/bot-group-always` 当年写入配置的值（`streaming.mode` / `defaultRequireMention`）继续生效，流式与群 @ 行为不变；只是今后切换这两个开关要直接改配置（命令入口已移除）。
 - **不受影响的能力**：ask_user 按钮问答、命令执行审批（按钮流）、房间事件、群合批、流式回复、STT/TTS、进度卡、typing、Webhook/WebSocket 双传输、用户输入 `/` 开头文本的通用斜杠旁路（openclaw 原生文本指令仍正常路由）均保持不变。
 
@@ -33,7 +33,7 @@
 ### ⚠️ 破坏性变更（Breaking）：移除死配置 `urlDirectUpload`
 
 - **移除配置键 `channels.qqbot.urlDirectUpload`（含 `accounts.<id>.urlDirectUpload`）**（issue #141）：该键此前在配置面被完整声明（TS 类型 + manifest schema 三处 + Control UI 提示），UI 帮助文案还承诺「失败自动回退为下载后 Base64 上传」——但插件侧**从未实现**（`src/` 内除类型声明外零引用；`src/outbound/media-send.ts` 只在**调用方本来就给** base64 / data URL 时才走 base64，**没有**「公网 URL 失败 → 下载后转 Base64 上传」这条回退路径）。用户按 manifest / UI 配置该键**完全无效**，是一句假承诺。
-  - **升级指引**：从配置中**删除** `urlDirectUpload` 键。该键此前从未生效，**删除后行为不变**（公网 URL 仍按原路径交给 SDK 直传）。
+  - **升级指引（必须执行）**：升级前从 `openclaw.json` **删除** `urlDirectUpload` 键——顶层 `channels.qqbot.urlDirectUpload` 与 `channels.qqbot.accounts.<id>.urlDirectUpload` **两处都要删**。该键此前从未生效，删除后**运行行为不变**（公网 URL 仍按原路径交给 SDK 直传）；但**残留该键会被框架拒收**：框架把插件 manifest 的 `channelConfigs.<id>.schema` 登记为该通道的校验 schema 并强制校验未知键（钉版 2026.11.12 实测）——`openclaw config validate` 报 `channels.qqbot: invalid config for plugin qqbot: must not have additional properties: "urlDirectUpload"`，网关启动路径 `loadConfig` 直接抛 `InvalidConfigError` ⇒ **网关起不来**。
   - **配置面同步**：`src/types.ts` 与 `openclaw.plugin.json` 的三处（顶层 schema / `accounts.<id>` schema / `uiHints`）已全部移除。
 - **新增通用守卫：manifest 声明的每个配置键必须在插件实现内有对应读取**（`tests/manifest-config-schema.test.ts`）：键集合取 manifest schema **递归全量**（顶层 + `accounts.<id>` + `groups.<id>` + 各嵌套块），扫描面为 `src/**` 实现文件 + 仓库根 `*.ts`（排除 `*.d.ts`），判定前按语法边界剥离注释 / 字符串 / 正则字面量与 `interface`·`type` **声明体**（模板字面量 `${}` 插值保留）——因此「键只躲在类型声明里」会被判为**未实现**，正是 #141 的形态。豁免清单显式且被锁死（当前仅 `defaultAccount`：框架侧消费、插件零引用）。
 
