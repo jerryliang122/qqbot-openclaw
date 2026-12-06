@@ -10,6 +10,8 @@
  */
 import type { Middleware } from '@tencent-connect/qqbot-nodejs';
 import { getPairingApi } from '../adapter/pairing.js';
+import { normalizeAllowFromEntry, normalizeAllowFromList } from '../utils/allow-from.js';
+import { shortId } from '../utils/redaction.js';
 import { DEFAULT_ACCOUNT_ID } from '../config.js';
 import {
   ACCESS_NOTICE_SEND_TIMEOUT_MS,
@@ -49,7 +51,7 @@ export function dynamicAccessControl(params: {
       : (p?.c2cMode as string) ?? 'allowlist';
 
     if (mode === 'disabled') {
-      ctx.log?.info?.(`[access] blocked ${isGroup ? 'group' : 'c2c'} from ${ctx.message.senderId}: policy disabled`);
+      ctx.log?.info?.(`[access] blocked ${isGroup ? 'group' : 'c2c'} from ${shortId(ctx.message.senderId)}: policy disabled`);
       ctx.stop('access:policy_disabled');
       return;
     }
@@ -59,17 +61,24 @@ export function dynamicAccessControl(params: {
     }
 
     // allowlist / pairing：c2c 用 allowFrom，group 用 groupAllowFrom
-    const allowList = isGroup
+    // 归一口径见 utils/allow-from.ts（与 core formatAllowFrom 钩子语义一致）；
+    // 「空名单 ⇒ 开放」的长度判断基于**原始**名单——纯空白条目归一后为空，
+    // 不应把「写了无效条目」翻转成开放。
+    const rawAllowList: string[] = isGroup
       ? ((p?.groupAllowFrom as string[]) ?? [])
       : ((p?.allowFrom as string[]) ?? []);
-    if (!allowList.length || allowList.includes('*')) {
+    const allowList = normalizeAllowFromList(rawAllowList);
+    if (!rawAllowList.length || allowList.includes('*')) {
       await next();
       return;
     }
 
-    const id = isGroup
+    // 匹配用归一化结论；回告文案 / 节流键沿用原始 id（平台真实形态，
+    // 用户照抄进配置才与平台一致），两者不得混用。
+    const rawId = isGroup
       ? (ctx.message.groupOpenid ?? '')
       : (ctx.message.senderId as string);
+    const id = normalizeAllowFromEntry(rawId);
     if (allowList.includes(id)) {
       await next();
       return;
@@ -88,9 +97,9 @@ export function dynamicAccessControl(params: {
     // 未匹配 → 拒绝 + 回告原因（诊断入口，见 features/access-notice.ts 边界说明）
     const listLabel = isGroup ? 'groupAllowFrom' : 'allowFrom';
     ctx.log?.info?.(
-      `[access] blocked ${isGroup ? 'group' : 'c2c'} from ${id}: not in ${listLabel}`,
+      `[access] blocked ${isGroup ? 'group' : 'c2c'} from ${shortId(rawId)}: not in ${listLabel}`,
     );
-    await notifyNotAllowlisted(ctx, { accountId, isGroup, id, timeoutMs: noticeTimeoutMs });
+    await notifyNotAllowlisted(ctx, { accountId, isGroup, id: rawId, timeoutMs: noticeTimeoutMs });
     ctx.stop('access:not_allowlisted');
   };
 }
@@ -112,7 +121,7 @@ async function notifyNotAllowlisted(
 
   if (isGroup && !isMessageAddressedToBot(ctx.message, ctx.bot?.appId, accountId)) {
     ctx.log?.info?.(
-      `[access] group ${id} not in groupAllowFrom; skipping notice (message not addressed to bot)`,
+      `[access] group ${shortId(id)} not in groupAllowFrom; skipping notice (message not addressed to bot)`,
     );
     return;
   }
@@ -120,7 +129,7 @@ async function notifyNotAllowlisted(
   const reservation = reserveAccessNotice({ accountId, scope, id });
   if (!reservation.allowed) {
     ctx.log?.info?.(
-      `[access] notice suppressed for ${scope} ${id}: ${reservation.reason} throttle hit`,
+      `[access] notice suppressed for ${scope} ${shortId(id)}: ${reservation.reason} throttle hit`,
     );
     return;
   }
@@ -136,7 +145,7 @@ async function notifyNotAllowlisted(
     //
     // 套本地超时：请求挂住就永远走不到 ctx.stop。
     await withNoticeTimeout(ctx.bot.sendText(ctx.replyTarget, text), opts.timeoutMs);
-    ctx.log?.info?.(`[access] sent not-allowlisted notice to ${scope} ${id}`);
+    ctx.log?.info?.(`[access] sent not-allowlisted notice to ${scope} ${shortId(id)}`);
   } catch (err) {
     // 超时 = 结果不明（平台可能已投递）→ **保留冷却不回滚**，否则紧接着的
     // 下一条被拒消息会再发一遍，用户收到重复诊断；等冷却窗口过去自然恢复。
@@ -144,7 +153,7 @@ async function notifyNotAllowlisted(
       reservation.release();
     }
     ctx.log?.warn?.(
-      `[access] not-allowlisted notice send failed for ${scope} ${id}` +
+      `[access] not-allowlisted notice send failed for ${scope} ${shortId(id)}` +
         `${err instanceof NoticeSendTimeoutError ? ' (timeout, cooldown kept)' : ''}: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
@@ -165,7 +174,14 @@ async function checkPairingMode(
       channel: 'qqbot',
       accountId: opts.accountId,
     });
-    if (storeIds.includes(opts.senderId) || storeIds.includes('*')) {
+    // pairing store 与发送者同走归一化事实源（utils/allow-from.ts）：
+    // store 内是 challenge 时的原始 openid，常态下归一为恒等；两侧同向
+    // 归一不改变既有结论，仅多出对前缀 / 大小写 / 空白变体的容错。
+    const normalizedStoreIds = normalizeAllowFromList(storeIds);
+    if (
+      normalizedStoreIds.includes('*') ||
+      normalizedStoreIds.includes(normalizeAllowFromEntry(opts.senderId))
+    ) {
       await next();
       return;
     }
@@ -199,7 +215,7 @@ async function checkPairingMode(
       ].join('\n');
     }
 
-    ctx.log?.info?.(`[access] pairing required for ${opts.senderId}`);
+    ctx.log?.info?.(`[access] pairing required for ${shortId(opts.senderId)}`);
     await ctx.bot.sendText(ctx.replyTarget, reply).catch((err: unknown) => {
       ctx.log?.warn?.(`[access] pairing challenge send failed: ${err instanceof Error ? err.message : String(err)}`);
     });

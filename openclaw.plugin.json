@@ -76,7 +76,7 @@
                 }
               ]
             },
-            "description": "私聊白名单（openid；dmPolicy=allowlist 时生效）"
+            "description": "私聊白名单（openid；dmPolicy=allowlist 时生效；大写 / qqbot: 前缀 / 空白变体自动归一后匹配）"
           },
           "groupPolicy": {
             "type": "string",
@@ -100,7 +100,7 @@
                 }
               ]
             },
-            "description": "群白名单（groupOpenid；groupPolicy=allowlist 时生效）"
+            "description": "群白名单（groupOpenid；groupPolicy=allowlist 时生效；变体形态自动归一后匹配）"
           },
           "groups": {
             "type": "object",
@@ -553,7 +553,7 @@
                       }
                     ]
                   },
-                  "description": "私聊白名单（openid）"
+                  "description": "私聊白名单（openid；变体形态自动归一后匹配）"
                 },
                 "groupPolicy": {
                   "type": "string",
@@ -577,7 +577,7 @@
                       }
                     ]
                   },
-                  "description": "群白名单（groupOpenid）"
+                  "description": "群白名单（groupOpenid；变体形态自动归一后匹配）"
                 },
                 "transport": {
                   "type": "string",
@@ -995,7 +995,7 @@
         },
         "allowFrom": {
           "label": "QQ Bot 私聊白名单",
-          "help": "允许私聊的用户 openid 列表。openid 按账号隔离——A 账号的 openid 在 B 账号无效。"
+          "help": "允许私聊的用户 openid 列表。openid 按账号隔离——A 账号的 openid 在 B 账号无效。大写、qqbot: 前缀或首尾空白会自动归一后匹配。"
         },
         "groupPolicy": {
           "label": "QQ Bot 群消息策略",
@@ -1003,7 +1003,7 @@
         },
         "groupAllowFrom": {
           "label": "QQ Bot 群白名单",
-          "help": "允许响应的群 openid 列表。群 openid 同样按账号隔离。"
+          "help": "允许响应的群 openid 列表。群 openid 同样按账号隔离。变体形态（大写 / 前缀 / 空白）自动归一后匹配。"
         },
         "groups": {
           "label": "QQ Bot 群配置",
