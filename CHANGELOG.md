@@ -30,6 +30,13 @@
   - **语义变化**：配置里只有 `appId`、既无内联 secret 也无 `clientSecretFile` 的账号，现在**不再被视为已配置/可运行**（`isConfigured` 返回 false、`inspectAccount` 的 `secretStatus` 为 `missing`）；`resolveQQBotAccount` 及其调用链**不再有任何同步读盘**（issue #140 红线随之满足）。
   - `config.inspectAccount` 仍是只读巡检面（不 materialize 凭据）；内联密钥与凭据文件强制互斥、`secretStatus` 三态语义不变（`configured_unavailable` 现在只来自 `clientSecretFile`）。
 
+### ⚠️ 破坏性变更（Breaking）：移除死配置 `urlDirectUpload`
+
+- **移除配置键 `channels.qqbot.urlDirectUpload`（含 `accounts.<id>.urlDirectUpload`）**（issue #141）：该键此前在配置面被完整声明（TS 类型 + manifest schema 三处 + Control UI 提示），UI 帮助文案还承诺「失败自动回退为下载后 Base64 上传」——但插件侧**从未实现**（`src/` 内除类型声明外零引用；`src/outbound/media-send.ts` 只在**调用方本来就给** base64 / data URL 时才走 base64，**没有**「公网 URL 失败 → 下载后转 Base64 上传」这条回退路径）。用户按 manifest / UI 配置该键**完全无效**，是一句假承诺。
+  - **升级指引**：从配置中**删除** `urlDirectUpload` 键。该键此前从未生效，**删除后行为不变**（公网 URL 仍按原路径交给 SDK 直传）。
+  - **配置面同步**：`src/types.ts` 与 `openclaw.plugin.json` 的三处（顶层 schema / `accounts.<id>` schema / `uiHints`）已全部移除。
+- **新增通用守卫：manifest 声明的每个配置键必须在插件实现内有对应读取**（`tests/manifest-config-schema.test.ts`）：键集合取 manifest schema **递归全量**（顶层 + `accounts.<id>` + `groups.<id>` + 各嵌套块），扫描面为 `src/**` 实现文件 + 仓库根 `*.ts`（排除 `*.d.ts`），判定前按语法边界剥离注释 / 字符串 / 正则字面量与 `interface`·`type` **声明体**（模板字面量 `${}` 插值保留）——因此「键只躲在类型声明里」会被判为**未实现**，正是 #141 的形态。豁免清单显式且被锁死（当前仅 `defaultAccount`：框架侧消费、插件零引用）。
+
 ### 修复
 
 - **群准入策略 `groupPolicy` 默认值统一为 `allowlist`**（issue #160）：`src/config.ts` 的 `DEFAULT_GROUP_POLICY` 由 `open` 改为 `allowlist`，与 manifest（顶层 + `accounts.<id>` 两处 schema `default`）、`src/middleware/access-policy.ts` 兜底同值。**入站准入行为不变**——该常量只喂互动事件 ack 的 `claw_cfg.group_policy` 遥测字段（`src/gateway/event-handlers.ts`），**不是准入闸门**；改后默认安装上报给 QQ 平台的策略模式由 `open` 变为 `allowlist`，与闸门实际使用的模式一致。`src/middleware/access-control.ts` 群分支兜底同步由 `?? 'open'` 改为 `?? 'allowlist'`（零行为回归：该兜底只在 `ctx.state.policy` 整体缺失时生效，此时名单必为空、按空名单 fail-open 放行，与 `open` 分支同效）。`README.md` / `README.zh.md` 的默认值标注同步更正（此前误标 `open`）。**空名单 fail-open 语义不变**——`groupAllowFrom` 没有任何条目或含 `"*"` 时仍不施加限制（issue #132）。新增守卫 `tests/group-policy-default.test.ts`（含反向锁：`allowlist` + 非空名单未命中必须照常拦截）。**无需改配置。**
