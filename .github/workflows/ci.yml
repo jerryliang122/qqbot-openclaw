@@ -123,7 +123,14 @@ jobs:
         run: npm run build
 
       - name: Test
+        # 冒烟环境把 node_modules 的 openclaw 覆盖成 latest，「installed ≡ 钉版」
+        # 的地板守卫（tests/fallback-route-key.test.ts）以冒烟目标为期望值，
+        # 等强度断言、不跳过；钉版 job 的 Test 步骤不设此变量、行为不变。
+        # 用 shell export 而非 step 级 `env: ${{ env.OPENCLAW_LATEST }}`：
+        # OPENCLAW_LATEST 由前一 step 写入 $GITHUB_ENV，shell 环境里必然可见，
+        # 而 step 级 env 引用 $GITHUB_ENV 变量的渲染行为不必依赖。
         run: |
+          export OPENCLAW_SMOKE_LATEST="$OPENCLAW_LATEST"
           status=0
           for f in tests/*.test.ts; do
             echo "::group::$f"
