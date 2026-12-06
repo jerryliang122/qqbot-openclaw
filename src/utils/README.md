@@ -23,7 +23,7 @@
 
 - **入站语音走框架转录管线**——配置只认框架 `tools.media.models`（**不是 `tools.media.audio.models`**）；失败一律占位不回退平台转写 → [`docs/agents/inbound.md`](../../docs/agents/inbound.md) §「入站语音走框架转录管线」
 - **平台转写来源的语音元数据整体静默**（正文已含全文，渲染会逐字重复）→ 同上
-- **媒体 source 的 SSRF 防护目前是「假防护」**（只按小写 `http://`/`https://` 字面量前缀判定）→ [`docs/agents/platform-capabilities.md`](../../docs/agents/platform-capabilities.md) §「媒体 source 的 SSRF 防护」
+- **媒体 source 的 SSRF 守卫已按 `protocol` + DNS 加固**（`new URL()` 解析 + protocol 白名单 + DNS 解析 + 内网地址拒绝）；**剩余风险在调用方的「是否远程」前缀判定** → [`docs/agents/platform-capabilities.md`](../../docs/agents/platform-capabilities.md) §「媒体 source 的 SSRF 防护」
 - **日志脱敏**——openid 走 `shortId()`，sessionKey 记 sha256 前 8 位 → 根 [`AGENTS.md`](../../AGENTS.md) § Security
 
 ## 本目录特有的坑
@@ -31,7 +31,7 @@
 - **不要直接 `console.*`**——用 `createPluginLogger()`（`src/utils/plugin-logger.ts`）。唯一例外是早期 `register()` 路径（runtime logger 尚未接好）。
 - **`@ 提及判定必须与 mentionGate 同源**——`mention.ts` 的判定和 `middleware` 里的 mention gate 要用同一套逻辑，否则会出现「门控认为被 @ 了但正文没剥掉 @」之类的不一致。
 - **`mention.ts` 是「入站清洗」，不是「展示投影」**——`stripMentions` 加工的是**模型看到的那份文本**；框架的 `mentions.readDisplayMentions`（**读取期**展示投影，只影响归档消息的显示形态）是**另一个钩子**，实现在 [`src/features/display-mentions.ts`](../features/display-mentions.ts)——两者**职责不同、不要合并** → [`docs/agents/interaction.md`](../../docs/agents/interaction.md) §「`mentions.readDisplayMentions`」
-- **`ssrf-guard.ts` 的判定口径与平台解析器可能不一致**——`HTTP://` / `http:/` / 前导空格三种拼写能绕过字面量前缀判定；当前决定暂不加固，触发条件见 [`docs/agents/platform-capabilities.md`](../../docs/agents/platform-capabilities.md)。
+- **`ssrf-guard.ts` 本身已加固**（`new URL()` + `url.protocol` 白名单 + DNS 解析 + 内网地址拒绝）；**绕过面在调用方的字面量前缀判定**——`HTTP://` / `http:/` / 前导空格三种拼写到不了本守卫（它们被当本地路径 / 直接透传平台）。加固触发条件与届时做法见 [`docs/agents/platform-capabilities.md`](../../docs/agents/platform-capabilities.md)。
 - **`stt.ts` 的 `hasLegacySttConfig` 只用于识别废弃配置**——`channels.qqbot.stt` 整块已被忽略，不要复活它。
 - **`platform.ts` 的路径函数要考虑 Windows**——别在别处直接拼 `~` 或 `/tmp`。
 - **`platform.ts` 不再提供 `normalizePath`**——2026-11-17 清理时移除（与 `src/outbound/local-file-router.ts` 的同名函数语义分叉：后者处理 `file:///C:/…` 盘符且不做 trim）。**路径规范化一律用 `local-file-router.ts` 那份**，别在这里另起一份。

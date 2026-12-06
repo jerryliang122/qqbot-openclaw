@@ -1,6 +1,6 @@
 # QQ Bot 平台能力 vs 其他 OpenClaw 通道
 
-> 深度参考文档。AGENTS.md 只保留结论摘要；平台语义细节（配额表、渲染差异、传输模式）以本文为准。
+> 深度参考文档。根 [`AGENTS.md`](../../AGENTS.md) 只留指针（§「QQ Bot 平台能力 vs 其他 OpenClaw 通道」）；平台语义细节（配额表、渲染差异、传输模式）以本文为准。
 
 ## QQ Bot 平台能力 vs 其他 OpenClaw 通道
 
@@ -10,7 +10,10 @@ QQ Bot 跟 Telegram / Discord / Slack 等其他通道在平台 API 形态上差�
 
 - 完全依赖官方 Node.js SDK `@tencent-connect/qqbot-nodejs` (v1.0.4)。`@tencent-connect/qqbot-connector` (1.2.0, 精确钉版) 仅用于扫码登录 setup 流程。
 - **SDK 版本滞后于平台文档**（2026-09 核查）: npm 上 SDK latest 仍是 1.0.4 (2026-07-14 发布)，未覆盖平台 2026-08-10 / 08-12 更新 —— 接口域名统一为 `api.bot.qq.com`、群禁言管理（查询/设置用户禁言）、入群申请审批（拉列表/审批）与自动审批策略、自定义菜单、指令面板、Markdown 新参数 `force_verify_image_resource`、入群申请事件。其中 REST 新接口**今天就可经 `qqbot_platform_api` 工具调用**（SDK `bot.api` 是任意 path 的通用网关，自动鉴权/重试），类型化封装等 SDK 发版；入群申请**事件**与 `force_verify_image_resource` 参数则依赖 SDK 更新。
-- **媒体 source 的 SSRF 防护只按「小写 http(s):// 前缀」判定，非 http(s) scheme 一律透传（2026-11-02 实测，**决定暂不加固**，理由见下）**: `resolveMediaPath`（`src/outbound/media-send.ts`）用 `source.startsWith('http://'|'https://')` 决定是否走 `validateRemoteUrl`，其余 source 一律当「远程 URL」透传给 SDK（`resolveMediaSource` 末尾兜底 `return { url: source }`）；**SDK 不本地 fetch**（`node_modules/@tencent-connect/qqbot-nodejs/dist/protocol/api/media.js` 只做 `body.url = opts.url`，真正抓取的是 QQ 平台）。**实测可绕过**：同一内网目标 `http://169.254.169.254/x.png` 被拦截，而 `HTTP://…`（大写）、`http:/…`（单斜杠）、` http://…`（前导空格）三种拼写**全部放行**并原样交给平台——因为校验是**大小写敏感的字面量前缀匹配**，消费端（平台侧 URL 解析器，WHATWG 规范）会把这些变体**归一化成同一个 `http://` 绝对 URL**。**本地文件读取不受影响**（`file://` / `/` / `~` / `./` / `C:\` 全走 `resolveAllowedLocalPath` 的 realpath + 根目录白名单）。**决定：暂不加固**——触发前提是 agent 侧输出被污染（提示注入 / 被投毒的外部工具），而那一步一旦成立，agent 已具备更强能力（跑工具、读文件），SSRF 的边际收益低；「明确拒绝非 http(s) scheme」还会打断可能存在的既有工作流。**但这是「假防护」，不是「无防护」**：一旦插件开始**本地** fetch 媒体（按平台软限制预检大小、算 `file_size`、取时长/缩略图都是自然演进方向），这些拼写变体立刻变成插件主机侧完整可利用的 SSRF + 响应回传。**触发器（下次看到就做）**：① 插件侧出现任何「先下载再上传」媒体路径；② 媒体 source 的可信度假设从「agent 输出可信」改为「不可信」；③ 出现提示注入可触达外部内容的部署形态。届时做法：改用 `new URL(source)` 解析后按 `url.protocol` 判定（http/https → 现有 SSRF 校验、data: → 现有大小校验、file/本地路径 → 现有白名单、**其它 protocol 明确拒绝**），并让 `resolveMediaSource` 用同一份解析结果决定 `{url}/{localPath}/{fileData}`，杜绝「校验一套、消费另一套」。顺带待修的健壮性 bug：裸文件名在工作区找不到时被当成相对 URL 塞给平台（`{url:'photo.png'}`），应直接报「文件不存在」。
+- **媒体 source 的 SSRF 守卫已按「protocol + DNS」加固；剩余风险在调用方的「是否远程」前缀判定（2026-11-02 实测的绕过面仍在，但绕过不再落到插件主机）**: `validateRemoteUrl`（`src/utils/ssrf-guard.ts`）**现在**用 `new URL(raw)` 解析 → 按 `url.protocol` 白名单（只放行 `http:` / `https:`）→ QQ 官方域名白名单免 DNS → 否则解析 DNS 并逐条拒绝内网/保留地址（`isReservedAddr`）。**所以「只按小写 `http(s)://` 前缀判定、非 http(s) scheme 一律透传」是旧描述，已不成立**。
+  - ⚠️ **剩余风险确实在调用方**：`src/outbound/media-send.ts` 的 `resolveMediaPath`、`src/gateway/qqbot-gateway.ts` 的 `resolveMediaSource`、`src/outbound/local-file-router.ts` 的 `isLocalFilePath` 仍用 `source.startsWith('http://'|'https://')` 这类**大小写敏感的字面量前缀**决定「算不算远程」。于是同一内网目标 `http://169.254.169.254/x.png` 会被拦，但 `HTTP://…`（大写）、`http:/…`（单斜杠）、` http://…`（前导空格）三种拼写**不进入 `validateRemoteUrl`**，被当成本地路径 / 直接透传给平台——平台侧 URL 解析器（WHATWG 规范）会把它们**归一化成同一个 `http://` 绝对 URL**。**本地文件读取不受影响**（`file://` / `/` / `~` / `./` / `C:\` 全走 `resolveAllowedLocalPath` 的 realpath + 根目录白名单），**SDK 不本地 fetch**（`node_modules/@tencent-connect/qqbot-nodejs/dist/protocol/api/media.js` 只做 `body.url = opts.url`，真正抓取的是 QQ 平台）⇒ 这三个变体当前**不是插件主机侧可利用的 SSRF**，只是「没走到加固守卫」。
+  - **加固触发条件（仍然成立）**：① 插件侧出现任何「先下载再上传」媒体路径（按平台软限制预检大小、算 `file_size`、取时长/缩略图都是自然演进方向）——那时变体拼写会变成插件主机侧完整可利用的 SSRF + 响应回传；② 媒体 source 的可信度假设从「agent 输出可信」改为「不可信」；③ 出现提示注入可触达外部内容的部署形态。**出站方向目前仍无「先下载再上传」路径**，故 ① 未触发。
+  - **届时做法**：让调用方改用 `new URL(source)` 解析后按 `url.protocol` 判定（http/https → 现有 SSRF 校验、data: → 现有大小校验、file/本地路径 → 现有白名单、**其它 protocol 明确拒绝**），并让 `resolveMediaSource` 与 `resolveMediaPath` **共用同一份解析结果**决定 `{url}/{localPath}/{fileData}`，杜绝「校验一套、消费另一套」。顺带待修的健壮性 bug：裸文件名在工作区找不到时被当成相对 URL 塞给平台（`{url:'photo.png'}`），应直接报「文件不存在」。
 - **API 域名现状**: 官方 2026-08-10 起统一为 `api.bot.qq.com`；旧域名 `api.sgroup.qq.com` 仍在服务、无下线公告，两域名已验证路由一致（同 path 返回相同业务错误码）。网关默认 baseUrl 仍指向旧域名（`src/gateway/qqbot-gateway.ts` 构造 `new QQBot({...})` 处），`QQBOT_BASE_URL` / `QQBOT_TOKEN_BASE_URL` 环境变量可随时覆盖 —— 将来切换新域名只需改默认值，不需要等 SDK 发版（SSRF 白名单只拦插件自身的媒体/图片 fetch，不拦 SDK 的 API 调用）。
 - SDK 自身是 `https://bot.q.qq.com/wiki/develop/api-v2/` 上公开的 HTTP REST + WebSocket Gateway 协议的薄封装 — 本插件不直接 hit `https://bots.qq.com` / `https://api.sgroup.qq.com` 任何 endpoint,所有进出都走 SDK。
 - `bot-instance.ts` 用 `new QQBot({...})` 构造;所有 `sendText`/`sendMedia`/`sendTyping`/`openStream` 调用最终落到 SDK 的 `QQBot.ts` 内部方法。
@@ -74,7 +77,7 @@ QQ 跟 Telegram 的最大差异在**回复机制**:
 
 - SDK 默认 WebSocket 长连接,跟 Telegram polling 体验类似。
 - 也支持 Webhook 模式(`transport: 'webhook'`)用于 HTTP 回调,见 `src/adapter/webhook.ts`。
-- 两种模式对中间件、事件监听、消息发送 API 是一致的;插件层的**消息处理行为无差异**——唯一例外是 webhook 模式专属的**准入跟踪**（op:0 detached 派发 + handleInboundMessage 在途登记，见 Key gotchas 的 issue #74 条目）：那是对「HTTP 请求级准入 vs 常驻连接级准入」这一宿主差异的补偿，不是行为分叉，websocket 路径完全不经过它。
+- 两种模式对中间件、事件监听、消息发送 API 是一致的;插件层的**消息处理行为无差异**——唯一例外是 webhook 模式专属的**准入跟踪**（op:0 detached 派发 + handleInboundMessage 在途登记）：那是对「HTTP 请求级准入 vs 常驻连接级准入」这一宿主差异的补偿，不是行为分叉，websocket 路径完全不经过它（叙事见 [`interaction.md`](interaction.md) §「webhook 模式的 op:0 派发」）。
 
 ### 平台一级概念:队列与 steering 不是 QQ 能力,是宿主语义
 
