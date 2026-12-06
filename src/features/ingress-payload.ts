@@ -57,7 +57,7 @@ export interface QQBotIngressPayload {
   content: string;
   /** 平台原始正文（对应 `msg.content`） */
   rawContent: string;
-  /** 平台事件时间戳（**仅留档，不用于排序**——客户端时钟不可信） */
+  /** 平台事件时间戳（**仅留档，不用于排序**——RFC3339、官方示例精度只到秒且不保证投递顺序，同秒多条无法用它定序） */
   platformTimestamp: string;
   /** 本地到达时刻（**排序权威来源**） */
   receivedAtMs: number;
@@ -270,7 +270,7 @@ export function rebuildIngressMember(params: {
   return { ctx, msg: message };
 }
 
-/** 载荷排序键：本地到达时刻。**不用平台 timestamp**（客户端时钟不可信）。 */
+/** 载荷排序键：本地到达时刻。**不用平台 timestamp**（RFC3339、官方示例精度只到秒且不保证投递顺序，同秒多条无法用它定序）。 */
 export function ingressPayloadOrderKey(payload: QQBotIngressPayload): number {
   return payload.receivedAtMs;
 }

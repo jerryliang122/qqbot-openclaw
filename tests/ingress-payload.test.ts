@@ -7,8 +7,8 @@
  * 3. ctx 重建：dispatch 与正文装配器读到的字段与原 ctx 一致
  *    （assembledBody / mention / nameMentioned / mentionPatterns /
  *     processedAttachments / quote / history / roomEventPolicy）；
- * 4. **排序键 = 本地到达时刻**（不是平台 timestamp——群成员设备时钟
- *    不一致，用平台时间排序会把批次排错）。
+ * 4. **排序键 = 本地到达时刻**（不是平台 timestamp——RFC3339 精度只到秒、
+ *    官方不保证投递顺序，同秒多条无法用它定序）。
  *
  * 运行方式: npx tsx tests/ingress-payload.test.ts
  */
@@ -212,7 +212,7 @@ await test('排序键取本地到达时刻，不是平台 timestamp', () => {
   };
   assert.equal(ingressPayloadOrderKey(base), 111);
 
-  // 平台 timestamp 乱序（成员设备时钟不一致）时，到达序仍是权威
+  // 平台 timestamp 乱序时，到达序仍是权威
   const a = { ...base, messageId: 'a', platformTimestamp: '200', receivedAtMs: 1 };
   const b = { ...base, messageId: 'b', platformTimestamp: '100', receivedAtMs: 2 };
   const c = { ...base, messageId: 'c', platformTimestamp: '300', receivedAtMs: 3 };

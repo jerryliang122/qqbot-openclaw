@@ -1,14 +1,20 @@
 /**
- * 本地到达戳——排序权威的**单一事实源**（c2c 防抖与群合批两条路径共用）。
+ * 本地到达戳——排序权威的**单一事实源**（c2c 防抖、群内存合批与群 durable
+ * 队列三条路径共用）。
  *
  * ## 为什么单独成模块（无环共享）
  *
- * c2c 防抖（`inbound-debounce.ts`）与群内存合批（`group-merge.ts`）都要
+ * c2c 防抖（`inbound-debounce.ts`）、群内存合批（`group-merge.ts`）与群
+ * durable 队列（`ingress-queue.ts` 的 `enqueueDurableGroupInbound`）都要
  * 同一份「本地到达戳」语义：捕获（`captureLocalArrivalMs`）与排序键
- * （`localArrivalMs`）。此前只有群路径有实现（issue #144），c2c 仍按平台
- * `timestamp` 排序（issue #156：QQ timestamp 是**客户端发送时间**，设备
- * 时钟不一致 ⇒ 合并正文分节顺序错乱，且载体 `messageId`（被动回复锚点）
- * 可能挂到并非最后到达的消息上）。两处共用一份实现，禁止各写一份。
+ * （`localArrivalMs`）。平台 `timestamp` 不能充当到达序（官方文档与 SDK
+ * 均只写「消息发送时间、RFC3339 格式」，示例精度只到秒，且不保证投递顺序
+ * ⇒ 同秒多条无法用它定序）；且插件链路的附件下载发生在中间件链内
+ * （`src/middleware/attachment.ts`，单次 `timeoutMs: 120_000`），链尾时刻
+ * 被下载耗时污染——必须用链前捕获的本地戳。此前 c2c 按平台 timestamp
+ * 排序（issue #156）、durable 路径漏传戳取链尾 `Date.now()`（issue #159）⇒
+ * 合并正文分节顺序错乱，载体 `messageId`（被动回复锚点）可能挂到并非
+ * 最后到达的消息上。三处共用一份实现，禁止各写一份。
  *
  * ⚠️ 本模块只依赖 SDK 类型，**不得 import 任何 `ingress-*` 模块或本目录
  * 其他功能模块**——保持零依赖即无环（`tests/ingress-boundary.test.ts`
