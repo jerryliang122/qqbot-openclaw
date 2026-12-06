@@ -8,6 +8,21 @@
 
 ---
 
+## [Unreleased]
+
+### 修复
+
+- **审批 native runtime 迁到 `*Async` 变体（清掉 openclaw doctor 的 `qqbot Uses older OpenClaw APIs`）**（issue #104）。
+  - 上游对两个同步审批工厂标了 `@deprecated`——`openclaw/plugin-sdk/approval-handler-runtime.createChannelApprovalNativeRuntimeAdapter` 与 `openclaw/plugin-sdk/approval-handler-adapter-runtime.createLazyChannelApprovalNativeRuntimeAdapter`——**最终兼容日 2026-12-31，移除随首个 2027 年 1 月 stable 版**（不走 Plugin SDK major）。两者都在上游 `approval-routing-sync-preparation` 弃用家族内，替代品是对应的 `*Async` 变体。
+  - **危险形态是「静默降级」而非立即报错**：同步工厂在兼容期内行为不变、仍能工作，但 openclaw 会记下 `deprecated-sdk-api` 使用 ⇒ `openclaw doctor` 报 `qqbot Uses older OpenClaw APIs`（**info 级，不影响运行**）。真正的断点在移除日之后：同步工厂从 exports 消失 ⇒ 插件**加载期**抛 `ERR_PACKAGE_PATH_NOT_EXPORTED` ⇒ **插件整个不加载**、exec / plugin / system-agent 三类审批全灭。
+  - **迁移动作**（`src/features/approval-capability.ts`）：两个工厂换成 `createChannelApprovalNativeRuntimeAdapterAsync` / `createLazyChannelApprovalNativeRuntimeAdapterAsync`（**两个 `*Async` 变体在钉版 2026.11.12 上就已存在 ⇒ 零地板变更**），并把适配器从 `nativeRuntime` 槽位改挂 **`nativeRuntimeAsync`**——框架侧 `createChannelApprovalHandlerFromCapability` 读的是 `nativeRuntimeAsync ?? nativeRuntime`，**挂错槽位类型上不报错、运行时适配器静默不被使用**（迁移里唯一容易漏的一步）。`createLazyChannelApprovalNativeRuntimeAdapterAsync` 带 `capabilityBoundary: true`（抹掉 payload 泛型，用于注册到非泛型的 `ChannelApprovalCapability`），与上游 Telegram 通道用法一致。
+  - **零行为变更**：availability / presentation / transport 三个回调的签名与逻辑一字未改——`*Async` 变体只是把回调包成 async 并**允许**回调返回 Promise，我们的回调本来就同步返回。
+  - **实测**（2026-12-06，钉版 2026.11.12）：`npm run typecheck` / `lint:runtime` / `build` 全绿；`require('./dist/index.cjs')` **零 warning**（迁移前加载即打印 2 条 `DEP_PLUGIN_SDK` DeprecationWarning，已做前后对照确认）；`tests/sdk-surface.test.ts` 44/44 + 审批系测试全绿；**新增守卫 `tests/sdk-deprecated-approval-api.test.ts`**（源码零引用已弃用工厂 / 必须用 `*Async` 变体 / 必须挂 `nativeRuntimeAsync` 槽位 / 钉版须同时具备两个 `*Async` 变体——已实测确认回退到同步工厂时该守卫会红）。
+  - **未迁的其余同步审批 API**：上游同家族还弃用了 `createApproverRestrictedNativeApprovalCapability` / `createNativeApprovalChannelRouteGates` / `resolveApprovalRequestAccountId` / `doesApprovalRequestMatchChannelAccount` 等——**本插件一个都没用**，故无需迁移；`ChannelApprovalCapability.authorizeActorAction`（同步授权回调）虽在类型层标了 `@deprecated Prefer authorizeActorActionAsync`，但框架侧是 `authorizeActorActionAsync ?? authorizeActorAction` 二选一、**不产生运行时弃用告警**，移除日未公开 ⇒ 暂不动。
+  - **叙事**：见 [`docs/agents/sdk-compat.md`](docs/agents/sdk-compat.md) §「审批 native runtime 的同步工厂已弃用」。
+
+---
+
 ## [7.0.0] - 2026-11-29
 
 v7.0.0 = **openclaw 地板抬到 `2026.11.12`（运行要求变更，Breaking）** + 内联按钮指导自供 / `capabilities.inlineButtons` 作用域开关 / `mentions.readDisplayMentions`（PR #126）+ 11.x 队列 / steering 语义文档同步（PR #128）。**升级前先把 openclaw 升到 `>=2026.11.12`，并按下方提示跑一次 `openclaw doctor --fix`**。
