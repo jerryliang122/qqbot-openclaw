@@ -538,7 +538,7 @@ Control which groups are allowed via `groupPolicy`:
 }
 ```
 
-> The default is `"allowlist"`, but an empty `groupAllowFrom`, or one containing `"*"`, applies no restriction — with no entries to match against, the allowlist behaves like `"open"`.
+> The default is `"allowlist"`, but a `groupAllowFrom` with **no entries**, or one containing `"*"`, applies no restriction — with nothing to match against, the allowlist behaves like `"open"`. **No entries** is judged on the raw array as written: whitespace-only entries (`[""]`, `["  "]`) do **not** count as no entries — they normalize away and the message is still blocked. The `"*"` wildcard is matched on the normalized list, so variants like `"qqbot:*"` apply as well.
 >
 > **In groups the bot only speaks up when explicitly addressed**: if the group is not in `groupAllowFrom` *and* the message **@-mentions the bot or quotes the bot's message**, the bot replies with a diagnostic message containing the `groupOpenid`. Ordinary chatter (no mention) is still dropped silently, so a bot dragged into an unfamiliar group never broadcasts its allowlist configuration.
 
