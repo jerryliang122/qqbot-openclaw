@@ -1070,7 +1070,7 @@ await test('平台 timestamp 乱序 → 按本地到达序合并（载体 = 本�
   const hang = new Promise<void>((r) => { release = r; });
   const scenario = setupScenario({ hang });
 
-  // A：本地最早到达（1000），但平台 timestamp 最晚（9000）——设备时钟快
+  // A：本地最早到达（1000），但平台 timestamp 最晚（9000）——timestamp 与到达序脱钩
   const a = makeGroupMsgAndCtx({
     content: '问题A', senderId: 'U_A', receivedAt: 1_000, timestamp: new Date(9_000).toISOString(),
   });

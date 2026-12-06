@@ -1,8 +1,10 @@
 /**
  * C2C 入站防抖·排序权威 = 本地到达戳 回归测试（issue #156）
  *
- * 与群路径的同款缺陷（#144）：QQ 平台 `timestamp` 是**客户端发送时间**，
- * 设备时钟不一致 ⇒ 按它排序会把合并分节顺序排错，且载体 `messageId`
+ * 与群路径的同款缺陷（#144）：按 QQ 平台 `timestamp` 排序不可靠——它是
+ * RFC3339、官方示例精度只到秒，官方文档不保证投递顺序 ⇒ 同秒多条无法
+ * 用它定序；且附件下载在中间件链内，链尾时刻被下载耗时污染。按它排序
+ * 会把合并分节顺序排错，且载体 `messageId`
  * （被动回复锚点）可能挂到并非最后到达的消息上。
  *
  * 修法（与群路径同源）：排序权威改为**本地到达戳**（`arrival-stamp.ts`
@@ -215,9 +217,9 @@ group('排序权威 = 本地到达戳（issue #156 核心）');
 await test('平台 timestamp 乱序 → 合并顺序与载体锚点按本地到达序', async () => {
   const scenario = setupScenario();
   const base = Date.now();
-  // A：本地先到达（base），设备时钟快 ⇒ 平台 timestamp 反而最晚（base+9000）
+  // A：本地先到达（base），平台 timestamp 反而最晚（base+9000）——模拟 timestamp 与到达序脱钩
   const a = makeMsg({ content: '到达一', receivedAt: base, timestamp: base + 9000 });
-  // B：本地后到达（base+1000），设备时钟慢 ⇒ 平台 timestamp 反而最早（base）
+  // B：本地后到达（base+1000），平台 timestamp 反而最早（base）——模拟 timestamp 与到达序脱钩
   const b = makeMsg({ content: '到达二', receivedAt: base + 1000, timestamp: base });
 
   // 入队顺序 = 倒序（中间件链并发：快消息先完成 enqueue）⇒ 与本地到达序相反

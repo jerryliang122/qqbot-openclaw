@@ -10,7 +10,7 @@
 
 | 缺陷 | 现象 | 根因 |
 |---|---|---|
-| **批次错乱** | 同一批消息在模型眼里顺序与群里实际发言顺序不一致 | 合批按 `Date.parse(msg.timestamp)` 排序——那是**客户端发送时间**，群成员设备时钟不一致就排错 |
+| **批次错乱** | 同一批消息在模型眼里顺序与群里实际发言顺序不一致 | 合批按 `Date.parse(msg.timestamp)` 排序——平台 timestamp 是 RFC3339、官方示例精度只到秒且不保证投递顺序，同秒多条无法定序 |
 | **忙闲提前归零** | 群 agent 还在干活，新到的消息没被攒进批，散成一个个 turn | busy 信号挂在 `dispatchToOpenClaw` 的 promise 生命周期上；框架把 turn **defer**（仅入队）时 promise 就 resolve ⇒ busy 归零 |
 | **重启即蒸发** | 攒到一半的批次随进程退出消失 | 缓冲只在内存里，没有任何持久化 |
 
@@ -30,7 +30,7 @@
 
 **lane 键** = `qqbot:{accountId}:group:{groupOpenid}`——**按群不按人**（同群不同发言人可同批，这是插件侧合批存在的唯一理由，框架 collect 做不到）。**队列行 id** = `qqbot-group:{accountId}:{messageId}`——加前缀隔离跨账号撞号（OpenID 跨账号不通用但也不保证唯一）。
 
-**排序权威 = 本地到达时刻 `receivedAtMs`**（`ingressPayloadOrderKey`）。平台 timestamp 只留档、不参与排序——群成员设备时钟不一致，用它排就是把批次排错。
+**排序权威 = 本地到达时刻 `receivedAtMs`**（`ingressPayloadOrderKey`）。平台 timestamp 只留档、不参与排序——它是 RFC3339、官方示例精度只到秒且官方文档不保证投递顺序，同秒多条无法用它定序。
 
 ## 3. 忙闲判定：durable lane claim
 
@@ -111,7 +111,7 @@ enqueueDurableGroupInbound() → 'handled' | 'not_applicable' | 'unavailable'
 
 **降级期间与主路径保持同口径的两项**（issue #144 criteria 3/4）：
 
-- **排序权威 = 本地到达时刻**（`GroupMergeItem.receivedAtMs`，入队构造时捕获，优先取 SDK `ctx.receivedAt`）——平台 `timestamp` 是客户端发送时间，群成员设备时钟不一致 ⇒ 按它排序就是排错。平台 timestamp 只作**最后回落**（本地戳缺失/非法时），不可解析则沉到最旧。改造前内存路径按平台 timestamp 排序，是与主路径不一致的隐性缺陷。
+- **排序权威 = 本地到达时刻**（`GroupMergeItem.receivedAtMs`，入队构造时捕获，优先取 SDK `ctx.receivedAt`）——平台 `timestamp` 是 RFC3339、官方示例精度只到秒且不保证投递顺序，同秒多条无法定序；且附件下载在中间件链内（单次 `timeoutMs: 120_000`），链尾时刻被下载耗时污染。平台 timestamp 只作**最后回落**（本地戳缺失/非法时），不可解析则沉到最旧。改造前内存路径按平台 timestamp 排序、durable 路径漏传到达戳取链尾时刻（#159），是同一类缺陷。
 - **合批窗口 = 框架旋钮**（`resolveGroupMergeWindowMs`，单一实现下沉在无环模块 `src/features/group-merge-window.ts`，两条组批路径静态共用；`ingress-batcher` 保留同名 re-export）⇒ 硬编码的 3000 已删除。⚠️ **行为变化**：框架该原语默认返回 **0** ⇒ 未配 `messages.inbound.*` 的部署在**降级期间不再合批**（逐条直发），与持久化路径一致；配了旋钮则两条路径都按旋钮收集。解析失败一律回落 0（宁可失去合批，不可丢消息），**入队路径零 await、零动态 import**——早期版本用「注册前 await 动态 import」实现，曾引出三条缺陷（import reject 被永久缓存 ⇒ 消息停止派发；等待期间群变闲 ⇒ 消息绕过合批；到达戳晚捕获 ⇒ 排序错），下沉到无环模块后同源消除。
 
 ## 7. 硬边界（本 PR 锁死）

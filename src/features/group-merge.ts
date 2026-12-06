@@ -97,10 +97,10 @@ export interface GroupMergeItem {
   /**
    * 本地到达时刻（epoch ms）——**排序权威来源**。
    *
-   * 与持久化路径的 `receivedAtMs`（`ingress-payload.ts`）同源：本地时钟，
-   * 不是平台 timestamp（那是**客户端发送时间**，群成员设备时钟不一致 ⇒
-   * 按它排序就是排错，issue #144）。缺省时 `groupMergeArrivalMs` 回落平台
-   * timestamp（最后手段）。
+   * 与持久化路径的 `receivedAtMs`（`ingress-payload.ts`）同源（无环共享
+   * `arrival-stamp.ts`）：本地时钟。不用平台 timestamp 定序——它是 RFC3339、
+   * 官方示例精度只到秒且不保证投递顺序，同秒多条无法用它定序（issue #144）。
+   * 缺省时 `groupMergeArrivalMs` 回落平台 timestamp（最后手段）。
    */
   receivedAtMs?: number;
 }

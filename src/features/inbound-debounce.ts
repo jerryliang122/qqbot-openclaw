@@ -69,9 +69,10 @@
  *
  * 合并语义（onFlush 多条时）：
  * - 先按**本地到达戳**稳定排序（排序权威 = 本地到达时刻，实现与群路径同源
- *   共用 `arrival-stamp.ts`，issue #156；平台 timestamp 是客户端发送时间、
- *   设备时钟不可信，仅作最后回落）——中间件链并发执行，附件下载慢的早到
- *   消息可能晚于快消息完成 enqueue（入队顺序 ≠ 到达顺序）；
+ *   共用 `arrival-stamp.ts`，issue #156；平台 timestamp 是 RFC3339、官方
+ *   示例精度只到秒且不保证投递顺序，仅作最后回落）——中间件链并发执行，
+ *   附件下载（单次 `timeoutMs: 120_000`）慢的早到消息可能晚于快消息完成
+ *   enqueue（入队顺序 ≠ 到达顺序）；
  * - 载体 = 排序后最后一条（本地最新到达）消息的 ctx/msg（messageId = 被动
  *   回复锚点，窗口最新、配额最全；request context 同样取自它）；
  * - ctx.state.assembledBody ← 各条 agentBody/webBody 按序拼接（[消息 i/N]
@@ -367,7 +368,8 @@ function getOrCreateDebouncer(item: C2CInboundDebounceItem, initialDebounceMs: n
       //    之后到达的同 key 消息会重新 add，语义正确。
       // 2. 到达顺序排序——中间件链并发，入队顺序 ≠ 到达顺序
       //    （Sourcery 意见 5）。排序权威 = **本地到达戳**（构造 item 时同步
-      //    捕获，issue #156；平台 timestamp 是客户端发送时间，仅作最后回落），
+      //    捕获，issue #156；平台 timestamp 精度只到秒且官方不保证投递顺序，
+      //    仅作最后回落），
       //    与群路径同源共用 `arrival-stamp.ts`。
       // 3. 非载体项的完成信号立即 resolve——它们的 typing 中间件实例
       //    退场，只留载体一个续期源（Sourcery 意见 6）。

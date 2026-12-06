@@ -964,7 +964,7 @@ await test('到达顺序排序：入队顺序颠倒时按本地到达序排序�
   const base = Date.now();
   // 用户真实发送序：文件先发（本地到达早）、说明后发（晚 1s）；快消息（文字）
   // 先完成中间件先入队，慢消息（附件下载耗时）后入队。平台 timestamp 与
-  // 本地到达序**刻意相反**（设备时钟漂移，issue #156）⇒ 排序权威必须是
+  // 本地到达序**刻意相反**（timestamp 与到达序脱钩，issue #156）⇒ 排序权威必须是
   // 本地到达戳，平台 timestamp 仅作回落。
   const file = makeC2CMsgAndCtx({
     content: '',

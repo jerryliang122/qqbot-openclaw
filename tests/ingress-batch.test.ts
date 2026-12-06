@@ -3,7 +3,7 @@
  *
  * 覆盖：
  * 1. **到达序排序**（复现"群聊快速刷新时消息错乱"）：
- *    3 条群消息的平台 timestamp 乱序（成员设备时钟不一致），
+ *    3 条群消息的平台 timestamp 乱序（RFC3339 精度只到秒、官方不保证投递顺序），
  *    批次内顺序必须是**本地到达序**。
  * 2. 容量裁剪：条数上限 / 正文字数上限，超限丢弃**较早**的消息。
  * 3. 批次指纹：同一批消息跨重投**完全一致**（幂等守卫的 key）；
@@ -80,7 +80,7 @@ function member(payload: QQBotIngressPayload): BatchMember {
 group('到达序排序（群消息错乱的根因）');
 
 await test('平台 timestamp 乱序时，批次内顺序 = 本地到达序', () => {
-  // 模拟：群成员设备时钟不一致 → 平台 timestamp 与真实到达顺序相反
+  // 模拟：平台 timestamp 与真实到达顺序相反（timestamp 不可当到达序）
   const t2 = makePayload({ messageId: 't2', platformTimestamp: '100', receivedAtMs: 2000 });
   const t1 = makePayload({ messageId: 't1', platformTimestamp: '200', receivedAtMs: 1000 });
   const t3 = makePayload({ messageId: 't3', platformTimestamp: '300', receivedAtMs: 3000 });
