@@ -62,7 +62,7 @@
               "disabled"
             ],
             "default": "allowlist",
-            "description": "私聊准入策略：pairing=配对码 | allowlist=白名单（allowFrom 为空时不施加限制，等于 open） | open=无条件开放（无需配置 allowFrom） | disabled=关闭"
+            "description": "私聊准入策略：pairing=配对码（allowFrom 为空时不施加限制、不发起配对，等于 open） | allowlist=白名单（allowFrom 为空时不施加限制，等于 open） | open=无条件开放（无需配置 allowFrom） | disabled=关闭"
           },
           "allowFrom": {
             "type": "array",
@@ -534,7 +534,7 @@
                     "disabled"
                   ],
                   "default": "allowlist",
-                  "description": "私聊准入策略：pairing=配对码 | allowlist=白名单（allowFrom 为空时不施加限制，等于 open） | open=无条件开放（无需配置 allowFrom） | disabled=关闭"
+                  "description": "私聊准入策略：pairing=配对码（allowFrom 为空时不施加限制、不发起配对，等于 open） | allowlist=白名单（allowFrom 为空时不施加限制，等于 open） | open=无条件开放（无需配置 allowFrom） | disabled=关闭"
                 },
                 "allowFrom": {
                   "type": "array",
@@ -982,7 +982,7 @@
         },
         "dmPolicy": {
           "label": "QQ Bot 私聊准入策略",
-          "help": "pairing=配对码（推荐）| allowlist=白名单（allowFrom 为空时不施加限制——默认安装即开放）| open=无条件开放（无需配置 allowFrom）| disabled=关闭私聊。"
+          "help": "pairing=配对码（allowFrom 为空时同样不施加限制、不发起配对）| allowlist=白名单（allowFrom 为空时不施加限制——默认安装即开放）| open=无条件开放（无需配置 allowFrom）| disabled=关闭私聊。"
         },
         "allowFrom": {
           "label": "QQ Bot 私聊白名单",
