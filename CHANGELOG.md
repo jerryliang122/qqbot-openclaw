@@ -19,7 +19,8 @@
 - **移除 3 个 agent 工具及 secret-input 链路**：`qqbot_platform_api`（平台 REST 通用调用）、`qqbot_remind`（定时提醒）、`qqbot_secret_input`（聊天密钥输入）不再注册；`src/tools/**`、`src/middleware/secret-capture.ts`、`src/features/secret-input-store.ts` 一并删除，`openclaw.plugin.json` 的 `contracts.tools` 与 `skills` 声明同步移除。
   - **迁移**：定时提醒改用框架 `cron` 工具；密钥写入改用 `openclaw secrets` CLI；QQ 平台 REST API 不再随插件提供调用工具（SDK `bot.api` 通用网关仍在，但插件侧无暴露面）；频道/子频道 API 的 skill（`skills/qqbot-channel`）一并移除，见下条。
 - **移除 `skills/qqbot-channel`**（频道 API skill：notes / posts / schedules）：宿主 AI 不再加载该 skill。
-- **配置面**：账户级配置键 `channels.qqbot.commands`（`commands.native`，指令面板开关）随面板同步退役，manifest schema 已同步删除——**仍配置了该键的用户配置会被拒收，请从配置中删除 `channels.qqbot.commands`**。
+- **配置面**：账户级配置键 `channels.qqbot.commands`（`commands.native`，指令面板开关）随面板同步退役，manifest schema 已同步删除，插件不再读取该键。**残留该键不会导致配置被拒收**（框架不对 `channels.qqbot` 做未知键强制校验，插件侧也只读已知字段 ⇒ 该键被忽略），但建议从配置中删除以免误导；`openclaw doctor` 是否会提示未知键未经验证。
+- **无需改配置的用户**：若你从未用过 `/bot-*` 命令，本次升级**不需要改动 `openclaw.json`**——`/bot-streaming`、`/bot-group-always` 当年写入配置的值（`streaming.mode` / `defaultRequireMention`）继续生效，流式与群 @ 行为不变；只是今后切换这两个开关要直接改配置（命令入口已移除）。
 - **不受影响的能力**：ask_user 按钮问答、命令执行审批（按钮流）、房间事件、群合批、流式回复、STT/TTS、进度卡、typing、Webhook/WebSocket 双传输、用户输入 `/` 开头文本的通用斜杠旁路（openclaw 原生文本指令仍正常路由）均保持不变。
 
 ### 修复
