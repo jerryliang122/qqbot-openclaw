@@ -37,7 +37,7 @@ import { getQQBotApprovalCapability } from './features/approval-capability.js';
 import { stripMentionText } from './utils/mention.js';
 import { readQQBotDisplayMentions } from './features/display-mentions.js';
 import { normalizeAllowFromEntry } from './utils/allow-from.js';
-import { resolveQqbotAccessPolicy } from './middleware/access-policy.js';
+import { foldQqbotDmPolicy, resolveQqbotAccessPolicy } from './middleware/access-policy.js';
 
 /**
  * QQBot Threading Adapter
@@ -246,17 +246,40 @@ const qqbotConfigAdapter = {
 /**
  * QQBot Security Adapter（issue #135）
  *
- * 让 core 面（doctor / status / 审批 / 命令鉴权）读到与插件中间件
+ * 让 core 面（doctor 安全审计 / `openclaw security audit`）读到与插件中间件
  * **一致**的 DM 准入策略。写法用 `createChatChannelPlugin` 的
  * `security.dm` 简写：装配（policy/allowFrom 路径、approveHint 等
  * `ChannelSecurityDmPolicy` 组装）全部由 core 自带的
  * `buildAccountScopedDmSecurityPolicy` 完成——插件侧只提供两个取值
- * accessor，且都委托给 `resolveQqbotAccessPolicy`（与
- * policy-injector 同一事实源），**不存在第二份策略解析**。
+ * accessor，且都委托给 `resolveQqbotAccessPolicy`（与 policy-injector 同一
+ * 事实源）再经 `foldQqbotDmPolicy`（与 custody 面 `mapIngressPolicy` 同一
+ * 折叠口径），**不存在第二份策略解析或折叠**。
  *
- * 同步变体的理由：取值只读 `resolveQQBotAccount` 的内存产物（热路径、
- * 不读盘），异步变体 `resolveDmPolicyAsync` 没有必要——框架取值口径
- * 是 `resolveDmPolicyAsync ?? resolveDmPolicy`，声明同步版即可。
+ * ## 取值入参：审计路径拿到的是**巡检产物**，不是 `resolveAccount` 的产物
+ *
+ * 框架 audit-channel 的 `resolveChannelAuditAccount` 优先把 `config.inspectAccount`
+ * 的产物当 `account` 传入（钉版 2026.11.12：`inspectAccount` 存在即取巡检产物，
+ * 产物为真值对象时**不回落** `resolveAccount`）⇒ 这里的 `account.config`
+ * 实际来自巡检产物的策略投影（`config.ts` 的 `QQBotAccountInspection.config`）。
+ * 投影缺位时两个 accessor 恒读到默认值（PR #157 评审 B1：`dmPolicy:'open'`
+ * 也被报成 "DMs are locked"）——两处形状必须同源。参数类型按声明契约仍是
+ * `ResolvedQQBotAccount`（投影是其策略字段的子形状，`resolveQqbotAccessPolicy`
+ * 只读 `config`）。
+ *
+ * ## 上报口径：与 custody 面同源折叠（PR #157 评审 M1）
+ *
+ * 插件的「`allowlist` + 空名单」是 fail-open（access-control 放行所有人，#132），
+ * 而 core 的 allowlist + 空名单是「全部拒绝」——直传原始值会让审计报
+ * "DMs are locked"，与 custody 面对同一账户的 `open + ['*']` 结论相反。
+ * 故上报前经 `foldQqbotDmPolicy` 折叠：`open` / 空名单 / 归一化后含 `*` ⇒
+ * `open` + `['*']`；非空名单 ⇒ `allowlist` + 归一化名单；`pairing` 恒不折叠。
+ * ⚠️ 默认安装（allowlist + 空名单）因此在审计里显示 "DMs are open"——这是
+ * **准确**的（与插件实际行为一致）。`disabled` / 未知值不在折叠函数内，
+ * 保持如实上报原始 mode 与原始名单。
+ *
+ * 同步变体的理由：取值只读内存产物（`resolveQQBotAccount` / 巡检都不读盘），
+ * 异步变体 `resolveDmPolicyAsync` 没有必要——框架取值口径是
+ * `resolveDmPolicyAsync ?? resolveDmPolicy`，声明同步版即可。
  *
  * 刻意**不声明**（回归测试 tests/security-adapter.test.ts 锁定）：
  * - `resolveDirectToolPolicy`：框架仅在 chatType==='direct' 的会话上调用
@@ -275,8 +298,18 @@ const qqbotConfigAdapter = {
 const qqbotSecurityAdapter = {
   dm: {
     channelKey: 'qqbot',
-    resolvePolicy: (account: ResolvedQQBotAccount) => resolveQqbotAccessPolicy(account).dmMode,
-    resolveAllowFrom: (account: ResolvedQQBotAccount) => resolveQqbotAccessPolicy(account).dmAllowFrom,
+    // 折叠后的 DM 策略；disabled / 未知值不折叠 ⇒ 如实上报原始 mode
+    resolvePolicy: (account: ResolvedQQBotAccount) => {
+      const access = resolveQqbotAccessPolicy(account);
+      return foldQqbotDmPolicy(access.dmMode, access.dmAllowFrom)?.policy ?? access.dmMode;
+    },
+    // 折叠后的名单：open ⇒ ['*']；allowlist ⇒ 归一化名单；pairing ⇒ trim 后
+    // 的条目（为空则 []）；disabled / 未知值 ⇒ 原始名单
+    resolveAllowFrom: (account: ResolvedQQBotAccount) => {
+      const access = resolveQqbotAccessPolicy(account);
+      const folded = foldQqbotDmPolicy(access.dmMode, access.dmAllowFrom);
+      return folded ? folded.allowFrom ?? [] : access.dmAllowFrom;
+    },
     // 与 manifest schema 的 dmPolicy default 及中间件兜底同值：
     // 三处一致（配置缺省时三面结论仍相同）。
     defaultPolicy: 'allowlist',
