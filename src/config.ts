@@ -814,7 +814,8 @@ export function resolveQQBotInlineButtonsScope(
  *
  * ⚠️ **前缀形态也要归一**：白名单条目可能写成 `qqbot:group:<id>` /
  * `group:<id>`，而 `parseTarget` 出来的 `targetId` 是**裸 id**。只剥
- * **与目标 scope 一致**的前缀，避免跨 scope 误配。
+ * **与目标 scope 一致**的前缀，避免跨 scope 误配；裸 `qqbot:<id>`
+ * （无 scope 段）也剥掉渠道前缀——与准入白名单同构的条目形态。
  *
  * 注：这是**功能开关**的白名单，不是准入闸门——准入白名单
  * （access-control 里的 `allowFrom` / `groupAllowFrom`）走 `utils/allow-from.ts`
@@ -827,7 +828,11 @@ function normalizeInlineButtonsAllowKey(raw: string, scope: 'c2c' | 'group'): st
   if (prefixed && prefixed[1].toLowerCase() === scope) {
     return value.slice(prefixed[0].length).toLowerCase();
   }
-  return value.toLowerCase();
+  // 裸 `qqbot:<id>`（无 scope 段，与准入白名单同构的条目形态）：剥掉渠道
+  // 前缀再比较，否则 allowlist scope 下写这种条目的用户拿不到按钮
+  // （PR #154 review 意见 4）。scope 段与目标不符的条目（如 c2c 目标遇到
+  // `qqbot:group:<id>`）仍保留 scope 段、不会跨 scope 误配。
+  return value.replace(/^qqbot:/i, '').toLowerCase();
 }
 
 /**
