@@ -11,8 +11,8 @@ const log = createPluginLogger({ prefix: '[proactive]' });
  * 3. 查询已知用户列表
  */
 
-import * as fs from "node:fs";
-import * as path from "node:path";
+import fs from "node:fs";
+import path from "node:path";
 import type { ResolvedQQBotAccount } from "../types.js";
 
 // ============ 类型定义（本地） ============
@@ -67,31 +67,67 @@ import { resolveQQBotAccount } from "../config.js";
 // 若不在此记账，每日主动预算会低估真实发送量
 // （Sourcery 评审 #85 意见 3）。与网关口径一致：发送尝试即计数。
 import { recordProactiveSend } from "./proactive-budget.js";
+import { shortId } from "../utils/redaction.js";
 import type { OpenClawConfig } from "openclaw/plugin-sdk";
 
 // ============ 用户存储管理 ============
 
 /**
  * 已知用户存储
- * 使用简单的 JSON 文件存储，保存在 .openclaw/qqbot 目录下
+ *
+ * 文件落在 `.openclaw/qqbot/data/known-users.json`，结构 = `KnownUser[]`
+ * （**运维脚本 `scripts/proactive-api-server.ts` / `scripts/send-proactive.ts`
+ * 只经由本模块的导出函数消费，不直接读文件** ⇒ 结构保持不变）。
+ *
+ * ## 为什么不是「每条消息同步全量写盘」（issue #133）
+ *
+ * 记账发生在**入站热路径**（每条消息一次）。此前每次都 `statSync` 探测 +
+ * `writeFileSync` 全量重写整个 JSON ⇒ 阻塞事件循环，且成本 O(用户数)。
+ *
+ * 现行口径：
+ * - **写盘**：异步 + 去抖（窗口内 N 条消息合并成 1 次写盘）；
+ * - **读盘**：入站路径**完全不读盘**（内存表 + 增量记录）；
+ * - **上限**：内存与落盘都按 `MAX_KNOWN_USERS` 封顶（超限淘汰最旧）；
+ * - **TTL**：超过 `KNOWN_USER_TTL_MS` 未交互的条目淘汰。
+ *
+ * 已知用户语义不变：键仍是 `accountId:type:openid`，`firstInteractionAt`
+ * 保留首次交互时刻，`nickname` 沿用最近一次非空昵称。
  */
 import { getQQBotDataDir } from "../utils/platform.js";
 
-const STORAGE_DIR = getQQBotDataDir("data");
-const KNOWN_USERS_FILE = path.join(STORAGE_DIR, "known-users.json");
+let storageDir = getQQBotDataDir("data");
+let knownUsersFile = path.join(storageDir, "known-users.json");
 
-// 内存缓存
+/** 落盘去抖窗口（毫秒）：窗口内的多条消息合并成 1 次写盘 */
+const FLUSH_DEBOUNCE_MS = 5_000;
+
+/** 内存与落盘的条数上限（超限按 lastInteractionAt 淘汰最旧的） */
+const MAX_KNOWN_USERS = 5_000;
+
+/** 条目 TTL（毫秒）：超过 30 天未交互即淘汰 */
+const KNOWN_USER_TTL_MS = 30 * 24 * 60 * 60_000;
+
+const fsp = fs.promises;
+
+/** 已加载的内存表（null = 尚未加载） */
 let knownUsersCache: Map<string, KnownUser> | null = null;
-let cacheLastModified = 0;
-
+/** 是否已完成首次加载 */
+let knownUsersLoaded = false;
+/** 正在进行的异步加载（并发调用共享同一个 promise） */
+let loadPromise: Promise<void> | null = null;
 /**
- * 确保存储目录存在
+ * 加载代次：状态被重置（测试钩子 / 存储目录切换）时自增 ⇒
+ * **在途的旧加载结果作废**（否则它会用旧文件内容覆盖掉新记录）。
  */
-function ensureStorageDir(): void {
-  if (!fs.existsSync(STORAGE_DIR)) {
-    fs.mkdirSync(STORAGE_DIR, { recursive: true });
-  }
-}
+let loadGeneration = 0;
+/** 加载完成前到达的记录（先攒着，加载完再合并进内存表） */
+const pendingRecords = new Map<string, Omit<KnownUser, "firstInteractionAt">>();
+/** 是否有未落盘的变更 */
+let dirty = false;
+/** 去抖定时器 */
+let flushTimer: NodeJS.Timeout | null = null;
+/** 串行化的落盘链（避免并发写同一个文件） */
+let flushChain: Promise<void> = Promise.resolve();
 
 /**
  * 生成用户唯一键
@@ -101,69 +137,15 @@ function getUserKey(type: string, openid: string, accountId: string): string {
 }
 
 /**
- * 从文件加载已知用户
+ * 把一条记录并进内存表（保持「首次交互时刻 + 最近昵称」的既有语义）
  */
-function loadKnownUsers(): Map<string, KnownUser> {
-  if (knownUsersCache !== null) {
-    // 检查文件是否被修改
-    try {
-      const stat = fs.statSync(KNOWN_USERS_FILE);
-      if (stat.mtimeMs <= cacheLastModified) {
-        return knownUsersCache;
-      }
-    } catch {
-      // 文件不存在，使用缓存
-      return knownUsersCache;
-    }
-  }
-
-  const users = new Map<string, KnownUser>();
-  
-  try {
-    if (fs.existsSync(KNOWN_USERS_FILE)) {
-      const data = fs.readFileSync(KNOWN_USERS_FILE, "utf-8");
-      const parsed = JSON.parse(data) as KnownUser[];
-      for (const user of parsed) {
-        const key = getUserKey(user.type, user.openid, user.accountId);
-        users.set(key, user);
-      }
-      cacheLastModified = fs.statSync(KNOWN_USERS_FILE).mtimeMs;
-    }
-  } catch (err) {
-    log.error(`Failed to load known users: ${err}`);
-  }
-
-  knownUsersCache = users;
-  return users;
-}
-
-/**
- * 保存已知用户到文件
- */
-function saveKnownUsers(users: Map<string, KnownUser>): void {
-  try {
-    ensureStorageDir();
-    const data = Array.from(users.values());
-    fs.writeFileSync(KNOWN_USERS_FILE, JSON.stringify(data, null, 2), "utf-8");
-    cacheLastModified = Date.now();
-    knownUsersCache = users;
-  } catch (err) {
-    log.error(`Failed to save known users: ${err}`);
-  }
-}
-
-/**
- * 记录一个已知用户（当收到用户消息时调用）
- * 
- * @param user - 用户信息
- */
-export function recordKnownUser(user: Omit<KnownUser, "firstInteractionAt">): void {
-  const users = loadKnownUsers();
-  const key = getUserKey(user.type, user.openid, user.accountId);
-  
+function applyRecord(
+  users: Map<string, KnownUser>,
+  key: string,
+  user: Omit<KnownUser, "firstInteractionAt">,
+): void {
   const existing = users.get(key);
   const now = user.lastInteractionAt || Date.now();
-  
   users.set(key, {
     ...user,
     lastInteractionAt: now,
@@ -171,54 +153,251 @@ export function recordKnownUser(user: Omit<KnownUser, "firstInteractionAt">): vo
     // 更新昵称（如果有新的）
     nickname: user.nickname || existing?.nickname,
   });
-  
-  saveKnownUsers(users);
-  log.info(`Recorded user: ${key}`);
+}
+
+/**
+ * TTL + 上限淘汰（内存与落盘共用同一口径）
+ */
+function pruneUsers(users: Map<string, KnownUser>, now = Date.now()): void {
+  for (const [key, user] of users) {
+    const last = user.lastInteractionAt ?? 0;
+    if (now - last > KNOWN_USER_TTL_MS) users.delete(key);
+  }
+  if (users.size <= MAX_KNOWN_USERS) return;
+  // 超限 ⇒ 淘汰最旧的（按 lastInteractionAt 升序）
+  const ordered = [...users.entries()].sort((a, b) => a[1].lastInteractionAt - b[1].lastInteractionAt);
+  const excess = users.size - MAX_KNOWN_USERS;
+  for (let i = 0; i < excess; i += 1) users.delete(ordered[i]![0]);
+}
+
+/**
+ * 解析文件内容（TTL 过滤 + 非法条目丢弃）
+ */
+function parseKnownUsers(raw: string, now = Date.now()): Map<string, KnownUser> {
+  const users = new Map<string, KnownUser>();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return users;
+  }
+  if (!Array.isArray(parsed)) return users;
+  for (const entry of parsed) {
+    if (!entry || typeof entry !== "object") continue;
+    const user = entry as KnownUser;
+    if (typeof user.openid !== "string" || !user.openid) continue;
+    if (typeof user.accountId !== "string") continue;
+    const last = user.lastInteractionAt ?? 0;
+    if (now - last > KNOWN_USER_TTL_MS) continue; // TTL 淘汰
+    users.set(getUserKey(user.type, user.openid, user.accountId), user);
+  }
+  return users;
+}
+
+/**
+ * 安装加载结果（合并加载期间攒下的记录）
+ */
+function installLoaded(users: Map<string, KnownUser>): Map<string, KnownUser> {
+  for (const [key, user] of pendingRecords) applyRecord(users, key, user);
+  pendingRecords.clear();
+  knownUsersCache = users;
+  knownUsersLoaded = true;
+  return users;
+}
+
+/**
+ * 异步加载已知用户（**入站路径不用它**——那里只攒增量）
+ */
+async function ensureLoadedAsync(): Promise<void> {
+  if (knownUsersLoaded) return;
+  if (!loadPromise) {
+    const generation = loadGeneration;
+    loadPromise = (async () => {
+      let users = new Map<string, KnownUser>();
+      try {
+        const raw = await fsp.readFile(knownUsersFile, "utf-8");
+        users = parseKnownUsers(raw);
+      } catch (err) {
+        const code = (err as { code?: string } | null)?.code;
+        if (code !== "ENOENT") {
+          log.warn(`Failed to load known users: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      // 状态已被重置（代次变化）⇒ 本次结果作废，交给下一次加载
+      if (generation !== loadGeneration) return;
+      installLoaded(users);
+      if (dirty) scheduleFlush();
+    })().finally(() => {
+      loadPromise = null;
+    });
+  }
+  await loadPromise;
+}
+
+/**
+ * 同步加载已知用户（**只给查询面用**：运维脚本 / 广播这类非入站路径）
+ *
+ * 入站热路径不经过这里 ⇒ 记账不会同步读盘。
+ */
+function ensureLoadedSync(): Map<string, KnownUser> {
+  if (knownUsersLoaded && knownUsersCache) return knownUsersCache;
+  // 异步加载正在进行 ⇒ 不抢共享状态（避免把刚并入的增量覆盖掉）
+  if (loadPromise) {
+    let users = new Map<string, KnownUser>();
+    try {
+      users = parseKnownUsers(fs.readFileSync(knownUsersFile, "utf-8"));
+    } catch {
+      /* 文件不存在/损坏 ⇒ 空表 */
+    }
+    for (const [key, user] of pendingRecords) applyRecord(users, key, user);
+    return users;
+  }
+  let users = new Map<string, KnownUser>();
+  try {
+    users = parseKnownUsers(fs.readFileSync(knownUsersFile, "utf-8"));
+  } catch {
+    /* 文件不存在/损坏 ⇒ 空表 */
+  }
+  return installLoaded(users);
+}
+
+/**
+ * 安排一次去抖落盘（窗口内的多条记录合并成 1 次写盘）
+ */
+function scheduleFlush(): void {
+  dirty = true;
+  if (flushTimer) return; // 窗口内已有定时器 ⇒ 合并进同一次写盘
+  flushTimer = setTimeout(() => {
+    flushTimer = null;
+    void flushKnownUsers();
+  }, FLUSH_DEBOUNCE_MS);
+  // unref：不让落盘定时器吊住进程退出
+  if (typeof flushTimer.unref === "function") flushTimer.unref();
+}
+
+/**
+ * 立即落盘（异步）。返回的 promise 可被 await（测试 / 运维脚本用）。
+ */
+export function flushKnownUsers(): Promise<void> {
+  flushChain = flushChain
+    .then(async () => {
+      if (!knownUsersLoaded) await ensureLoadedAsync();
+      const users = knownUsersCache ?? new Map<string, KnownUser>();
+      pruneUsers(users);
+      const data = Array.from(users.values());
+      await fsp.mkdir(storageDir, { recursive: true });
+      // 原子写：先写临时文件再 rename（避免半截文件）
+      const tmpFile = `${knownUsersFile}.tmp`;
+      await fsp.writeFile(tmpFile, JSON.stringify(data), "utf-8");
+      await fsp.rename(tmpFile, knownUsersFile);
+      dirty = false;
+    })
+    .catch((err) => {
+      log.error(`Failed to save known users: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  return flushChain;
+}
+
+/**
+ * 记录一个已知用户（当收到用户消息时调用）
+ *
+ * ⚠️ **入站热路径**：只更新内存表 + 攒增量，**不做任何同步文件 IO**；
+ * 落盘由去抖窗口合并后异步完成（issue #133）。
+ *
+ * @param user - 用户信息
+ */
+export function recordKnownUser(user: Omit<KnownUser, "firstInteractionAt">): void {
+  const key = getUserKey(user.type, user.openid, user.accountId);
+
+  if (!knownUsersLoaded) {
+    // 首次加载未完成 ⇒ 先攒着，等加载完再合并（否则会覆盖掉文件里的旧记录）
+    pendingRecords.set(key, user);
+    void ensureLoadedAsync();
+    scheduleFlush();
+    log.info(`Recorded user: ${user.accountId}:${user.type}:${shortId(user.openid)}`);
+    return;
+  }
+
+  applyRecord(knownUsersCache!, key, user);
+  scheduleFlush();
+  log.info(`Recorded user: ${user.accountId}:${user.type}:${shortId(user.openid)}`);
 }
 
 /**
  * 获取一个已知用户
- * 
+ *
  * @param type - 用户类型
  * @param openid - 用户 openid
  * @param accountId - 账户 ID
  */
 export function getKnownUser(type: string, openid: string, accountId: string): KnownUser | undefined {
-  const users = loadKnownUsers();
+  const users = ensureLoadedSync();
   const key = getUserKey(type, openid, accountId);
   return users.get(key);
 }
 
 /**
  * 列出已知用户
- * 
+ *
  * @param options - 过滤选项
  */
 export function listKnownUsers(options?: ListKnownUsersOptions): KnownUser[] {
-  const users = loadKnownUsers();
+  const users = ensureLoadedSync();
   let result = Array.from(users.values());
-  
+
   // 过滤类型
   if (options?.type) {
     result = result.filter(u => u.type === options.type);
   }
-  
+
   // 过滤账户
   if (options?.accountId) {
     result = result.filter(u => u.accountId === options.accountId);
   }
-  
+
   // 排序
   if (options?.sortByLastInteraction !== false) {
     result.sort((a, b) => b.lastInteractionAt - a.lastInteractionAt);
   }
-  
+
   // 限制数量
   if (options?.limit && options.limit > 0) {
     result = result.slice(0, options.limit);
   }
-  
+
   return result;
+}
+
+/**
+ * 测试用：把已知用户存储重定向到指定目录（并清空内存态）
+ *
+ * 生产路径不调用；测试用它避免写到真实的 `~/.openclaw/qqbot/data/`。
+ */
+export function setKnownUsersStorageDirForTest(dir: string | null): void {
+  storageDir = dir ?? getQQBotDataDir("data");
+  knownUsersFile = path.join(storageDir, "known-users.json");
+  knownUsersCache = null;
+  knownUsersLoaded = false;
+  loadPromise = null;
+  loadGeneration += 1;
+  pendingRecords.clear();
+  dirty = false;
+  if (flushTimer) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+  }
+}
+
+/**
+ * 测试用：清空内存态（不落盘）
+ */
+export function resetKnownUsersStateForTest(): void {
+  knownUsersCache = null;
+  knownUsersLoaded = false;
+  loadPromise = null;
+  loadGeneration += 1;
+  pendingRecords.clear();
+  dirty = false;
 }
 
 // ============ 主动发送消息 ============
@@ -281,7 +460,7 @@ export async function sendProactive(
       try {
         recordProactiveSend(account.accountId);
         await bot.sendImage(target, { url: imageUrl });
-        log.info(`Sent image to ${type}:${to}`);
+        log.info(`Sent image to ${type}:${shortId(to)}`);
       } catch (err) {
         log.error(`Failed to send image: ${err}`);
       }
@@ -297,7 +476,7 @@ export async function sendProactive(
 
     recordProactiveSend(account.accountId);
     const result = await bot.sendText(target, text);
-    log.info(`Sent message to ${type}:${to}, id: ${result.id}`);
+    log.info(`Sent message to ${type}:${shortId(to)}, id: ${result.id}`);
     
     return {
       success: true,
