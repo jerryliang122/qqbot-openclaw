@@ -42,7 +42,7 @@
 
 ## 本目录特有的坑
 
-- **改 `types.ts` 前先看 manifest**——唯一来源是 `openclaw.plugin.json` 的 `channelConfigs.qqbot.schema`（顶层 + `accounts.<id>` 两处逐字一致）。框架走 `validatePluginSchemaValue`（`applyDefaults: true`，对 `additionalProperties:false` 和 `enum` 都做值校验），**typecheck 不设防**——`tests/manifest-config-schema.test.ts` 是唯一防线，且是**双向**的：除 TS ↔ schema 逐字一致外，manifest 声明的每个键还须在 `src/` 内有实现引用（豁免显式才可缺），红了先补 manifest，不要绕过守卫。
+- **改 `types.ts` 前先看 manifest**——唯一来源是 `openclaw.plugin.json` 的 `channelConfigs.qqbot.schema`（顶层 + `accounts.<id>` 两处逐字一致）。框架走 `validatePluginSchemaValue`（`applyDefaults: true`，对 `additionalProperties:false` 和 `enum` 都做值校验），**typecheck 不设防**——`tests/manifest-config-schema.test.ts` 是唯一防线，且是**双向**的：除 TS ↔ schema 逐字一致外，manifest 声明的每个键还须在 `src/` 内有实现引用（豁免显式才可缺）；TS→schema 方向红了先补 manifest，**反向（schema 有键、src 无实现）红了则实现它或从 manifest 删键**，不要绕过守卫。
 - **`capabilities.tts.voice` 的 `captionedFinalText` 必须是 `false`**——QQ 语音不带文字说明，声明 true 会让终稿正文永不到达。声明整个形态：`{ synthesisTarget: "voice-note", transcodesAudio: true, captionedFinalText: false }`（走 SILK 语音气泡；不声明则 TTS 被当普通音频文件发）。
 - **`capabilities.nativeCommands` 刻意不声明**——声明它会与框架 `commands.text=false` 的文本斜杠指令路由语义冲突（QQ 无结构化调用事件；原「指令面板」同步已移除）。
 - **`agentPrompt.questionInputMode` 必须声明 `"buttons"`，且不能删**——openclaw 2026.11.5 起 core 按频道能力发放 `ask_user`（读 `questionInputMode`，缺省 `"none"` ⇒ `ask_user` 不进工具目录 ⇒ agent 静默改用纯文本提问，issue #113）。**删掉不会有任何编译 / 运行期信号**，只有线上静默降级 ⇒ 声明处有类型层断言，守卫测试见 [`tests/message-adapter-capabilities.test.ts`](../tests/message-adapter-capabilities.test.ts)。叙事见 [`docs/agents/interaction.md`](../docs/agents/interaction.md)。

@@ -160,13 +160,17 @@ function readInterfaceKeys(iface: string): string[] {
 // - **通用词键名近乎无效**：`enabled` / `max` / `name` / `mode` / `scope` /
 //   `path` 这类键在多个无关文件里都有 `.key` 成员访问，任何无关代码都能
 //   满足「有实现引用」——对这类键测不出「块级零实现」。
-// - **三类形态会假绿**：① 必选成员藏在交叉类型别名（`type X = A & {…}`）
+// - **仍会假绿的形态**：① 必选成员藏在交叉类型别名（`type X = A & {…}`）
 //   或函数参数类型字面量里（`stripDeclarationBodies` 只剥 `interface` /
-//   `type X = {…}` 直接形态）；② 键只在 setup 的 defaults 对象字面量里被
-//   写、无人读（只写不读）；③ 新增嵌套块后代码只读 `cfg.zzBlock`，块内
-//   子键零实现。
-// - **会误红（fail-closed）**：真实读取走 `cfg['key']` 字符串下标会被漏判
-//   （当前树无此形态；真出现时按红提示人工复核，不要为过测改写实现）。
+//   `type X = {…}` 直接形态）——**注：该类与「defaults 字面量只写不读」
+//   已被解构判据收窄关闭**（`{ key: value }` 写入与类型位置不再计入证据，
+//   `mediaMaxMb` 因此改为显式豁免）；② 新增嵌套块后代码只读 `cfg.zzBlock`、
+//   块内子键零实现；③ 简写属性 `{ key }` 恰好来自同名局部变量 / import 绑定
+//   而非配置对象（纯正则分不出来源）。
+// - **会误红（fail-closed）**：① 真实读取走 `cfg['key']` 字符串下标会被漏判；
+//   ② 解构重命名 `const { key: alias } = cfg`、带默认值 `const { key = d } = cfg`
+//   会被判未实现——重命名与对象字面量写入在正则上同形，无法纯正则区分。
+//   当前树均无这些形态；真出现时按红提示人工复核，不要为过测改写实现。
 // - **正则启发式两处失手**（合成用例证实，当前语料未触发）：`if (…)
 //   /re/.test(x)` 的 `/re/` 被当成除法、`x! / 2` 的 `/` 被当成正则开头。
 
@@ -376,7 +380,8 @@ const CONFIG_KEY_EXEMPTIONS: Record<string, string> = {
     'accounts[acct].mediaMaxMb ?? channels[id].mediaMaxMb 兜底读取（媒体大小上限）；' +
     '框架内置通道 schema（dist/plugin-sdk/bundled-channel-config-schema.js 的 ' +
     'WhatsAppConfigSchema）同样声明该键。插件侧只在 src/setup/finalize.ts 的 ' +
-    'defaults 字面量写下默认值交给框架读——属「只写不读」，见守卫头注释已知限制②。',
+    'defaults 字面量写下默认值交给框架读——形态同「defaults 字面量只写不读」，' +
+    '解构判据收窄后该形态不再计入证据，故需显式豁免。',
 };
 
 /**
