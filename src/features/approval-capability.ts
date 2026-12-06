@@ -27,6 +27,7 @@ import type {
 import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
 import type { OpenClawConfig } from "openclaw/plugin-sdk/core";
 import { DEFAULT_ACCOUNT_ID, resolveQQBotAccount } from "../config.js";
+import { normalizeAllowFromEntry, normalizeAllowFromList } from "../utils/allow-from.js";
 import { tryGetBotForAccount } from "../bot-instance.js";
 import { getQQBotRuntime } from "../runtime.js";
 import { getAdapters } from "../adapter/resolve.js";
@@ -110,6 +111,12 @@ function matchesAccount(
  * Decide whether a button-clicker may approve. Mirrors the legacy
  * isApprovalAuthorized rule: empty allowFrom (or ["*"]) → open; otherwise the
  * operator must be in the account's allowFrom list.
+ *
+ * 「空名单 ⇒ 开放」的长度判断沿用**原始**名单（与 access-control 同款——纯
+ * 空白条目归一后为空，不应把「写了无效条目」翻转成开放）；通配符与条目
+ * 比较统一走 utils/allow-from.ts 的归一化单一事实源（PR #154 review 意见 3：
+ * 此前通配符只认裸 `*`，`' * '` / `'qqbot:*'` 变体会出现「入站全放行、审批
+ * 全拒绝」的同一份配置两副面孔）。
  */
 export function authorizeQQBotApprovalAction(params: {
   cfg: OpenClawConfig;
@@ -121,22 +128,15 @@ export function authorizeQQBotApprovalAction(params: {
     return { authorized: false, reason: "Could not identify the operator." };
   }
   const account = resolveAccountById(params.cfg, params.accountId);
-  const allowFrom = account.config?.allowFrom ?? [];
-  if (!allowFrom.length || allowFrom.includes("*")) {
+  const rawAllowFrom = account.config?.allowFrom ?? [];
+  const allowList = normalizeAllowFromList(rawAllowFrom);
+  if (!rawAllowFrom.length || allowList.includes("*")) {
     return { authorized: true };
   }
-  if (allowIncludes(allowFrom, operatorId)) {
+  if (allowList.includes(normalizeAllowFromEntry(operatorId))) {
     return { authorized: true };
   }
   return { authorized: false, reason: "You are not authorized to approve this request." };
-}
-
-function allowIncludes(allowFrom: Array<string | number>, operatorId: string): boolean {
-  const normalized = operatorId.toUpperCase().replace(/^qqbot:/i, "");
-  return allowFrom.some((entry) => {
-    const e = String(entry).trim().toUpperCase().replace(/^qqbot:/i, "");
-    return e === normalized;
-  });
 }
 
 // ─── native runtime spec (availability / presentation / transport) ──
