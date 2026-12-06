@@ -70,7 +70,11 @@ interface QQBotChannelConfig extends QQBotAccountConfig {
 
 // ============ 群消息策略 ============
 
-const DEFAULT_GROUP_POLICY: GroupPolicy = "open";
+// 群准入策略默认值——与 manifest（openclaw.plugin.json 顶层 + accounts.<id> 两处
+// default）、access-policy.ts 兜底、access-control.ts 群兜底四处同值（issue #160）。
+// 本处只喂互动事件 ack 的 claw_cfg.group_policy 遥测（gateway/event-handlers.ts），
+// 不是准入闸门；叙事见 docs/agents/config-and-credentials.md。
+const DEFAULT_GROUP_POLICY: GroupPolicy = "allowlist";
 
 /** 群历史缓存条数默认值 */
 const DEFAULT_GROUP_HISTORY_LIMIT = 20;

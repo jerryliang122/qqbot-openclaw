@@ -46,8 +46,11 @@ export function dynamicAccessControl(params: {
   return async (ctx, next) => {
     const p = ctx.state.policy as Record<string, unknown> | undefined;
     const isGroup = ctx.message.kind === 'group';
+    // 群兜底与 access-policy / manifest default 同值（issue #160）。该兜底只在
+    // ctx.state.policy 整体缺失时生效——policy-injector 总会注入 groupMode——
+    // 此时名单必为空、走下方空名单放行，与 open 同效。
     const mode: string = isGroup
-      ? (p?.groupMode as string) ?? 'open'
+      ? (p?.groupMode as string) ?? 'allowlist'
       : (p?.c2cMode as string) ?? 'allowlist';
 
     if (mode === 'disabled') {

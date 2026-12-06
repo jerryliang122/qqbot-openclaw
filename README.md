@@ -523,8 +523,8 @@ Control which groups are allowed via `groupPolicy`:
 
 | Policy | Description |
 |--------|-------------|
-| `"open"` (default) | All groups are allowed |
-| `"allowlist"` | Only groups in `groupAllowFrom` are allowed |
+| `"allowlist"` (default) | Only groups in `groupAllowFrom` are allowed |
+| `"open"` | All groups are allowed |
 | `"disabled"` | Group chats are disabled entirely |
 
 ```json
@@ -538,7 +538,7 @@ Control which groups are allowed via `groupPolicy`:
 }
 ```
 
-> An empty `groupAllowFrom`, or one containing `"*"`, applies no restriction.
+> The default is `"allowlist"`, but an empty `groupAllowFrom`, or one containing `"*"`, applies no restriction — with no entries to match against, the allowlist behaves like `"open"`.
 >
 > **In groups the bot only speaks up when explicitly addressed**: if the group is not in `groupAllowFrom` *and* the message **@-mentions the bot or quotes the bot's message**, the bot replies with a diagnostic message containing the `groupOpenid`. Ordinary chatter (no mention) is still dropped silently, so a bot dragged into an unfamiliar group never broadcasts its allowlist configuration.
 

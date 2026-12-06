@@ -30,6 +30,7 @@
 ## 本目录特有的坑
 
 - **`access-control.ts` 的拒绝回告由 `src/features/access-notice.ts` 实现**——本目录只做判定，回话在那边，且 `disabled` 策略下必须静默。
+- **群准入策略默认值四处同值（`allowlist`，issue #160）**——manifest（顶层 + `accounts.<id>` 两处 `default`）、`access-policy.ts` 兜底、`access-control.ts` 群兜底、`src/config.ts` 的 `DEFAULT_GROUP_POLICY` 必须同值；后者只喂互动事件 ack 的 `claw_cfg.group_policy` 遥测、**不是准入闸门**。守卫 `tests/group-policy-default.test.ts`；叙事见 [`docs/agents/config-and-credentials.md`](../../docs/agents/config-and-credentials.md) §「群准入策略 groupPolicy 默认值」。
 - **白名单回告的发送锚点取自 `ctx.replyTarget.msgId`**（被拒消息自身），**保持 SDK 直发、不改走网关**——历史上池化时代网关会挑到更早的缓存锚点；池化已移除，但直发语义依旧正确。
 - **`inbound-guard.ts` 的 `skipSelfEcho` 必须 true**，重复推送窗口补到 30min（SDK 内置仅 5s）。
 - **带 `msg_elements` 的 103 引用/转发必须放行**——不能被空内容守卫误杀。
