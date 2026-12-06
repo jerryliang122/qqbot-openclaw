@@ -41,7 +41,7 @@
 
 - **准入白名单「空名单」语义全量对齐（不改行为）**（issue #132 选项 B）：`openclaw.plugin.json` 的 `dmPolicy` / `groupPolicy` / `allowFrom` / `groupAllowFrom` 文案、`README.md` / `README.zh.md`、`docs/agents/` 全部对齐到 `src/middleware/access-control.ts` 的真实裁决链。**行为零变化**——`src/**/*.ts` 的判定逻辑一行未动。
   - ⚠️ **修正一处与实现相反的文案**：此前 `dmPolicy` 的 UI help 写「open=开放（**需** `allowFrom=["*"]`）」，而实现里 `open` 分支**无条件放行**、根本不读名单 ⇒ 按旧文案理解会误以为必须配 `*`。现已改为「open=无条件开放（无需配置 allowFrom）」。
-  - **空名单 = 不施加限制**：默认模式是 `allowlist`，但 `allowFrom` / `groupAllowFrom` **没有任何条目**（或含 `"*"` / `"qqbot:*"` 变体）时不施加限制 ⇒ **默认安装即开放**（任何人可私聊、所有群可响应）。**想收紧**：显式配非空名单，或改用 `"pairing"` / `"disabled"`。
+  - **空名单 = 不施加限制**：默认模式是 `allowlist`，但 `allowFrom` / `groupAllowFrom` **没有任何条目**（或含 `"*"` / `"qqbot:*"` 变体）时不施加限制 ⇒ **默认安装即开放**（任何人可私聊、所有群可响应）。**想收紧**：显式配**非空**名单——`"pairing"` 也**必须**配非空 `allowFrom`（否则同样 fail-open、**配对码永不发起**），或改用 `"disabled"`。
   - **两个易踩细节**：「空」按**原始数组**判断——`[""]` / `["  "]` 这类纯空白条目**不算**空（归一后无条目 ⇒ 照常拦截）；`pairing` + 空名单**同样**走 fail-open（配对挑战被跳过）。
   - **群侧语义**：`groupAllowFrom` 匹配的是**群 openid 本身**，不是群内某个成员（与 core 的群 sender 白名单语义错向）。
   - 新增守卫 `tests/empty-allowlist-fail-open.test.ts`（16 例：c2c × 群 × 空名单 / `open` / 名单命中 / 名单外拒绝 + 反向锁）——锁住当前行为，防止被无意改回 fail-closed。**默认行为不变，无需改配置。**
