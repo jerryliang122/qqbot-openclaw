@@ -645,8 +645,8 @@ channels.qqbot.groups.<id>.unmentionedInbound          （群级，最高）
 
 | 策略 | 说明 |
 |------|------|
-| `"open"`（默认） | 所有群均可使用 |
-| `"allowlist"` | 仅 `groupAllowFrom` 白名单中的群可使用 |
+| `"allowlist"`（默认） | 仅 `groupAllowFrom` 白名单中的群可使用 |
+| `"open"` | 所有群均可使用 |
 | `"disabled"` | 禁止所有群聊 |
 
 ```json
@@ -660,7 +660,7 @@ channels.qqbot.groups.<id>.unmentionedInbound          （群级，最高）
 }
 ```
 
-> `groupAllowFrom` 为空或含 `"*"` 时不做限制。
+> 默认策略是 `"allowlist"`，但 `groupAllowFrom` **没有任何条目**（或含 `"*"`）时不做限制——没有可匹配条目时，`allowlist` 的表现与 `"open"` 相同。「没有条目」按**原始数组**判断：`[""]`、`["  "]` 这类纯空白条目**不算**没有条目（归一化后被丢弃，最终仍会拦截）；`"*"` 通配按归一化后的名单匹配，`"qqbot:*"` 这类变体同样生效。
 >
 > **群场景只在明确叫 bot 时才回告**：本群不在 `groupAllowFrom` 里且消息 **@ 了机器人或引用了机器人的消息**时，机器人会公开回复一条含 `groupOpenid` 的诊断消息；普通闲聊（未点名 bot）仍然静默丢弃，避免在陌生群里对外广播白名单配置。
 

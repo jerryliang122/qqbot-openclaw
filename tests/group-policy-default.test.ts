@@ -1,7 +1,7 @@
 /**
  * 群准入策略默认值守卫（issue #160）。
  *
- * `groupPolicy` 的默认值在仓库**四处必须同值**（'allowlist'）：
+ * `groupPolicy` 的默认值在仓库**四处（五个字面量）必须同值**（'allowlist'）：
  * 1. `openclaw.plugin.json` —— 顶层与 `accounts.<id>` 两处 schema `default`（配置面声明）；
  * 2. `src/middleware/access-policy.ts` —— `resolveQqbotAccessPolicy` 兜底（准入解析层）；
  * 3. `src/middleware/access-control.ts` —— `dynamicAccessControl` 群分支兜底
@@ -130,7 +130,7 @@ await test('源码锁：access-control.ts 群兜底是 ?? allowlist（非 ?? ope
   assert.doesNotMatch(
     src,
     /\?\s*\(p\?\.groupMode as string\)\s*\?\?\s*["']open["']/,
-    '群分支兜底不得是 ?? "open"（第五处字面量，issue #160 对齐为 allowlist）',
+    '群分支兜底不得是 ?? "open"（五个字面量之一：四处同值、manifest 占两处；issue #160 对齐为 allowlist）',
   );
   assert.match(
     src,
