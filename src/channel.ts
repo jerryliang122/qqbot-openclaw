@@ -313,7 +313,6 @@ const qqbotSecurityAdapter = {
     // 与 manifest schema 的 dmPolicy default 及中间件兜底同值：
     // 三处一致（配置缺省时三面结论仍相同）。
     defaultPolicy: 'allowlist',
-    allowFromPathSuffix: 'allowFrom',
     policyPathSuffix: 'dmPolicy',
     approveChannelId: 'qqbot',
     // 白名单归一化单一事实源（issue #134）：core 侧匹配经同一函数折叠，
