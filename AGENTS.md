@@ -82,7 +82,7 @@ scripts/                  # 仓库工具脚本
 | 测试文件 | 守的是什么 |
 |---|---|
 | `tests/sdk-surface.test.ts` | plugin-sdk 子路径存在且能 require、ambient stub 新鲜度、钉版一致 |
-| `tests/manifest-config-schema.test.ts` | manifest schema ↔ TS 配置类型逐字一致 |
+| `tests/manifest-config-schema.test.ts` | manifest schema ↔ TS 配置类型逐字一致；schema 声明的键须在 src/ 有实现引用（豁免显式才可缺） |
 | `tests/fallback-route-key.test.ts` | 兜底 session key 过 canonical + route 两道文法 |
 | `tests/chunker-grapheme.test.ts` / `tests/chunker-context-overhead.test.ts` | 字形簇切点、上下文开销封顶 |
 | `tests/streaming-parked-finalize.test.ts` | 流式 park / 取消 / 补发 / 媒体完整性 |
@@ -121,7 +121,7 @@ scripts/                  # 仓库工具脚本
 
 ### 配置面与凭据（[详情](docs/agents/config-and-credentials.md)）
 
-- **改配置类型必须同步 manifest schema，否则用户配置被拒收**——守卫 `tests/manifest-config-schema.test.ts`。
+- **改配置类型必须同步 manifest schema，否则用户配置被拒收**——守卫 `tests/manifest-config-schema.test.ts`；反向同样受守卫：schema 声明的键须有实现引用（豁免须显式），残留键会被框架拒收。
 - **`capabilities.tts.voice` 必须声明**（`captionedFinalText: false`），否则 TTS 被当普通音频发。
 - **`capabilities.nativeCommands` 刻意不声明**——声明它会与框架 `commands.text=false` 的文本斜杠指令路由语义冲突。
 - **`messaging.inferTargetChatType` 必须实现**——否则 Gateway 报 `waiting for route`；其余一律 `undefined`。
