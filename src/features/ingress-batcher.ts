@@ -173,15 +173,22 @@ export function trimToCapacity(
 /**
  * 批次指纹：跨重投必须**完全一致**（幂等守卫的 key）。
  *
- * 用「laneKey + 批内最小/最大 messageId + 条数」——同一批消息无论被重投
- * 多少次、无论谁先谁后，集合相同 ⇒ 指纹相同 ⇒ 只派发一次。
+ * 指纹覆盖**批内全部 messageId**（排序后的有序列表），不是只看首尾与条数。
+ *
+ * ⚠️ 历史缺陷（issue #142）：此前指纹只由「laneKey + 最小/最大 messageId + 条数」
+ * 拼成 ⇒ 中间成员完全不参与 ⇒ 两批**不同**的消息只要「首尾 id 与条数相同」就
+ * 同指纹 ⇒ 新批次被误判为崩溃重投 ⇒ **整批群消息被静默吞掉**（不是重复发送）。
+ * 现在对「排序后的完整 id 列表」取哈希 ⇒ 集合相同 ⇒ 指纹相同（幂等语义保持），
+ * 集合不同 ⇒ 指纹必不同。
+ *
+ * 编码用「长度前缀」而非裸分隔符拼接：messageId 理论上可含分隔符，
+ * 裸 join 会把 `["a,b"]` 与 `["a","b"]` 折叠成同一串。
  */
 export function batchFingerprint(laneKey: string, kept: BatchMember[]): string {
   const ids = kept.map((m) => m.payload.messageId).sort();
-  const min = ids[0] ?? '';
-  const max = ids[ids.length - 1] ?? '';
+  const encoded = ids.map((id) => `${id.length}:${id}`).join('|');
   return createHash('sha256')
-    .update(`${laneKey}|${min}|${max}|${ids.length}`)
+    .update(`${laneKey}|${ids.length}|${encoded}`)
     .digest('hex');
 }
 
