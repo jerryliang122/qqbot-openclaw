@@ -199,10 +199,15 @@ export function buildIngressBoundAdoptionLifecycle(params: {
       notifyTurnSubmitted();
       await guard(source.onAdopted, 'onAdopted');
     },
-    onDeferred: () => {
+    // ⚠️ 必须与 onAdopted / onAbandoned 同款异常隔离（issue #145）：三个钩子
+    // 都不能把上游异常冒成 turn 失败。框架对 onDeferred **不 await**、仅以
+    // `=== false` 判定入队回滚（dist/run-channel-turn-*.js）⇒ 返回 Promise
+    // 兼容（Promise !== false，照常 markAdmitted），guard 内吞掉异常也不产生
+    // unhandledRejection。
+    onDeferred: async () => {
       dlog?.debug(`turn deferred behind active turn sessionKey=${sessionKey}`);
       notifyTurnSubmitted();
-      source.onDeferred?.();
+      await guard(source.onDeferred, 'onDeferred');
     },
     onDeferredHeartbeat: source.onDeferredHeartbeat,
     deferredHeartbeatIntervalMs: source.deferredHeartbeatIntervalMs,
