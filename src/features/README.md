@@ -25,6 +25,7 @@
 | 文件 | 作用 |
 |---|---|
 | `group-merge.ts` | 群消息合并（窗口 / 最大批量 / 最大持有时长 / 正文上限）——**现为持久化入站不可用时的回落路径**；`isBypassGroupItem` 是旁路判定的**单一事实源** |
+| `arrival-stamp.ts` | 本地到达戳（捕获 + 排序键）——群合批与 c2c 防抖的排序权威**单一事实源**（无环共享模块，不 import 任何 ingress 模块） |
 | `ingress-payload.ts` | 持久化入站载荷（schema v1）：活上下文 → 纯数据快照 / 反向重建 ctx·msg / `receivedAtMs` 排序键 |
 | `ingress-queue.ts` | 持久化入站队列：per-account queue+drain 单例、lane 键、三态入队入口（`handled`/`not_applicable`/`unavailable`）、退出冲刷 |
 | `ingress-batcher.ts` | 持久化入站组批：lane backlog 组批、容量裁剪、批次指纹、`createIngressEffectOnce` 幂等、派发 |
@@ -83,7 +84,7 @@
 - **agent profile 不是阻塞项**——core 在 `message_tool_only` / `room_event` turn 会把 `message` 强制并入 profile 允许集。
 - **群工具策略红线**：`resolveToolPolicy` 返回 `{allow: []}` = 什么都不允许（连 message 工具都被过滤）→ room_event 群彻底沉默。框架回调的 groupId 派生自 session key（**小写**），QQ openid 配置键原生**大写**——`lookupGroupEntry` 必须大小写不敏感查找，否则 adapter 路径永远落默认值。
 - **群消息合并在插件侧做**——框架 collect 合批对「同群不同人」无效（分组键含 `senderId`，遇第一个不同 key 就 break）。**当前实现是持久化入站队列**（`ingress-queue.ts` + `ingress-batcher.ts`），内存合批（`group-merge.ts`）降级为回落路径。合并内容不能直接拼 N 条 agentBody（history 块会重复 N 份），历史必须取**批前基线**（最早成员的快照）。
-- **排序权威 = 本地到达时刻 `receivedAtMs`，不是平台 timestamp**——QQ timestamp 是**客户端发送时间**，群成员设备时钟不一致 ⇒ 按它排序就是排错（旧实现的真缺陷）。
+- **排序权威 = 本地到达时刻 `receivedAtMs`，不是平台 timestamp**——QQ timestamp 是**客户端发送时间**，设备时钟不一致 ⇒ 按它排序就是排错（旧实现的真缺陷：群路径 #144、c2c 防抖路径 #156）。**两条路径同一份实现**（无环共享模块 `arrival-stamp.ts`，禁止各写一份）；到达戳必须在构造 item 时**同步捕获**（任何 await 之前），否则并发入队按「恢复顺序」打戳。
 - **合批窗口时长来源 = 框架 `resolveInboundDebounceMs(cfg,'qqbot')`**（用户拍板 D-c）——**默认返回 0** ⇒ 领到队首行即刻派发（零延迟）；用户配了 `messages.inbound.byChannel.qqbot.debounceMs` 才进入窗口收集。**不得改回插件内硬编码常量**（会让该旋钮对群聊再次失效），**不得新增群专属配置键**。
 - **忙闲判据 = durable lane claim，不是 dispatch promise 生命周期**——框架把 turn **defer**（仅入队）时 promise 就 resolve ⇒ 旧 busy 口径提前归零 ⇒ 合批散架。
 - **drain 钩子抛错必须隔离**——框架 `await turnAdoptionLifecycle?.onAdopted()`，钩子抛错会冒泡成 turn 失败。

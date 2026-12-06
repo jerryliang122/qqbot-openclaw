@@ -55,6 +55,7 @@ import { runWithRequestContext } from '../request-context.js';
 import { dispatchToOpenClaw } from '../dispatch/index.js';
 import { resolveGroupConfigFromAccount } from '../config.js';
 import { shortId } from '../utils/redaction.js';
+import { captureLocalArrivalMs, localArrivalMs } from './arrival-stamp.js';
 import { findPendingMultiQuestionByConversation } from './question-helpers.js';
 import { isGroupBusy, onGroupIdle } from './group-session-busy.js';
 import { withDetachedWebhookWork } from './detached-webhook-work.js';
@@ -247,36 +248,14 @@ function shouldDebounceGroupItem(item: GroupMergeItem): boolean {
 }
 
 /**
- * 排序权威时刻（epoch ms）——**本地到达时刻优先**，平台 timestamp 仅作最后回落。
- *
- * ⚠️ 平台 `timestamp` 是**客户端发送时间**：群成员设备时钟不一致 ⇒ 按它排序
- * 就是把批次排错（issue #144）。持久化路径早已改用本地到达时刻
- * （`ingress-payload.ts` 的 `receivedAtMs`），内存回落路径必须同口径。
- *
- * 回落规则：本地到达戳缺失/非法 ⇒ 才用平台 timestamp；平台 timestamp 也不可
- * 解析 ⇒ 0（沉到最前＝最旧）。
+ * 排序权威（捕获 + 排序键）——实现下沉在共享模块
+ * [`arrival-stamp.ts`](./arrival-stamp.ts)（c2c 防抖同源共用，issue #156；
+ * 与合批窗口的 `group-merge-window.ts` 同款无环下沉）。此前本文件自持一份
+ * 实现，c2c 仍按平台 timestamp 排序——同一缺陷各写一份必然改漏一处。
+ * `groupMergeArrivalMs` 导出名保留，既有测试与调用方不受影响。
  */
-export function groupMergeArrivalMs(item: {
-  receivedAtMs?: number;
-  msg: QQBotInboundMessage;
-}): number {
-  const local = item.receivedAtMs;
-  if (typeof local === 'number' && Number.isFinite(local) && local > 0) return local;
-  const parsed = Date.parse(String((item.msg as { timestamp?: unknown }).timestamp ?? ''));
-  return Number.isNaN(parsed) ? 0 : parsed;
-}
-
-/**
- * 捕获本地到达时刻（epoch ms）。
- *
- * 优先用 SDK 上下文创建时刻（`ctx.receivedAt` = 消息进入 SDK 的**本地**时刻，
- * 早于中间件链耗时）；缺失/非法 ⇒ 回落到**构造时刻**（同为本地时钟）。
- */
-function captureLocalArrivalMs(ctx: MiddlewareContext): number {
-  const sdk = ctx.receivedAt;
-  if (typeof sdk === 'number' && Number.isFinite(sdk) && sdk > 0) return sdk;
-  return Date.now();
-}
+const groupMergeArrivalMs = localArrivalMs;
+export { groupMergeArrivalMs };
 
 /**
  * 构造 channelIngress 多参与者清单：按到达序去重，**载体 sender 强制排最后**
