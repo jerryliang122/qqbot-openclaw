@@ -497,8 +497,8 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
         // ⚠️ 账号只解析**一次**：把解析出的 `accountId` 再喂给作用域解析器，
         // 避免「默认账号 id 解析」在两条路径上各算一遍。
         // ⚠️ 账号 id 缺省时按 **default 账号**（= 通道顶层配置）处理——
-        // `resolveQQBotAccount` 内部的默认账号解析会 `loadCredentialBackup`
-        // **同步读盘**（凭据只在账号启动时读一次），而渲染路径每条消息都走。
+        // 默认账号解析按「可运行性」（appId + 凭据来源）判定，而渲染路径每条消息都走；
+        // 凭据暂存备份机制已移除（issue #143），该路径不再读盘。
         const outboundCfg = (ctx.cfg ?? {}) as OpenClawConfig;
         const account = resolveQQBotAccount(
           outboundCfg,
