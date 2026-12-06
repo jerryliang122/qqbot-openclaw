@@ -511,7 +511,7 @@ Control who may DM the bot via `dmPolicy` (default `allowlist`):
 }
 ```
 
-**An empty `allowFrom`, or one containing `"*"`, applies no restriction.**
+**An empty `allowFrom`, or one containing `"*"`, applies no restriction.** The default policy is `"allowlist"` and a fresh install has no `allowFrom` entries, so **a default installation accepts DMs from anyone** — to tighten it, list explicit openids as above, or switch to `"pairing"` / `"disabled"`. "Empty" is judged on the raw array as written: whitespace-only entries (`[""]`, `["  "]`) do **not** count as empty — they normalize away and messages are still blocked. The `"*"` wildcard is matched on the normalized list, so variants like `"qqbot:*"` apply as well. `"open"` ignores `allowFrom` entirely; note that `"pairing"` with an empty list also lets everyone through (the pairing challenge is skipped).
 
 > ⚠️ **OpenIDs are per-account**: a user OpenID obtained by bot A is meaningless to bot B. In multi-bot setups each account needs its own `allowFrom`.
 
@@ -538,7 +538,7 @@ Control which groups are allowed via `groupPolicy`:
 }
 ```
 
-> The default is `"allowlist"`, but a `groupAllowFrom` with **no entries**, or one containing `"*"`, applies no restriction — with nothing to match against, the allowlist behaves like `"open"`. **No entries** is judged on the raw array as written: whitespace-only entries (`[""]`, `["  "]`) do **not** count as no entries — they normalize away and the message is still blocked. The `"*"` wildcard is matched on the normalized list, so variants like `"qqbot:*"` apply as well.
+> The default is `"allowlist"`, but a `groupAllowFrom` with **no entries**, or one containing `"*"`, applies no restriction — with nothing to match against, the allowlist behaves like `"open"`. **No entries** is judged on the raw array as written: whitespace-only entries (`[""]`, `["  "]`) do **not** count as no entries — they normalize away and the message is still blocked. The `"*"` wildcard is matched on the normalized list, so variants like `"qqbot:*"` apply as well. A fresh install has no entries at all, so **a default installation accepts every group**.
 >
 > **In groups the bot only speaks up when explicitly addressed**: if the group is not in `groupAllowFrom` *and* the message **@-mentions the bot or quotes the bot's message**, the bot replies with a diagnostic message containing the `groupOpenid`. Ordinary chatter (no mention) is still dropped silently, so a bot dragged into an unfamiliar group never broadcasts its allowlist configuration.
 
