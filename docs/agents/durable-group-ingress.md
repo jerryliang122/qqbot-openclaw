@@ -116,7 +116,7 @@ enqueueDurableGroupInbound() → 'handled' | 'not_applicable' | 'unavailable'
 
 ## 7. 硬边界（本 PR 锁死）
 
-- **C2C 私聊零改动**：`src/features/inbound-debounce.ts` 与 `handleMessage` 的 `scope==='c2c'` 分支**一行不动**（`tests/ingress-boundary.test.ts` 源码级守卫）。
+- **C2C 私聊除排序权威外零改动**：`handleMessage` 的 `scope==='c2c'` 分支**一行不动**；`src/features/inbound-debounce.ts` 仅改排序权威——本地到达戳（构造 item 时同步捕获、任何 await 之前），与群路径**同源共用**无环共享模块 `arrival-stamp.ts`（issue #156 授权例外；平台 timestamp 仅在本地戳缺失/非法时最后回落）。ingress 引用面零变化（`tests/ingress-boundary.test.ts` 源码级守卫，未放宽）。
 - **配置面零变更**：`openclaw.plugin.json` 的 `coalesce` 段（顶层 + `accounts.<id>` 两处）逐字不动 ⇒ 不新增群专属配置键，合批窗口复用框架 `resolveInboundDebounceMs(cfg,'qqbot')`。**改配置类型必须同步 manifest schema**（根 `AGENTS.md` 红线）。
 - **`strategy:'framework'` 路径保持 legacy**：显式交回框架队列 ⇒ `not_applicable` ⇒ 直发，与改造前一致。
 - **群聊 legacy `user_request` 语义不变**：被 @ 的那条在 room_event 群里仍然分类为 `user_request`（不被压成静默）——分类口径仍是 `classifyInboundEventKind`，输入是重建后的同一份 mention 状态。

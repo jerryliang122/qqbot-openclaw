@@ -24,8 +24,8 @@
  *      宽限内能完成的 turn 不丢回复（Sourcery 意见 1）；
  *    - 滑动窗口：窗口内新消息重置计时（宽裕量 400ms 防事件循环延迟抖动）；
  *    - 超窗消息 → 各自独立 dispatch；不同发送者互不合并；
- *    - 到达顺序排序：入队顺序与平台到达顺序相反时按 timestamp 排序，
- *      载体 = 最新到达的消息；
+ *    - 到达顺序排序：入队顺序与本地到达序不同时按本地到达戳排序
+ *      （平台 timestamp 仅回落，issue #156），载体 = 本地最新到达的消息；
  *    - 入队 await 语义：enqueue 的 promise 在 flush dispatch 完成后才
  *      resolve（typing 中间件链据此续命到 turn 结束）；
  *    - 防抖中途禁用：pending buffer 先冲刷再返回 false（消息不乱序）；
@@ -195,6 +195,8 @@ function makeC2CMsgAndCtx(overrides: {
   senderId?: string;
   scope?: 'c2c' | 'group';
   timestamp?: string;
+  /** SDK 本地到达时刻（`ctx.receivedAt`，排序权威的捕获来源） */
+  receivedAt?: number;
   assembledBody?: any;
   processedAttachments?: any;
 } = {}) {
@@ -218,6 +220,7 @@ function makeC2CMsgAndCtx(overrides: {
       ...(overrides.processedAttachments ? { processedAttachments: overrides.processedAttachments } : {}),
     },
     message: { content: msg.content },
+    ...(overrides.receivedAt !== undefined ? { receivedAt: overrides.receivedAt } : {}),
     signal: undefined,
   } as any;
   return { msg, ctx };
@@ -956,25 +959,29 @@ await test('挂起 ask_user 的整单答案在 turn 运行中立即被消费并�
   uninstallFakeSubmitter();
 });
 
-await test('到达顺序排序：入队顺序颠倒时按平台 timestamp 排序，载体 = 最新到达', async () => {
+await test('到达顺序排序：入队顺序颠倒时按本地到达序排序（平台 timestamp 乱序不影响），载体 = 本地最新到达', async () => {
   const scenario = setupScenario({ debounceMs: W });
   const base = Date.now();
-  // 快消息（文字）先完成中间件先入队，但平台时间戳更晚；
-  // 慢消息（附件下载耗时）后入队，平台时间戳更早（用户先发的文件）
+  // 用户真实发送序：文件先发（本地到达早）、说明后发（晚 1s）；快消息（文字）
+  // 先完成中间件先入队，慢消息（附件下载耗时）后入队。平台 timestamp 与
+  // 本地到达序**刻意相反**（设备时钟漂移，issue #156）⇒ 排序权威必须是
+  // 本地到达戳，平台 timestamp 仅作回落。
   const file = makeC2CMsgAndCtx({
     content: '',
-    timestamp: new Date(base).toISOString(),
+    receivedAt: base,
+    timestamp: new Date(base + 9000).toISOString(),
     assembledBody: { webBody: '[文件] early.pdf', agentBody: '[文件] early.pdf', rawBody: '' },
   });
   const text = makeC2CMsgAndCtx({
     content: '后到的说明',
-    timestamp: new Date(base + 1000).toISOString(),
+    receivedAt: base + 1000,
+    timestamp: new Date(base).toISOString(),
     assembledBody: { webBody: '后到的说明', agentBody: '后到的说明', rawBody: '后到的说明' },
   });
 
   const pt = fire(scenario, text); // 先入队（中间件完成顺序）
   await sleep(20);
-  const pf = fire(scenario, file); // 后入队（真实到达更早）
+  const pf = fire(scenario, file); // 后入队（本地到达更早）
   await keepAlive(Promise.all([pt, pf]));
 
   assert.equal(scenario.captured.length, 1);
@@ -982,9 +989,9 @@ await test('到达顺序排序：入队顺序颠倒时按平台 timestamp 排序
   const body = ingest.textForAgent as string;
   assert.ok(
     body.indexOf('[消息 1/2]\n[文件] early.pdf') < body.indexOf('[消息 2/2]\n后到的说明'),
-    'arrival order must follow platform timestamp, not enqueue order',
+    'arrival order must follow local arrival stamps, not platform timestamp',
   );
-  // 载体 = 最新到达（text），锚点取其 messageId
+  // 载体 = 本地最新到达（text），锚点取其 messageId
   assert.equal(params.raw.messageId, text.msg.messageId);
 });
 

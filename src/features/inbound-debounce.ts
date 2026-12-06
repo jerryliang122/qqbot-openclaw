@@ -68,9 +68,11 @@
  * completion（activeCompletions）——宽限内能完成的 turn 把回复发完。
  *
  * 合并语义（onFlush 多条时）：
- * - 先按平台事件 timestamp 稳定排序（中间件链并发执行，附件下载慢的
- *   早到消息可能晚于快消息完成 enqueue——入队顺序 ≠ 到达顺序）；
- * - 载体 = 排序后最后一条（最新到达）消息的 ctx/msg（messageId = 被动
+ * - 先按**本地到达戳**稳定排序（排序权威 = 本地到达时刻，实现与群路径同源
+ *   共用 `arrival-stamp.ts`，issue #156；平台 timestamp 是客户端发送时间、
+ *   设备时钟不可信，仅作最后回落）——中间件链并发执行，附件下载慢的早到
+ *   消息可能晚于快消息完成 enqueue（入队顺序 ≠ 到达顺序）；
+ * - 载体 = 排序后最后一条（本地最新到达）消息的 ctx/msg（messageId = 被动
  *   回复锚点，窗口最新、配额最全；request context 同样取自它）；
  * - ctx.state.assembledBody ← 各条 agentBody/webBody 按序拼接（[消息 i/N]
  *   分节头），rawBody 按行拼接；各条 assembledBody 由 envelopeFormatter
@@ -104,6 +106,8 @@ import {
 } from 'openclaw/plugin-sdk/channel-inbound';
 import type { ResolvedQQBotAccount } from '../types.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
+import { shortId } from '../utils/redaction.js';
+import { captureLocalArrivalMs, localArrivalMs } from './arrival-stamp.js';
 import type { AssembledBody } from '../dispatch/body-assembler.js';
 import type { ProcessedAttachments } from '../middleware/attachment.js';
 import { assembleBody } from '../dispatch/body-assembler.js';
@@ -134,6 +138,12 @@ export interface C2CInboundDebounceItem {
   log?: PluginLogger;
   /** 入队时的框架配置快照（控制命令判定用，逐条取新） */
   cfg: Record<string, unknown>;
+  /**
+   * 本地到达时刻（**排序权威**，issue #156）——构造 item 时同步捕获（任何
+   * await 之前），语义与 `GroupMergeItem.receivedAtMs` 同源（`arrival-stamp.ts`
+   * 单一实现；平台 timestamp 仅在戳缺失/非法时最后回落）。
+   */
+  receivedAtMs: number;
   /** 完成信号（enqueueC2CInboundMessage 内部创建，onFlush/onError/onCancel resolve） */
   done?: ItemDone;
 }
@@ -304,12 +314,6 @@ async function dispatchItem(
   );
 }
 
-/** 平台事件 timestamp → epoch ms（不可解析回退 0，排序时沉到最前＝最旧） */
-function arrivalMs(item: C2CInboundDebounceItem): number {
-  const parsed = Date.parse(String((item.msg as { timestamp?: unknown }).timestamp ?? ''));
-  return Number.isNaN(parsed) ? 0 : parsed;
-}
-
 /**
  * 构造合并载体：直接改写最后一条消息 ctx 的 state（dispatch 侧只从
  * ctx.state.assembledBody / ctx.state.processedAttachments 读取，不复制
@@ -361,14 +365,16 @@ function getOrCreateDebouncer(item: C2CInboundDebounceItem, initialDebounceMs: n
       // 1. key 清理——batch 即被冲刷的 buffer，对应 key 立即出表，
       //    防止长期运行下 entry.keys 无限累积（Sourcery 意见 7）；
       //    之后到达的同 key 消息会重新 add，语义正确。
-      // 2. 到达顺序排序——中间件链并发，入队顺序 ≠ 平台到达顺序
-      //    （Sourcery 意见 5），按平台 timestamp 稳定排序。
+      // 2. 到达顺序排序——中间件链并发，入队顺序 ≠ 到达顺序
+      //    （Sourcery 意见 5）。排序权威 = **本地到达戳**（构造 item 时同步
+      //    捕获，issue #156；平台 timestamp 是客户端发送时间，仅作最后回落），
+      //    与群路径同源共用 `arrival-stamp.ts`。
       // 3. 非载体项的完成信号立即 resolve——它们的 typing 中间件实例
       //    退场，只留载体一个续期源（Sourcery 意见 6）。
       const entry = entryHolder.current;
       for (const i of rawItems) entry?.keys.delete(buildC2CDebounceKey(i));
       const items = rawItems.length > 1
-        ? [...rawItems].sort((a, b) => arrivalMs(a) - arrivalMs(b))
+        ? [...rawItems].sort((a, b) => localArrivalMs(a) - localArrivalMs(b))
         : rawItems;
       if (items.length > 1) settleItems(items.slice(0, -1));
 
@@ -415,7 +421,7 @@ function getOrCreateDebouncer(item: C2CInboundDebounceItem, initialDebounceMs: n
           }
           const last = items[items.length - 1]!;
           dlog?.info(
-            `[inbound-debounce] merged ${items.length} c2c messages sender=${last.msg.senderId} anchorMsgId=${last.msg.messageId}`,
+            `[inbound-debounce] merged ${items.length} c2c messages sender=${shortId(last.msg.senderId)} anchorMsgId=${shortId(last.msg.messageId)}`,
           );
           await dispatchItem({ ...last, ctx: buildMergedCarrier(items) }, { onTurnSubmitted: admit });
         } finally {
@@ -694,7 +700,18 @@ export async function enqueueC2CInboundMessage(
 
   const cfg = (getAdapters(runtime).getConfig?.() ?? {}) as Record<string, unknown>;
   const debounceMs = resolveC2CInboundDebounceMs(account, cfg);
-  const item: C2CInboundDebounceItem = { ctx, msg, account, runtime, log, cfg };
+  // 本地到达戳必须在**同步段**捕获（构造 item 时、任何 await 之前）——
+  // 注册到防抖器之前不允许 await（PR #155 群路径同款教训：晚捕获会让
+  // 并发入队按「恢复顺序」而非「到达时刻」打戳 ⇒ 排序错，issue #156）
+  const item: C2CInboundDebounceItem = {
+    ctx,
+    msg,
+    account,
+    runtime,
+    log,
+    cfg,
+    receivedAtMs: captureLocalArrivalMs(ctx),
+  };
   const key = buildC2CDebounceKey(item);
 
   if (!(debounceMs > 0)) {

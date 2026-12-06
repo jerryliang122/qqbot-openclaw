@@ -1,0 +1,377 @@
+/**
+ * C2C 入站防抖·排序权威 = 本地到达戳 回归测试（issue #156）
+ *
+ * 与群路径的同款缺陷（#144）：QQ 平台 `timestamp` 是**客户端发送时间**，
+ * 设备时钟不一致 ⇒ 按它排序会把合并分节顺序排错，且载体 `messageId`
+ * （被动回复锚点）可能挂到并非最后到达的消息上。
+ *
+ * 修法（与群路径同源）：排序权威改为**本地到达戳**（`arrival-stamp.ts`
+ * 单一事实源）——捕获（`captureLocalArrivalMs`）在构造 item 时同步完成
+ * （任何 await 之前），优先 SDK `ctx.receivedAt`、缺失回落构造时刻；
+ * 排序键（`localArrivalMs`）本地戳优先、平台 timestamp 仅最后回落。
+ *
+ * 覆盖：
+ * 1. 核心场景（改前失败 / 改后通过）：平台 timestamp 与本地到达序相反 ⇒
+ *    合并顺序与载体锚点按本地到达序；
+ * 2. 捕获时机：捕获在同步段——入队顺序与到达序相反时仍按 `ctx.receivedAt`
+ *    排序（晚捕获会让稳定排序退回「恢复顺序」）；
+ * 3. 回落：本地戳缺失/非法 ⇒ 平台 timestamp（单元）；`ctx.receivedAt` 缺失
+ *    ⇒ 构造时刻兜底（集成，平台 timestamp 不参与排序）；
+ * 4. 单条 flush 行为零变化（无分节头、锚点 = 自身、非法 timestamp 不炸）；
+ * 5. 单一事实源：群路径与 c2c 共用同一实现（函数同一性 + 源码级委托断言 +
+ *    `arrival-stamp.ts` 零依赖无环 + ingress 边界守卫同款正则）。
+ *
+ * 运行方式: npx tsx tests/c2c-arrival-order.test.ts
+ */
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { MiddlewareContext, QQBotInboundMessage } from '@tencent-connect/qqbot-nodejs';
+import type { PluginRuntime } from 'openclaw/plugin-sdk';
+
+let passed = 0;
+let failed = 0;
+const failedTests: string[] = [];
+
+function group(title: string) {
+  console.log(`\n=== ${title} ===`);
+}
+
+async function test(name: string, fn: () => Promise<void> | void) {
+  try {
+    await fn();
+    console.log(`  ✓ ${name}`);
+    passed++;
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    console.log(`  ✗ ${name}\n    ${msg}`);
+    failed++;
+    failedTests.push(name);
+  }
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * 框架 debouncer 的 flush timer 是 unref() 的：裸测试环境里若无其他
+ * ref'd 定时器，事件循环会在 flush 前空转退出。依赖 flush timer 的
+ * await 一律用本 helper 保活（见 docs/agents/inbound.md 测试红线）。
+ */
+async function keepAlive<T>(p: Promise<T>): Promise<T> {
+  const heartbeat = setInterval(() => {}, 50);
+  try {
+    return await p;
+  } finally {
+    clearInterval(heartbeat);
+  }
+}
+
+// ── 真实模块 ──
+
+const {
+  enqueueC2CInboundMessage,
+  resetC2CInboundDebouncersForTest,
+} = await import('../src/features/inbound-debounce.ts');
+const { captureLocalArrivalMs, localArrivalMs } = await import('../src/features/arrival-stamp.ts');
+const { groupMergeArrivalMs } = await import('../src/features/group-merge.ts');
+const { _resetAdaptersCache } = await import('../src/adapter/resolve.ts');
+const { registerGateway } = await import('../src/outbound/outbound-service.ts');
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+function readSrc(rel: string): string {
+  return readFileSync(join(ROOT, rel), 'utf8');
+}
+
+// ── 测试基础设施（对齐 tests/inbound-debounce.test.ts 的最小子集）──
+
+const ACCOUNT_ID = 'c2c-arrival-test-account';
+
+interface CapturedInbound {
+  params: any;
+  ingest: any;
+  ctxPayload: any;
+}
+
+function makeFakeRuntime(captured: CapturedInbound[]) {
+  let pendingCtxPayload: any;
+  return {
+    version: 'test',
+    channel: {
+      inbound: {
+        run: async (params: any) => {
+          captured.push({ params, ingest: params.adapter.ingest({}), ctxPayload: pendingCtxPayload });
+          pendingCtxPayload = undefined;
+          const resolved = params.adapter.resolveTurn?.(params.raw, {}, {});
+          try {
+            await resolved?.runDispatch?.();
+          } catch {
+            /* dispatchReply 抛错由 dispatchToOpenClaw 自行处理 */
+          }
+          return { dispatched: true };
+        },
+        buildContext: (params: any) => {
+          pendingCtxPayload = params;
+          return { ...params, __built: true };
+        },
+      },
+      reply: {
+        dispatchReplyWithBufferedBlockDispatcher: (params: any) => {
+          params?.replyOptions?.turnAdoptionLifecycle?.onAdopted?.();
+          return { queuedFinal: true, counts: { final: 1 } };
+        },
+      },
+      routing: {
+        resolveAgentRoute: (params: any) => ({
+          sessionKey: `qqbot:test:${params.peer.id}`,
+          accountId: params.accountId,
+          agentId: 'default',
+        }),
+      },
+      session: {
+        resolveStorePath: () => '',
+        recordInboundSession: async () => {},
+      },
+    },
+    config: { current: {} },
+  } as any;
+}
+
+function installFakeGateway() {
+  const gw = {
+    sendText: async () => ({ id: 'out-1', timestamp: Date.now() }),
+    sendMedia: async () => ({ id: 'media-out' }),
+  } as any;
+  registerGateway(ACCOUNT_ID, gw);
+}
+
+function makeAccount(): any {
+  return {
+    accountId: ACCOUNT_ID,
+    appId: 'x',
+    config: { deliverDebounce: { enabled: false }, streaming: false },
+  };
+}
+
+/** 短窗口控制用例时长（滑动窗口，框架硬上限 debounceMs × 5 不受影响） */
+const W = 150;
+
+/** 每个集成用例独立 runtime / 防抖器 */
+function setupScenario() {
+  resetC2CInboundDebouncersForTest();
+  _resetAdaptersCache();
+  installFakeGateway();
+  const captured: CapturedInbound[] = [];
+  const runtime = makeFakeRuntime(captured) as unknown as PluginRuntime;
+  return { account: makeAccount(), runtime, captured };
+}
+
+let msgSeq = 0;
+
+function makeMsg(overrides: {
+  content: string;
+  receivedAt?: number;
+  timestamp?: number | string;
+  senderId?: string;
+} = {}) {
+  msgSeq += 1;
+  const senderId = overrides.senderId ?? 'USER_ARR';
+  const ts = overrides.timestamp ?? Date.now();
+  const msg = {
+    kind: 'c2c',
+    messageId: `arr-msg-${msgSeq}`,
+    content: overrides.content,
+    senderId,
+    senderName: 'UserArr',
+    attachments: [],
+    replyTarget: { scope: 'c2c', targetId: senderId },
+    mentions: [],
+    timestamp: typeof ts === 'number' ? new Date(ts).toISOString() : ts,
+    raw: {},
+  } as unknown as QQBotInboundMessage;
+  const ctx = {
+    state: {},
+    message: { content: overrides.content },
+    ...(overrides.receivedAt !== undefined ? { receivedAt: overrides.receivedAt } : {}),
+    signal: undefined,
+  } as unknown as MiddlewareContext;
+  return { msg, ctx };
+}
+
+/** 便捷封装：fire-and-forget 入队（buffered 项的 promise 到 flush 才 resolve） */
+function fire(
+  scenario: { account: any; runtime: any },
+  mc: { msg: any; ctx: any },
+): Promise<boolean> {
+  return enqueueC2CInboundMessage(mc.ctx, mc.msg, scenario.account, scenario.runtime);
+}
+
+// ── 1. 核心场景（改前失败 / 改后通过）──
+
+group('排序权威 = 本地到达戳（issue #156 核心）');
+
+await test('平台 timestamp 乱序 → 合并顺序与载体锚点按本地到达序', async () => {
+  const scenario = setupScenario();
+  const base = Date.now();
+  // A：本地先到达（base），设备时钟快 ⇒ 平台 timestamp 反而最晚（base+9000）
+  const a = makeMsg({ content: '到达一', receivedAt: base, timestamp: base + 9000 });
+  // B：本地后到达（base+1000），设备时钟慢 ⇒ 平台 timestamp 反而最早（base）
+  const b = makeMsg({ content: '到达二', receivedAt: base + 1000, timestamp: base });
+
+  // 入队顺序 = 倒序（中间件链并发：快消息先完成 enqueue）⇒ 与本地到达序相反
+  const pb = fire(scenario, b);
+  await sleep(20);
+  const pa = fire(scenario, a);
+  await keepAlive(Promise.all([pb, pa]));
+
+  assert.equal(scenario.captured.length, 1, `expected 1 dispatch, got ${scenario.captured.length}`);
+  const { ingest, params } = scenario.captured[0]!;
+  const body = ingest.textForAgent as string;
+  const idxA = body.indexOf('[消息 1/2]\n到达一');
+  const idxB = body.indexOf('[消息 2/2]\n到达二');
+  assert.ok(idxA >= 0 && idxB >= 0, `分节缺失: ${body}`);
+  // 合并正文按本地到达序（A 先到达在前）；按平台 timestamp 会排成 B → A
+  assert.ok(idxA < idxB, `合并顺序应按本地到达序（A 在前），实际: ${body}`);
+  // 载体 = 排序后最后一条 = 本地最新到达（B）：被动回复锚点挂它；
+  // 按平台 timestamp 排序（改前）载体会是 A——锚点挂到并非最后到达的消息
+  assert.equal(params.raw.messageId, b.msg.messageId, '载体锚点应为本地最新到达的消息');
+});
+
+await test('到达戳捕获在同步段：入队顺序与到达序相反时仍按 ctx.receivedAt 排序', async () => {
+  const scenario = setupScenario();
+  // X 先入队但本地后到达；Y 后入队但本地先到达。
+  // 若捕获晚于任何 await（enqueue resolve = flush 时），两条戳几乎相等 ⇒
+  // 稳定排序保持 X 在前 ⇒ 本断言失败。正确实现捕获在构造时 ⇒ Y 在前。
+  const x = makeMsg({ content: '晚到达', receivedAt: Date.now() + 2000 });
+  const y = makeMsg({ content: '先到达', receivedAt: Date.now() + 1000 });
+
+  const px = fire(scenario, x);
+  await sleep(20);
+  const py = fire(scenario, y);
+  await keepAlive(Promise.all([px, py]));
+
+  assert.equal(scenario.captured.length, 1, `expected 1 dispatch, got ${scenario.captured.length}`);
+  const body = scenario.captured[0]!.ingest.textForAgent as string;
+  assert.ok(
+    body.indexOf('[消息 1/2]\n先到达') < body.indexOf('[消息 2/2]\n晚到达'),
+    `应按捕获到的本地到达序（先到达在前），实际: ${body}`,
+  );
+  assert.equal(scenario.captured[0]!.params.raw.messageId, x.msg.messageId, '载体 = 本地最新到达（x）');
+});
+
+// ── 2. 回落规则 ──
+
+group('回落：本地戳缺失/非法 ⇒ 平台 timestamp 仅最后回落');
+
+await test('localArrivalMs：本地到达戳优先，平台 timestamp 仅作最后回落', () => {
+  const msg = { timestamp: new Date(5_000).toISOString() } as any;
+  // 本地戳在 ⇒ 平台 timestamp 一律不看
+  assert.equal(localArrivalMs({ receivedAtMs: 1_000, msg }), 1_000);
+  // 本地戳缺失 / 非法 ⇒ 回落平台 timestamp
+  assert.equal(localArrivalMs({ msg }), 5_000);
+  assert.equal(localArrivalMs({ receivedAtMs: 0, msg }), 5_000);
+  assert.equal(localArrivalMs({ receivedAtMs: Number.NaN, msg }), 5_000);
+  assert.equal(localArrivalMs({ receivedAtMs: Number.POSITIVE_INFINITY, msg }), 5_000);
+  // 平台 timestamp 也不可解析 ⇒ 0（沉到最前＝最旧）
+  assert.equal(localArrivalMs({ msg: { timestamp: 'not-a-date' } as any }), 0);
+  assert.equal(localArrivalMs({ msg: {} as any }), 0);
+});
+
+await test('captureLocalArrivalMs：ctx.receivedAt 优先，缺失/非法回落构造时刻', () => {
+  assert.equal(captureLocalArrivalMs({ receivedAt: 123_456 } as any), 123_456);
+  const before = Date.now();
+  for (const bad of [undefined, 0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const t = captureLocalArrivalMs({ receivedAt: bad } as any);
+    assert.ok(t >= before, `非法 receivedAt=${bad} 应回落 Date.now()，实际 ${t}`);
+  }
+  const t2 = captureLocalArrivalMs({} as any);
+  assert.ok(t2 >= before, `receivedAt 缺失应回落 Date.now()，实际 ${t2}`);
+});
+
+await test('ctx.receivedAt 缺失 ⇒ 构造时刻兜底：合并按捕获序，平台 timestamp 不参与', async () => {
+  const scenario = setupScenario();
+  const base = Date.now();
+  // P 先入队（捕获早），平台 timestamp 晚；Q 后入队（捕获晚），平台 timestamp 早。
+  // 排序权威 = 捕获时刻 ⇒ P 在前；若误用平台 timestamp ⇒ Q 在前（改前行为）。
+  const p = makeMsg({ content: '捕获早', timestamp: base + 9000 });
+  const q = makeMsg({ content: '捕获晚', timestamp: base });
+
+  const pp = fire(scenario, p);
+  await sleep(20);
+  const pq = fire(scenario, q);
+  await keepAlive(Promise.all([pp, pq]));
+
+  assert.equal(scenario.captured.length, 1, `expected 1 dispatch, got ${scenario.captured.length}`);
+  const body = scenario.captured[0]!.ingest.textForAgent as string;
+  assert.ok(
+    body.indexOf('[消息 1/2]\n捕获早') < body.indexOf('[消息 2/2]\n捕获晚'),
+    `本地戳缺失应按构造时刻序（平台 timestamp 不得参与排序），实际: ${body}`,
+  );
+});
+
+// ── 3. 单条 flush 行为零变化 ──
+
+group('单条 flush 行为零变化');
+
+await test('单条消息原样直发：无分节头、锚点 = 自身、非法 timestamp 不影响', async () => {
+  const scenario = setupScenario();
+  const one = makeMsg({ content: '单条消息', receivedAt: Date.now(), timestamp: 'not-a-date' });
+  assert.equal(await keepAlive(fire(scenario, one)), true);
+  assert.equal(scenario.captured.length, 1);
+  const { ingest, params } = scenario.captured[0]!;
+  assert.equal(ingest.textForAgent, '单条消息', '单条直发正文不得被改写');
+  assert.ok(!(ingest.textForAgent as string).includes('[消息'), '不应出现合并分节头');
+  assert.equal(params.raw.messageId, one.msg.messageId, '锚点 = 自身 messageId');
+});
+
+// ── 4. 单一事实源（群路径与 c2c 同源）──
+
+group('单一事实源：arrival-stamp.ts（无环共享模块）');
+
+await test('群路径与 c2c 用同一实现：groupMergeArrivalMs === localArrivalMs（函数同一性）', () => {
+  assert.equal(groupMergeArrivalMs, localArrivalMs, 'group-merge 的导出必须是共享模块的同一函数');
+  assert.equal(typeof captureLocalArrivalMs, 'function');
+});
+
+await test('源码级：两条路径都委托共享模块，不再各持一份实现', () => {
+  const groupSrc = readSrc('src/features/group-merge.ts');
+  const debounceSrc = readSrc('src/features/inbound-debounce.ts');
+  const stampSrc = readSrc('src/features/arrival-stamp.ts');
+
+  // group-merge：静态 import + 不保留自己的实现拷贝
+  assert.ok(groupSrc.includes("from './arrival-stamp.js'"), 'group-merge 必须静态 import 共享模块');
+  assert.ok(!/function\s+groupMergeArrivalMs/.test(groupSrc), 'group-merge 不得保留排序键实现拷贝');
+  assert.ok(!/function\s+captureLocalArrivalMs/.test(groupSrc), 'group-merge 不得保留捕获实现拷贝');
+
+  // inbound-debounce：静态 import + 平台 timestamp 解析逻辑不得回潮
+  assert.ok(debounceSrc.includes("from './arrival-stamp.js'"), 'inbound-debounce 必须静态 import 共享模块');
+  assert.ok(debounceSrc.includes('captureLocalArrivalMs'), '入队路径必须同步捕获本地到达戳');
+  assert.ok(!/function\s+arrivalMs\s*\(/.test(debounceSrc), 'inbound-debounce 不得自持排序键实现');
+  assert.ok(
+    !/Date\.parse/.test(debounceSrc),
+    'inbound-debounce 内不得解析平台 timestamp（排序权威在共享模块）',
+  );
+
+  // 无环：arrival-stamp 只 import SDK 类型（不 import 任何 ingress / 功能模块）
+  const importLines = stampSrc.split('\n').filter((l) => /^import\s/.test(l));
+  assert.ok(importLines.length > 0, 'arrival-stamp 应有 SDK 类型 import');
+  for (const line of importLines) {
+    assert.ok(
+      line.includes('@tencent-connect/qqbot-nodejs'),
+      `arrival-stamp 必须保持零依赖（只允许 SDK 类型 import），发现: ${line.trim()}`,
+    );
+  }
+
+  // ingress 边界守卫同款正则（defense-in-depth；权威断言在 ingress-boundary.test.ts）
+  assert.ok(
+    !/from\s+['"].*ingress-(queue|batcher|payload)['"]/.test(debounceSrc),
+    'inbound-debounce 不得引用 ingress 模块',
+  );
+});
+
+console.log(`\n${passed} passed, ${failed} failed`);
+if (failed > 0) {
+  console.log('失败用例:');
+  for (const t of failedTests) console.log(`  - ${t}`);
+  process.exit(1);
+}
