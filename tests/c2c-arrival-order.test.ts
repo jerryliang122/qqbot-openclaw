@@ -15,9 +15,11 @@
  *    合并顺序与载体锚点按本地到达序；
  * 2. 按 `ctx.receivedAt` 排序：入队顺序与到达序相反时仍按 `ctx.receivedAt`
  *    排（集成层）；**捕获时机**（同步段、任何 await 之前）集成层测不出
- *    ——ctx 上是固定值，捕获早晚不影响结果——由源码级切片断言锁定
- *    （文本拦截分支之后 → `receivedAtMs: captureLocalArrivalMs(ctx)` 之间
- *    不得出现 `await `；PR #155 群路径「注册前 await」的同款回归）；
+ *    ——ctx 上是固定值，捕获早晚不影响结果——由两条源码级切片断言锁定：
+ *    ① 文本拦截分支之后 → `receivedAtMs: captureLocalArrivalMs(ctx)` 之间
+ *    零 `await `（PR #155 群路径「注册前 await」的同款回归）；② 函数起点 →
+ *    捕获行之间唯一的 `await ` 必须是文本作答拦截的早退分支
+ *    （`await textCapture();` → `return true`），堵住①覆盖不到的函数开头；
  * 3. 回落：本地戳缺失/非法 ⇒ 平台 timestamp（单元）；`ctx.receivedAt` 缺失
  *    ⇒ 构造时刻兜底（集成，平台 timestamp 不参与排序）；
  * 4. 单条 flush 行为零变化（无分节头、锚点 = 自身、非法 timestamp 不炸）；
@@ -403,16 +405,64 @@ await test('源码级：到达戳捕获在同步段——构造 item 前的同�
   // 只审代码、不审注释：该段恰好有解释「任何 await 之前」的行注释，字面
   // 检测会对正确实现误红。切片是纯语句区（无块注释/字符串含 await），
   // 剥掉 `//` 行注释即可。
-  const code = segment
-    .split('\n')
-    .map((line) => line.replace(/\/\/.*$/, ''))
-    .join('\n');
+  const code = stripLineComments(segment);
   const awaitIdx = code.indexOf('await ');
   assert.equal(
     awaitIdx,
     -1,
     '到达戳捕获之前不得出现 await（捕获必须同步完成）：\n'
       + `  偏移 ${awaitIdx} 处：${JSON.stringify(code.slice(Math.max(0, awaitIdx - 40), awaitIdx + 60))}`,
+  );
+});
+
+/**
+ * 取 `enqueueC2CInboundMessage` **函数起点** → 到达戳捕获行的完整片段
+ * （含上条断言刻意排除的文本作答拦截分支）。切片手法同上：起止 indexOf +
+ * 断言顺序，锚点丢失即红。
+ */
+function sliceFnStartToCapture(src: string): string {
+  const start = src.indexOf('export async function enqueueC2CInboundMessage');
+  assert.ok(start > 0, '未找到 enqueueC2CInboundMessage 函数起点');
+  const end = src.indexOf('receivedAtMs: captureLocalArrivalMs(ctx)', start);
+  assert.ok(end > start, '未找到到达戳捕获行（或它出现在函数起点之前）');
+  return src.slice(start, end);
+}
+
+/** 剥掉 `//` 行注释（只审代码、不审注释） */
+function stripLineComments(code: string): string {
+  return code
+    .split('\n')
+    .map((line) => line.replace(/\/\/.*$/, ''))
+    .join('\n');
+}
+
+await test('源码级：函数起点到捕获行之间唯一的 await 是文本作答拦截的早退分支', () => {
+  const code = stripLineComments(sliceFnStartToCapture(readSrc('src/features/inbound-debounce.ts')));
+  // 上条断言的起点在文本拦截分支**之后**，覆盖不到「函数起点 →
+  // planSequentialTextCapture( 之前」这一段。若有人在函数体开头插入 await，
+  // 消息仍会走到 item 构造与防抖注册，捕获与注册一起被推迟 ⇒ 正是 PR #155
+  // 那类回归，而上条断言不会红。故这里从函数起点起算、审**全部** await：
+  // 只允许恰好 1 个，且必须是 `await textCapture();`——它在 `return true`
+  // 之前早退，那条消息根本不进防抖器，不构成注册前 await。
+  const awaits = [...code.matchAll(/await\s+[^\n]*/g)].map((m) => m[0].trim());
+  assert.equal(
+    awaits.length,
+    1,
+    '函数起点到捕获行之间必须恰好 1 个 await（仅文本作答拦截的早退分支）：\n'
+      + `  实际 ${awaits.length} 个：${JSON.stringify(awaits)}`,
+  );
+  assert.equal(
+    awaits[0],
+    'await textCapture();',
+    '唯一允许的 await 是文本作答拦截分支的 `await textCapture();`，发现：' + JSON.stringify(awaits[0]),
+  );
+  // 早退保证：该 await 之后必须紧接 return（不得落到 item 构造 / 注册路径）
+  const awaitAt = code.indexOf('await textCapture();');
+  const returnAt = code.indexOf('return true;', awaitAt);
+  assert.ok(returnAt > awaitAt, 'await textCapture() 之后必须紧接 return true（早退分支）');
+  assert.ok(
+    !code.slice(awaitAt + 'await textCapture();'.length, returnAt).includes('captureLocalArrivalMs'),
+    'textCapture 分支内不得触达到达戳捕获',
   );
 });
 
