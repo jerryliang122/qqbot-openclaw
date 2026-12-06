@@ -68,8 +68,9 @@
  */
 import { defineStableChannelIngressIdentity } from 'openclaw/plugin-sdk/channel-ingress-runtime';
 import type { RuntimeAdapters } from '../adapter/resolve.js';
+import { foldQqbotDmPolicy } from '../middleware/access-policy.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
-import { normalizeAllowFromEntry, normalizeAllowFromList } from '../utils/allow-from.js';
+import { normalizeAllowFromEntry } from '../utils/allow-from.js';
 import { shortId, sessionKeyDigest } from '../utils/redaction.js';
 
 /** 单次 ingress resolve 的等待上限（超时按「该参与者不可用」降级，不阻断派发） */
@@ -123,35 +124,20 @@ export interface IngressPolicyParams {
   allowFrom?: string[];
 }
 
-/** 过滤空白项；返回 undefined 表示无有效条目 */
-function cleanEntries(entries: string[] | undefined): string[] | undefined {
-  const cleaned = (entries ?? []).map((e) => e.trim()).filter((e) => e.length > 0);
-  return cleaned.length > 0 ? cleaned : undefined;
-}
-
 /**
  * 插件准入语义 → ingress resolve 策略映射。
- *
- * ## c2c（dmPolicy）——对齐 core `senderGateForDirect` 的真实判定
  *
  * 原则：**到达 dispatch 的消息都已被 access-control 放行**，evidence 必须如实
  * 反射同一裁决且得出 allowed（否则拿不到 dispatch custody）。
  *
- * ⚠️ **core 的 dm `open` 不是「放行所有人」**（二轮评审核实，2026-11-22）：
- * `senderGateForDirect` 对 `dmPolicy:'open'` 仍要求 `allowFrom` 带通配符或命中
- * （`hasWildcard → allow` / `matched → allow` / 否则 `dm_policy_not_allowlisted`）；
- * 只有**群** `open` 是无条件放行。因此 access-control 的「空名单/含 `*` ⇒ 放行
- * 所有人」语义折叠到 dm 侧时，**必须同时传 `allowFrom: ['*']`**（让 core 的
- * `hasWildcard` 成立）——只折叠 policy 不带名单，默认配置（allowlist+空名单）
- * 会被判 not-allowlisted、c2c 静默丢 custody。
+ * ## c2c（dmPolicy）——折叠口径在 `foldQqbotDmPolicy`
  *
- * `pairing` **永不折叠**：core 的 `mergeDmAllowFromSources` 在 dmPolicy 为
- * open/allowlist 时直接丢弃 pairing store（`? [] : storeAllowFrom`）——折叠会
- * 让「静态名单为空的配对模式」（最常见配对配置）丢掉 store 命中。保留
- * 'pairing' 让 store 与静态名单共同生效（插件 pairing 走框架 pairing store，
- * 与 resolver 默认 store 读取同库，已配对用户可被命中）。
- *
- * `disabled` 理论上到不了 dispatch（access-control 已拦），防御性整体降级。
+ * c2c 侧的折叠（`open` ⇒ `allowFrom:['*']` 必须随行；`allowlist` + 空名单 /
+ * 归一化后含 `*` ⇒ 折叠 open；`pairing` 永不折叠；`disabled` ⇒ 整体降级）与
+ * security 适配器（`src/channel.ts` 的 `security.dm`）**同源**——规则表与每条
+ * 的理由见 `src/middleware/access-policy.ts` 的 `foldQqbotDmPolicy`，此处不
+ * 复述：custody 面与 security 面各算各的，同一个账户会在 core 的两个面得出
+ * 相反结论（PR #157 评审 M1）。
  *
  * ## 群（groupPolicy 恒 'open'）
  *
@@ -162,44 +148,21 @@ function cleanEntries(entries: string[] | undefined): string[] | undefined {
  * access-control 在 dispatch 前裁决），故群侧恒传 `open`（core 群 open =
  * 无条件放行）、**永不传 groupAllowFrom**。代价：群 evidence 的
  * `participantOutcomeAffecting` 为 false——只影响 attribution 丰富度。
+ * 群逻辑只属于本面（security 适配器没有群槽位），故不进共享折叠函数。
  */
 export function mapIngressPolicy(input: IngressAccessPolicyInput): IngressPolicyParams | undefined {
-  let dmPolicy: IngressPolicyParams['dmPolicy'] | undefined;
-  let allowFrom: string[] | undefined;
-  if (input.c2cMode === 'open') {
-    // core dm open 仍要求通配符命中——「放行所有人」必须带 ['*']
-    dmPolicy = 'open';
-    allowFrom = ['*'];
-  } else if (input.c2cMode === 'allowlist') {
-    // 「空名单 ⇒ 开放」的长度判断基于**原始**名单（raw 数组长度，与
-    // access-control / approval-capability 口径一致）：纯空白条目归一后为空，
-    // 不得把「写了无效条目」翻转成开放。
-    // 通配判定与随行条目走**归一化**名单：`'qqbot:*'` 等变体同样折叠成
-    // open + ['*']；条目与 identity.normalize（entries/subject 两侧同用）
-    // 同向折叠，匹配语义与 dynamicAccessControl 一致。
-    const normalized = normalizeAllowFromList(input.allowFrom);
-    if (!input.allowFrom.length || normalized.includes('*')) {
-      dmPolicy = 'open';
-      allowFrom = ['*'];
-    } else {
-      dmPolicy = 'allowlist';
-      allowFrom = normalized;
-    }
-  } else if (input.c2cMode === 'pairing') {
-    // 永不折叠：core 只在 dmPolicy='pairing' 下合并 pairing store
-    dmPolicy = 'pairing';
-    const entries = cleanEntries(input.allowFrom);
-    if (entries) allowFrom = entries;
-  }
-  // c2cMode 'disabled' 或未知值（群消息时 c2c 分支不参与决策，走 open 兜底）
-  if (!input.isGroup && dmPolicy === undefined) {
+  // disabled / 未知值 ⇒ undefined（不折叠，调用方各自决定语义）
+  const folded = foldQqbotDmPolicy(input.c2cMode, input.allowFrom);
+  // 非群且 dmPolicy 未定（disabled / 未知值）⇒ 不携带 evidence，整体降级；
+  // 群消息时 c2c 分支不参与决策，走 open 兜底
+  if (!input.isGroup && !folded) {
     return undefined;
   }
 
   return {
-    dmPolicy: dmPolicy ?? 'open',
+    dmPolicy: folded?.policy ?? 'open',
     groupPolicy: 'open',
-    ...(allowFrom ? { allowFrom } : {}),
+    ...(folded?.allowFrom ? { allowFrom: folded.allowFrom } : {}),
   };
 }
 

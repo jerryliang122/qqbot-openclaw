@@ -32,9 +32,13 @@
   | `ChannelPlugin` 顶层 | `identityLink`（OAuth 身份绑定，**QQ 不适用**） |
 
   ⚠️ **唯一有破坏性的契约变化是 `messaging.prepareConversationRouteOwners` 的同步版移除**。本插件未实现该方法（`tests/sdk-surface.test.ts` 的子路径守卫显示 `messaging` 的具名导入集合不含它）⇒ 不受影响；将来若要实现，**只能用 Async 变体**。
-  其余新增字段一律**可选**，不声明即保持旧行为——本插件本次**不声明任何新字段**（落地归 #123 / #104）。
+  其余新增字段一律**可选**，不声明即保持旧行为——上表新增字段本插件只按需落地（#123 / #104）。`security` 适配器本身不是新增字段，其 DM 槽位 `security.dm`（同步 `resolveDmPolicy`）已于 **#135** 声明——11.12 新增的 `resolveDmPolicyAsync` / `resolveDirectToolPolicy` 刻意**不声明**（理由见 `src/channel.ts` 的适配器注释；审计路径与折叠口径见下方「`security` 适配器」条目）。
 
 - **`agentPrompt.questionInputMode` 的类型层信号变强（2026-11-29 实测）**：11.12 的 `ChannelAgentPromptAdapter` 自带 `questionInputMode?: "buttons"`，`createChatChannelPlugin` 会拿它做类型检查——把值改成 `'native'` 会直接红（`src/channel.ts(250,5): Type '"native"' is not assignable to type '"buttons"'`）。⚠️ 但**删掉整行仍然编译通过**（字段可选）⇒ issue #113 的红线（「删掉这一行没有任何编译 / 运行期信号」）**原样成立**，本地的独立类型断言**不可撤**。叙事见 [`docs/agents/interaction.md`](interaction.md)。
+
+- **`security` 适配器：审计路径读的是巡检产物，上报口径与 custody 面同源折叠（#135；PR #157 评审坐实）**：`security.dm.resolveDmPolicy` 在钉版 dist 里的唯一访问点是 `resolvePluginDmPolicy`，导入方只有 `audit-channel`（→ `openclaw doctor` 安全审计 / `openclaw security audit`）与 `channel-pairing`（`listPairingAccounts` 先按 `plugin.pairing` 过滤，QQ 未声明 `pairing` ⇒ 不可达）；`status` 走 `resolveAccount` + `describeAccount`、审批与命令鉴权走 `config.resolveAllowFrom`，**都不读** security 适配器。两条契约（钉版 dist 逐行核实）：
+  - **审计取值优先巡检产物**：`resolveChannelAuditAccount` 在 `config.inspectAccount` 存在时直接取巡检产物当 `account` 传给适配器，产物为真值对象就**不回落** `resolveAccount` ⇒ 适配器读的 `account.config` 实际是巡检产物的策略投影（`QQBotAccountInspection.config`，只含 DM / 群的 policy + 名单四个字段，**不含任何凭据**；巡检仍不读盘、不 materialize）。投影缺位 ⇒ 适配器恒读到默认值，连 `dmPolicy:'open'` 都被审计报成 "DMs are locked"（方向相反的安全表述）；守卫测试若用 `resolveAccount` 造 `account` 则测不出来（`tests/security-adapter.test.ts` 现已镜像真实取值规则）。`inspectAccount` 产物的其它消费方（`channels status` / 网关 channels 列表的快照、只读配置判定、消息目标选择）只读 `enabled` / `configured` / 凭据状态字段，且快照渲染走**字段白名单**，新增的嵌套 `config` 不会被渲染。
+  - **上报前必须折叠**：插件对「`allowlist` + 空名单」fail-open（放行所有人，#132），core 的 allowlist + 空名单却是全部拒绝——直传原始值会让同一个账户在审计与 custody 两个面得出相反结论。折叠规则只有一份（`src/middleware/access-policy.ts` 的 `foldQqbotDmPolicy`），security 适配器与入站 custody 映射（`mapIngressPolicy`）共用；`pairing` 永不折叠，`disabled` 如实上报。⚠️ 默认安装（未配置 `dmPolicy` / `allowFrom`）因此在审计里显示 "DMs are open"——这是**准确**的。连带效应：core 会对「放行任意 DM 且 `session.dmScope` 为默认 `main`」报 `DM principals share a session`（warn）——这是 c2c 默认共享会话的既有行为（红线见根 `AGENTS.md` §「Session key 与投递」），按用户隔离配 `session.dmScope: "per-peer"`。
 
 - **ambient stub 现状**：`text-grapheme` / `text-utility-runtime` 在 11.12 里**依然不带 `.d.ts`** ⇒ `src/openclaw-plugin-sdk.d.ts` 的三段 stub **保留不动**（守卫测试「ambient stub 新鲜度」在 11.12 上复跑仍绿；**不得新增 stub 段**）。裸入口 `openclaw/plugin-sdk` 依旧不在包 exports 里（仍只能 type-only import）。
 

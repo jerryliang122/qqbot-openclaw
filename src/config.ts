@@ -2,6 +2,7 @@ import type { ResolvedQQBotAccount, QQBotAccountConfig, ToolPolicy, GroupConfig,
 import type { OpenClawConfig, GroupPolicy } from "openclaw/plugin-sdk";
 import fs from "node:fs";
 import { parseTarget } from "./outbound/target.js";
+import { resolveQqbotAccessPolicy } from "./middleware/access-policy.js";
 
 // ============ Agent-aware mentionPatterns 解析 ============
 
@@ -557,6 +558,21 @@ export interface QQBotAccountInspection {
    * - `missing`：未配置任何凭据来源
    */
   secretStatus: "available" | "configured_unavailable" | "missing";
+  /**
+   * 准入策略投影——**只有这 4 个策略字段**，不含 `clientSecret` / `clientSecretFile`
+   * 或任何凭据（`inspectAccount` 是只读巡检面，不 materialize 凭据）。
+   *
+   * 为什么必须有（PR #157 评审 B1）：框架 audit-channel 的
+   * `resolveChannelAuditAccount` **优先**把巡检产物当 `account` 传给
+   * `security.resolveDmPolicy`（钉版 2026.11.12：`config.inspectAccount` 存在即
+   * 取巡检产物，产物为真值对象时**不回落** `resolveAccount`），而适配器读的是
+   * `account.config.dmPolicy`——缺这个字段时恒读到默认值（`allowlist` + `[]`），
+   * 连 `dmPolicy:'open'` 都被报成 "DMs are locked"。
+   *
+   * 字段形状 = `resolveQqbotAccessPolicy` 的输入（`account.config.*`），取值也
+   * 经它（与 policy-injector / security 适配器同一事实源，不在此处内联兜底）。
+   */
+  config: Required<Pick<QQBotAccountConfig, "dmPolicy" | "allowFrom" | "groupPolicy" | "groupAllowFrom">>;
 }
 
 /**
@@ -571,6 +587,8 @@ export function inspectQQBotAccount(
   accountId?: string | null
 ): QQBotAccountInspection {
   const account = resolveQQBotAccount(cfg, accountId ?? undefined);
+  // 策略投影经 resolveQqbotAccessPolicy 取值（单一事实源）；只投影策略字段
+  const policy = resolveQqbotAccessPolicy(account);
 
   const appIdStatus: "available" | "missing" = account.appId ? "available" : "missing";
 
@@ -595,6 +613,12 @@ export function inspectQQBotAccount(
     appIdStatus,
     secretSource: account.secretSource,
     secretStatus,
+    config: {
+      dmPolicy: policy.dmMode,
+      allowFrom: policy.dmAllowFrom,
+      groupPolicy: policy.groupMode,
+      groupAllowFrom: policy.groupAllowFrom,
+    },
   };
 }
 
