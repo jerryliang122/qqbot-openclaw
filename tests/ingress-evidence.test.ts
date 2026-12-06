@@ -259,7 +259,9 @@ await test('c2c：binding 四元组 / subject / conversation / policy / identity
   assert.equal(p.identity?.primary?.key, 'qqbot-openid');
   assert.equal(p.identity?.primary?.authentication, 'verified');
   assert.equal(p.identity?.primary?.sensitivity, 'pii');
-  assert.equal(p.identity?.primary?.normalize?.(' x '), 'x');
+  // normalize 走通道白名单单一事实源（utils/allow-from.ts）：trim → 剥 qqbot: → 大写折叠
+  assert.equal(p.identity?.primary?.normalize?.(' x '), 'X');
+  assert.equal(p.identity?.primary?.normalize?.('qqbot:x'), 'X');
   assert.equal(p.identity?.primary?.normalize?.(''), null);
 });
 
