@@ -15,7 +15,11 @@
  * 8. **写失败重试（#151 review）**：写/rename 失败保留 dirty 退避重试
  *    （3 次上限，之后等下次 recordKnownUser 重新计次）；
  * 9. **唯一临时文件（#151 review）**：tmp 文件名带 pid+UUID、`wx` 独占创建、
- *    失败后不留遗留 tmp。
+ *    失败后不留遗留 tmp；
+ * 10. **pending 合并（#151 review）**：加载完成前同一用户多条记录保留最早
+ *     交互时刻、最新 lastInteractionAt 与任一非空昵称；
+ * 11. **只读裁剪（#151 review）**：TTL / 条数上限在安装与查询时生效；
+ * 12. **自动持久化（#151 review）**：不显式 flush 也由去抖定时器落盘。
  *
  * 运行方式: npx tsx tests/proactive-known-users.test.ts
  */
@@ -268,6 +272,96 @@ await test('落盘是原子写（临时文件 + rename），不留半截文件',
     [],
     `临时文件应已被 rename 掉（唯一文件名形态 known-users.json.<pid>.<uuid>.tmp），实际遗留: ${leftoverTmpFiles().join(', ')}`,
   );
+});
+
+// ===== #151 review 第二轮：pending 合并 / 只读裁剪 / 自动持久化 =====
+
+await test('pending 合并：加载完成前同一用户多条记录保留最早交互时刻与非空昵称', async () => {
+  setKnownUsersStorageDirForTest(tmpDir);
+  resetKnownUsersStateForTest();
+  fs.rmSync(knownUsersFile, { force: true });
+  const t0 = Date.now() - 60_000;
+  // 同步连发 3 条（此刻首次异步加载尚未完成 ⇒ 全走 pending 分支）。
+  // 后两条昵称故意为空：替换式 pending 会丢掉第一条的非空昵称，并把
+  // firstInteractionAt 推到最晚时刻；lastInteractionAt 则必须取最新。
+  recordKnownUser({
+    type: 'c2c', openid: 'MERGE', accountId: 'default', nickname: 'early-nick', lastInteractionAt: t0,
+  });
+  recordKnownUser({
+    type: 'c2c', openid: 'MERGE', accountId: 'default', nickname: '', lastInteractionAt: t0 + 1000,
+  });
+  recordKnownUser({
+    type: 'c2c', openid: 'MERGE', accountId: 'default', nickname: '', lastInteractionAt: t0 + 2000,
+  });
+  await flushKnownUsers();
+  const raw = JSON.parse(fs.readFileSync(knownUsersFile, 'utf-8')) as Array<{
+    openid: string; firstInteractionAt: number; lastInteractionAt: number; nickname?: string;
+  }>;
+  const u = raw.find((x) => x.openid === 'MERGE');
+  assert.ok(u, '合并后的用户应落盘');
+  assert.equal(u!.firstInteractionAt, t0, '首次交互时刻必须保留最早');
+  assert.equal(u!.lastInteractionAt, t0 + 2000, 'lastInteractionAt 必须取最新（TTL / 淘汰依据）');
+  assert.equal(u!.nickname, 'early-nick', '早期的非空昵称不得丢失');
+});
+
+await test('只读裁剪：过期 / 超量用户在安装与查询时都不可见', () => {
+  setKnownUsersStorageDirForTest(tmpDir);
+  resetKnownUsersStateForTest();
+  fs.rmSync(knownUsersFile, { force: true });
+  const now = Date.now();
+  type Row = {
+    type: string; openid: string; accountId: string;
+    firstInteractionAt: number; lastInteractionAt: number;
+  };
+  // 文件里塞 > 上限的条目 + 一条超 TTL 的（parseKnownUsers 过滤 TTL，
+  // 条数上限留给 installLoaded 的 pruneUsers）
+  const rows: Row[] = Array.from({ length: 5_050 }, (_, i) => ({
+    type: 'c2c', openid: `BULK-${i}`, accountId: 'default',
+    firstInteractionAt: now, lastInteractionAt: now - 1000 + i,
+  }));
+  rows.push({
+    type: 'c2c', openid: 'STALE-FILE', accountId: 'default',
+    firstInteractionAt: now, lastInteractionAt: now - 31 * 24 * 60 * 60_000,
+  });
+  fs.writeFileSync(knownUsersFile, JSON.stringify(rows), 'utf-8');
+
+  const listed = listKnownUsers({});
+  assert.ok(listed.length <= 5_000, `只读查询须封顶到上限（实际 ${listed.length}）`);
+  assert.ok(!listed.some((u) => u.openid === 'STALE-FILE'), '文件里的过期条目不可见');
+
+  // 安装之后再追加一条「过期」记录（全新 key ⇒ 采用其旧时刻）；下一次只读查询
+  // 必须在把 users 交给调用方前裁掉它（缓存老化保护，非仅文件解析期过滤）。
+  recordKnownUser({
+    type: 'c2c', openid: 'STALE-MEM', accountId: 'default',
+    lastInteractionAt: now - 31 * 24 * 60 * 60_000,
+  });
+  const after = listKnownUsers({});
+  assert.ok(!after.some((u) => u.openid === 'STALE-MEM'), '安装后新增的过期记录不得在只读查询里可见');
+  assert.ok(after.length <= 5_000, '追加记录后仍须封顶');
+});
+
+await test('自动持久化：只调 recordKnownUser、不显式 flush，去抖刷新最终落盘', async () => {
+  setKnownUsersStorageDirForTest(tmpDir);
+  resetKnownUsersStateForTest();
+  setFlushDebounceMsForTest(25); // 压小去抖窗口
+  fs.rmSync(knownUsersFile, { force: true });
+  // 关键：全程不调用 flushKnownUsers()，落盘只能来自 scheduleFlush 排的定时器。
+  recordKnownUser({
+    type: 'c2c', openid: 'AUTO', accountId: 'default', lastInteractionAt: Date.now(),
+  });
+  await waitFor(
+    () => {
+      if (!fs.existsSync(knownUsersFile)) return false;
+      try {
+        const rows = JSON.parse(fs.readFileSync(knownUsersFile, 'utf-8') as string) as Array<{ openid: string }>;
+        return rows.some((u) => u.openid === 'AUTO');
+      } catch {
+        return false; // 原子 rename 前可能撞上半截读取，下一轮再查
+      }
+    },
+    '已安排的去抖刷新应把 AUTO 自动落盘',
+  );
+  setFlushDebounceMsForTest(null);
 });
 
 // ===== #151 review：读错保护 / 写失败重试 / 唯一临时文件 =====

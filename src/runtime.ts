@@ -33,6 +33,9 @@ function installExitHooksOnce(): void {
   // tsx/esbuild 下表现为 `__name is not a function`，见 CI 事故）。
   // 群合批缓冲同理（features/group-merge.ts 依赖 dispatch）——一并冲刷，
   // 否则退出时攒批的群消息会随进程消失。
+  // 已知用户记账只补一次：flushKnownUsers 每次都做文件 IO，而 beforeExit
+  // 处理器里安排的 IO 会让 beforeExit 再次触发 ⇒ 不加幂等守卫会无限循环。
+  let knownUsersFlushAttempted = false;
   const flushDebounceBuffers = async (): Promise<void> => {
     try {
       const m = await import("./features/inbound-debounce.js");
@@ -50,6 +53,17 @@ function installExitHooksOnce(): void {
       await m.flushIngressQueues();
       await m.disposeIngressQueues();
     } catch {}
+    // 已知用户记账（#151 review）：scheduleFlush 的定时器是 unref 的，进程退出
+    // 不会等它 ⇒ 最后 5 秒的记账会随进程丢失。这里补一次冲刷。
+    // 「读盘失败无权威快照」时 flushKnownUsers 走退避重试而不写盘（内部已 catch、
+    // 返回的 promise 不会 reject）⇒ 不额外拉长等待，1.5s 退出宽限保持不变。
+    if (!knownUsersFlushAttempted) {
+      knownUsersFlushAttempted = true;
+      try {
+        const m = await import("./features/proactive.js");
+        await m.flushKnownUsers();
+      } catch {}
+    }
   };
 
   process.on('beforeExit', () => {
