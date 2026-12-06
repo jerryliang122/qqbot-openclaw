@@ -57,9 +57,98 @@ const WRAPPER_NAMES = ['shortId', 'sessionKeyDigest', 'shortTarget'];
 
 export type LogRedactionViolation = { label: string; line: number; snippet: string };
 
+/** 边界解析的栈帧：调用实参区 / 字符串 / 模板字面量 / 模板插值 ${...} */
+type ScanFrame =
+  | { kind: 'call'; depth: number }
+  | { kind: 'string'; quote: string }
+  | { kind: 'template' }
+  | { kind: 'interp'; depth: number; start: number };
+
+/**
+ * 从 openIdx（指向调用左括号）向后走，返回配对右括号下标；未闭合返回 -1。
+ *
+ * PR #154 review 意见 5：此前是跨整段源码的朴素括号计数——模板字面量
+ * **字面文本**里的 `(`/`)` 也被算进调用深度，字面 `)` 会把调用切片提前
+ * 截断、丢掉其后的违规插值。改为按语法边界走栈：字符串、模板字面量、
+ * 模板插值各自成帧，帧内括号不影响调用深度配对。
+ */
+function findCallEnd(source: string, openIdx: number): number {
+  const stack: ScanFrame[] = [{ kind: 'call', depth: 0 }];
+  for (let i = openIdx; i < source.length; i++) {
+    const ch = source[i];
+    const frame = stack[stack.length - 1]!;
+    if (frame.kind === 'call') {
+      if (ch === '(') frame.depth++;
+      else if (ch === ')') {
+        frame.depth--;
+        if (frame.depth === 0) return i;
+      } else if (ch === '\'' || ch === '"') stack.push({ kind: 'string', quote: ch });
+      else if (ch === '`') stack.push({ kind: 'template' });
+    } else if (frame.kind === 'string') {
+      if (ch === '\\') i++;
+      else if (ch === frame.quote) stack.pop();
+    } else if (frame.kind === 'template') {
+      if (ch === '\\') i++;
+      else if (ch === '`') stack.pop();
+      else if (ch === '$' && source[i + 1] === '{') {
+        i++;
+        stack.push({ kind: 'interp', depth: 0, start: i + 1 });
+      }
+    } else {
+      // interp 帧：只有 {} 配对决定插值边界；字符串/嵌套模板照常入栈
+      if (ch === '{') frame.depth++;
+      else if (ch === '}') {
+        if (frame.depth === 0) stack.pop();
+        else frame.depth--;
+      } else if (ch === '\'' || ch === '"') stack.push({ kind: 'string', quote: ch });
+      else if (ch === '`') stack.push({ kind: 'template' });
+    }
+  }
+  return -1;
+}
+
+/**
+ * 收集 [from, to) 内全部模板插值的**完整**内容（含嵌套模板里的插值）。
+ * 与旧版 `\$\{([^}]*)\}` 正则不同：内容里的 `}`（嵌套对象、字符串字面量）
+ * 不会截断提取。
+ */
+function collectInterpolations(source: string, from: number, to: number): string[] {
+  const out: string[] = [];
+  const stack: ScanFrame[] = [];
+  for (let i = from; i < to; i++) {
+    const ch = source[i];
+    const frame = stack[stack.length - 1];
+    if (!frame) {
+      if (ch === '\'' || ch === '"') stack.push({ kind: 'string', quote: ch });
+      else if (ch === '`') stack.push({ kind: 'template' });
+    } else if (frame.kind === 'string') {
+      if (ch === '\\') i++;
+      else if (ch === frame.quote) stack.pop();
+    } else if (frame.kind === 'template') {
+      if (ch === '\\') i++;
+      else if (ch === '`') stack.pop();
+      else if (ch === '$' && source[i + 1] === '{') {
+        i++;
+        stack.push({ kind: 'interp', depth: 0, start: i + 1 });
+      }
+    } else {
+      if (ch === '{') frame.depth++;
+      else if (ch === '}') {
+        if (frame.depth === 0) {
+          out.push(source.slice(frame.start, i));
+          stack.pop();
+        } else frame.depth--;
+      } else if (ch === '\'' || ch === '"') stack.push({ kind: 'string', quote: ch });
+      else if (ch === '`') stack.push({ kind: 'template' });
+    }
+  }
+  return out;
+}
+
 /**
  * 扫描一段源码：定位 `info(`/`warn(`/`error(` 开、模板字符串为首参的调用，
- * 取调用实参切片，逐个插值检查——剥离白名单包裹后若仍含裸标识符即违规。
+ * 按语法边界取调用切片（见 findCallEnd）并逐个插值检查——剥离白名单包裹后
+ * 若仍含裸标识符即违规。
  */
 export function scanLogRedaction(label: string, source: string): LogRedactionViolation[] {
   const violations: LogRedactionViolation[] = [];
@@ -71,25 +160,12 @@ export function scanLogRedaction(label: string, source: string): LogRedactionVio
     const openIdx = m.index + m[0].length - 1;
     if (!/^\s*`/.test(source.slice(openIdx + 1, openIdx + 80))) continue;
 
-    // 括号配对取实参切片（模板内 ${...} 的括号自平衡，朴素计数可达配对）
-    let depth = 0;
-    let end = openIdx;
-    for (let i = openIdx; i < source.length; i++) {
-      const ch = source[i];
-      if (ch === '(') depth++;
-      else if (ch === ')') {
-        depth--;
-        if (depth === 0) {
-          end = i;
-          break;
-        }
-      }
-    }
-    const slice = source.slice(openIdx, end + 1);
+    const end = findCallEnd(source, openIdx);
+    if (end < 0) continue; // 调用未闭合（截断的源码片段），无从扫描
     const line = source.slice(0, m.index).split('\n').length;
 
-    for (const interp of slice.matchAll(/\$\{([^}]*)\}/g)) {
-      let inner = interp[1];
+    for (const inner0 of collectInterpolations(source, openIdx + 1, end)) {
+      let inner = inner0;
       // 剥离白名单包裹（括号配对，支持嵌套实参如 shortId((x as any).y)）
       let stripped = true;
       while (stripped) {
@@ -115,7 +191,7 @@ export function scanLogRedaction(label: string, source: string): LogRedactionVio
         }
       }
       if (BANNED_RE.test(inner)) {
-        violations.push({ label, line, snippet: `\${${interp[1]}}` });
+        violations.push({ label, line, snippet: `\${${inner0}}` });
       }
     }
   }
@@ -196,6 +272,29 @@ await test('warn / error 同样纳入，debug 调用不扫描', () => {
   assert.equal(scanLogRedaction('s', 'log.debug(`x=${senderId}`);').length, 0);
   assert.equal(scanLogRedaction('s', 'log.warn(`x=${senderId}`);').length, 1);
   assert.equal(scanLogRedaction('s', 'log.error(`x=${senderId}`);').length, 1);
+});
+
+await test('模板字面量内的字面 ) 不截断调用切片（字面 ) + 后随裸插值必须命中）', () => {
+  // 回归 PR #154 review 意见 5：字面文本里的未配对 `)` 曾被当成调用右括号，
+  // 切片提前截断、其后的裸插值漏报。此处合成该形态，断言扫描器必须红。
+  const bad = [
+    'log.info(`done) all ${senderId}`);',
+    'dlog?.warn(`queue) drained sessionKey=${route.sessionKey}`);',
+    'this.log?.error?.(`flush) failed target=${targetId}`);',
+  ];
+  for (const snippet of bad) {
+    const found = scanLogRedaction('synthetic', snippet);
+    assert.equal(found.length, 1, `字面 ) 后的裸插值必须命中：${snippet}`);
+  }
+  // 字面括号不得把合法站点误报：平衡的说明性括号 + 包裹/非标识符插值
+  const good = [
+    'log.info(`done) all ${shortId(senderId)}`);',
+    'log.warn(`(attempt ${attempt}/2) failed: ${String(result.error)}`);',
+  ];
+  for (const snippet of good) {
+    const found = scanLogRedaction('synthetic', snippet);
+    assert.deepEqual(found, [], `字面括号不得误报：${snippet}`);
+  }
 });
 
 // ── 管辖文件全量扫描 ──
