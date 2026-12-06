@@ -73,8 +73,7 @@ export function createQQBotPluginBase(params: QQBotPluginBaseParams = {}) {
       },
       // 注意：刻意不声明 nativeCommands —— QQ「指令面板」是「点面板把指令文本填进
       // 输入框」的引导型 UI，不是框架意义上的 provider-native slash command；
-      // 声明它会与 `commands.text=false` 的文本斜杠指令路由语义冲突
-      // （见 src/features/command-panel.ts 顶部说明）。
+      // 声明它会与 `commands.text=false` 的文本斜杠指令路由语义冲突。
     },
     setupWizard: setupWizard as any,
     reload: {

@@ -227,8 +227,7 @@ export function resolveToolPolicy(cfg: OpenClawConfig, groupOpenid: string, acco
  * **必须含 message**：room_event 群的发声唯一通道就是 message 工具
  * （最终文本不投递），缺了它群就永久沉默——2026-10-06 线上事故即此。
  *
- * 不含 exec/process/文件写入/控制面/平台写操作：qqbot_platform_api 支持任意
- * method+path 的平台写请求，提示词诱导即可变更/删除平台资源。
+ * 不含 exec/process/文件写入/控制面/平台写操作：提示词诱导即可变更/删除平台资源。
  */
 export const RESTRICTED_DEFAULT_TOOLS = [
   'message',
@@ -240,7 +239,6 @@ export const RESTRICTED_DEFAULT_TOOLS = [
   'view_image',
   'tts',
   'cron',
-  'qqbot_remind',
   // progress_card：纯会话级状态工具（无副作用），restricted 群显式开
   // progressCard.scope 后 agent 才能维护卡片（2026-10-08 进度卡片功能）
   'progress_card',
@@ -544,7 +542,6 @@ export function resolveQQBotAccount(
     clientSecretFile: secretSource === "file" ? accountConfig.clientSecretFile : undefined,
     systemPrompt: accountConfig.systemPrompt,
     markdownSupport: accountConfig.markdownSupport !== false,
-    commandPanelNative: accountConfig.commands?.native !== false,
     userAgentSuffix: resolveUserAgentSuffix(cfg),
     config: accountConfig,
   };

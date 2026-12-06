@@ -309,7 +309,7 @@ export async function resolveIngressEvidence(
    * 错误信息脱敏（二轮评审补强）：resolver 的 err.message 可能内嵌**任意**
    * 参与者 openid、binding 的 sessionKey、或会话对端的裸 openid（群轮次的
    * sessionKey 里就含群 openid）——INFO 以上日志不得落完整标识符
-   * （/bot-logs 原样导出本地日志）。全部纳入替换：openid → shortId()，
+   * （本地日志文件可能被直接读取导出）。全部纳入替换：openid → shortId()，
    * sessionKey → sha256 前 8 位。
    */
   const sensitiveIds = [

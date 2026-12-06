@@ -564,9 +564,8 @@ export function findMultiQuestionEntryByConversation(
  * 按会话查找进行中的多问题单（终态/提交中/已过期不算）；会话键含账号维度。
  *
  * ⚠️ **排除 resolving**（提交进行中）——用于「现在能不能收答案」的判定。
- * 需要「提交进行中也算数」的场景（让行判定、拦截层防泄漏）必须改用
- * `findMultiQuestionEntryByConversation`（含 resolving）或
- * `hasPendingMultiQuestionForConversation`。
+ * 需要「提交进行中也算数」的场景（拦截层防泄漏）必须改用
+ * `findMultiQuestionEntryByConversation`（含 resolving）。
  */
 export function findPendingMultiQuestionByConversation(
   accountId: string,
@@ -576,27 +575,6 @@ export function findPendingMultiQuestionByConversation(
   const entry = findMultiQuestionEntryByConversation(accountId, scope, targetId);
   if (!entry || entry.resolving) return undefined;
   return { questionId: entry.questionId };
-}
-
-/**
- * 该会话是否有多题 pending（**含正在提交中**的条目）。
- *
- * 与 `findPendingMultiQuestionByConversation` 的差别：**不排除 resolving**。
- *
- * 为什么需要：secret-capture 中间件靠「该会话有多题待答」来**让行**
- * （答案文本绝不能被当成密钥值吞掉）。若提交进行中（resolving）时该
- * pending 被隐藏 ⇒ 让行判定失效 ⇒ 用户的普通消息会被写进密钥库。
- *
- * 拦截层（`planSequentialTextCapture`）同理：resolving 窗口内的文本
- * 既不能当答案收（这一单正在提交），也**不能放行回框架**（框架会拿它去
- * 认领 ⇒ 重问循环）⇒ 必须查含 resolving 的表。
- */
-export function hasPendingMultiQuestionForConversation(
-  accountId: string,
-  scope: 'c2c' | 'group',
-  targetId: string,
-): boolean {
-  return findMultiQuestionEntryByConversation(accountId, scope, targetId) !== undefined;
 }
 
 /**
@@ -1126,8 +1104,7 @@ export function formatMultiQuestionAnswerDisplay(
  * `inbound-debounce.ts` 的 keyed 答案旁路）。
  *
  * 因此单题卡发出后登记一条 pending，让**该会话的下一条 c2c 文本不被合并**
- * （与多问题 keyed 答案旁路同款机制），并顺带保护 secret-capture
- * 中间件不把答案当密钥吞掉（红线）。
+ * （与多问题 keyed 答案旁路同款机制）。
  *
  * ── 生命周期 ─────────────────────────────────────────────────────
  * - 登记：单题卡**发送前**（先登记后发，避免「先点后登记」竞态）

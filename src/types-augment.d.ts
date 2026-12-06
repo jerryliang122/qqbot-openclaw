@@ -10,7 +10,6 @@
  * - history:               historyBuffer 中间件 → 群历史消息列表
  * - quote:                 quoteRef 中间件 → 引用消息信息
  * - mention:               mentionGate 中间件 → @bot 判定结果
- * - command:               slashCommand 中间件 → 解析的命令
  * - processedAttachments:  attachmentProcessor 中间件 → 语音 STT、图片 URL
  */
 import '@tencent-connect/qqbot-nodejs';
@@ -43,7 +42,7 @@ declare module '@tencent-connect/qqbot-nodejs' {
       wasMentioned: boolean;
       stripped?: string;
     };
-    /** slashCommand 解析的命令（命令被匹配时存在） */
+    /** SDK slashCommand 中间件解析的命令（本插件中间件链未启用该中间件） */
     command?: {
       name: string;
       args: string;

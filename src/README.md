@@ -44,7 +44,7 @@
 
 - **改 `types.ts` 前先看 manifest**——唯一来源是 `openclaw.plugin.json` 的 `channelConfigs.qqbot.schema`（顶层 + `accounts.<id>` 两处逐字一致）。框架走 `validatePluginSchemaValue`（`applyDefaults: true`，对 `additionalProperties:false` 和 `enum` 都做值校验），**typecheck 不设防**——`tests/manifest-config-schema.test.ts` 是唯一防线，红了先补 manifest，不要绕过守卫。
 - **`capabilities.tts.voice` 的 `captionedFinalText` 必须是 `false`**——QQ 语音不带文字说明，声明 true 会让终稿正文永不到达。声明整个形态：`{ synthesisTarget: "voice-note", transcodesAudio: true, captionedFinalText: false }`（走 SILK 语音气泡；不声明则 TTS 被当普通音频文件发）。
-- **`capabilities.nativeCommands` 刻意不声明**——QQ 指令面板是引导型 UI，声明会与 `commands.text=false` 冲突。
+- **`capabilities.nativeCommands` 刻意不声明**——声明它会与框架 `commands.text=false` 的文本斜杠指令路由语义冲突（QQ 无结构化调用事件；原「指令面板」同步已移除）。
 - **`agentPrompt.questionInputMode` 必须声明 `"buttons"`，且不能删**——openclaw 2026.11.5 起 core 按频道能力发放 `ask_user`（读 `questionInputMode`，缺省 `"none"` ⇒ `ask_user` 不进工具目录 ⇒ agent 静默改用纯文本提问，issue #113）。**删掉不会有任何编译 / 运行期信号**，只有线上静默降级 ⇒ 声明处有类型层断言，守卫测试见 [`tests/message-adapter-capabilities.test.ts`](../tests/message-adapter-capabilities.test.ts)。叙事见 [`docs/agents/interaction.md`](../docs/agents/interaction.md)。
 - **`agentPrompt.customInlineButtonHint` 与 `messageToolHints` 是一对**——core 看到 `customInlineButtonHint: true` 就**省略**它的通用 callback 示例与能力配置提示（QQ 当前无法承载 callback 型按钮——插件侧还没接「按钮点击回流到会话」这条通道），改读本频道的 `messageToolHints`。只置前者不实现后者 ⇒ **模型完全不知道按钮怎么用**（比现状更差）。声明处有类型层断言，配对守卫见 [`tests/message-adapter-capabilities.test.ts`](../tests/message-adapter-capabilities.test.ts)。
 - **内联按钮作用域只有一处结论**——`resolveQQBotInlineButtonsScope`（`config.ts`）是提示词侧（`messageToolCapabilities` / `messageToolHints`）与出站侧（`resolvePresentationCapabilities` / `renderPresentation`）的**共同事实源**；两处各算各的必然出现「提示词说有按钮、实际发不出去」。

@@ -64,7 +64,7 @@ import {
 } from "../bot-instance.js";
 import { resolveQQBotAccount } from "../config.js";
 // 主动直发记账：本模块的两个直发 helper 绕过网关（bot.sendText SDK 直达），
-// 若不在此记账，/bot-group-info 的每日主动预算会低估真实发送量
+// 若不在此记账，每日主动预算会低估真实发送量
 // （Sourcery 评审 #85 意见 3）。与网关口径一致：发送尝试即计数。
 import { recordProactiveSend } from "./proactive-budget.js";
 import type { OpenClawConfig } from "openclaw/plugin-sdk";

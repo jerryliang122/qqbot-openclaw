@@ -222,7 +222,6 @@ async function main() {
       ['typing', 'TypingIndicatorConfig'],
       ['inboundDebounce', 'InboundDebounceConfig'],
       ['groupCoalesce', 'GroupCoalesceConfig'],
-      ['commands', 'CommandsConfig'],
       ['capabilities', 'QQBotCapabilities'],
     ];
     for (const [key, iface] of checks) {
@@ -254,7 +253,6 @@ async function main() {
       'deliverDebounce',
       'typing',
       'inboundDebounce',
-      'commands',
       'streaming',
       'progressCard',
       'capabilities',

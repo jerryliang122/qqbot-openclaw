@@ -174,19 +174,14 @@ async function checkPairingMode(
       id: opts.senderId,
       accountId: opts.accountId,
     });
-    const frameworkReply = api.buildReply({
+    // 配对文案完全交给框架 `buildPairingReply`——它已自带
+    // `openclaw pairing approve qqbot <code>` 指引。插件曾在此追加一段
+    // `/bot-pairing approve` 提示，该斜杠命令已随本次移除退役，追加块会指向
+    // 不存在的命令，故删除（不再自造第二份审批指引，避免与框架文案漂移）。
+    const reply = api.buildReply({
       code: challenge.code,
       channel: 'qqbot',
     });
-    const reply = [
-      frameworkReply,
-      '',
-      'QQ 管理员可直接执行：',
-      '',
-      '```',
-      `/bot-pairing approve ${challenge.code}`,
-      '```',
-    ].join('\n');
 
     ctx.log?.info?.(`[access] pairing required for ${opts.senderId}`);
     await ctx.bot.sendText(ctx.replyTarget, reply).catch((err: unknown) => {

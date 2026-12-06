@@ -1,5 +1,7 @@
 # 并发控制重构说明
 
+> **注（2026-12）**：本文是历史重构记录，仅反映当时的中间件链形态。文中提到的 `slashCommand` 中间件与 `/bot-*` 斜杠命令已于 2026-12 整体移除；session key 也早已迁移到 `agent:<agentId>:<rest>` canonical 文法（见 `docs/agents/session-and-dispatch.md`），本文的 key 示例已过时。
+
 ## 背景
 
 QQBot 插件之前使用插件级的 `concurrencyGuard` 中间件来实现消息并发控制，采用"串行+合并"策略。但这与 OpenClaw 框架的设计理念不一致：

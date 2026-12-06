@@ -32,13 +32,12 @@ OpenClaw 通道插件：把 QQ Bot 官方 API 接入 OpenClaw framework（独立
 ```
 index.ts                  # 入口：re-export qqbotPlugin
 src/                      # 插件实现（channel.ts / config.ts / types.ts + 框架侧 *-adapter.ts 在根）
-  <子目录>                # gateway / dispatch / outbound / middleware / commands / features
-                          # adapter / setup / tools / utils —— 速查见 § 模块文档层
+  <子目录>                # gateway / dispatch / outbound / middleware / features
+                          # adapter / setup / utils —— 速查见 § 模块文档层
 openclaw.plugin.json      # 插件 manifest：配置 schema 的唯一来源
 preload.cjs               # 同步建 node_modules/openclaw junction
 tests/                    # 独立测试脚本（tests/*.test.ts，tsx 直跑）
 docs/agents/              # 主题层：跨模块概念的完整叙事
-skills/qqbot-channel      # 频道 API skill（宿主 AI 加载，导行为不是构建步骤）
 scripts/                  # 仓库工具脚本
 ```
 
@@ -50,14 +49,12 @@ scripts/                  # 仓库工具脚本
 |---|---|
 | `src/` · 配置类型 / capabilities | [README](src/README.md) |
 | `src/adapter/` · SDK 依赖面 / contract probe | [README](src/adapter/README.md) |
-| `src/commands/` · 群配置优先级链 | [README](src/commands/README.md) |
 | `src/dispatch/` · session key / 入站分类 / custody | [README](src/dispatch/README.md) |
 | `src/features/` · 锚点配额 / 群聊 / 入站队列 / 问答 | [README](src/features/README.md) |
 | `src/gateway/` · 事件守卫 / 互动 ack / 限流 | [README](src/gateway/README.md) |
 | `src/middleware/` · 白名单回告 / room_event 门控 | [README](src/middleware/README.md) |
 | `src/outbound/` · 分块 / 流式 / 锚点兜底 / 卡片 | [README](src/outbound/README.md) |
 | `src/setup/` · 凭据互斥 | [README](src/setup/README.md) |
-| `src/tools/` · 不绕过 SDK / Secret kind | [README](src/tools/README.md) |
 | `src/utils/` · STT 管线 / SSRF 校验 | [README](src/utils/README.md) |
 
 **叙事层文件**（12 篇）：[docs/agents/README.md](docs/agents/README.md)（索引 + 每篇的覆盖范围与何时必读）
@@ -69,7 +66,6 @@ scripts/                  # 仓库工具脚本
 - **仓库没有 eslint / prettier 配置**——风格靠人工一致 + `npm run typecheck`；不要引入 formatter 依赖。
 - 日志：用 `createPluginLogger()`。**不要直接 `console.*`**（早期 `register()` 路径除外）。
 - 文本分块上限：`TEXT_CHUNK_LIMIT`（默认 5000 字）。
-- 斜杠命令：一命令一文件放在 `src/commands/`，经 `buildCommandList()` 注册。
 - 插件 ID：**manifest 插件 id 必须与 channel id 一致**（现为 `qqbot`；custody 前提——core 按插件 record id 建 owner）。npm 包名仍是 `@jerryliang122/openclaw-qqbot`。
 - **tsup post-build 的 `sanitizeDist()` 是承重的**——把 `new Function` 改写成 `new _F`，别剥。
 
@@ -105,8 +101,7 @@ scripts/                  # 仓库工具脚本
 - **凭据文件只在账号启动时读一次**；`resolveQQBotAccount` 是热路径，全程不读盘——同步 `stat`/`readFileSync` 会阻塞事件循环。
 - **内联密钥与凭据文件强制互斥**：同时存在时内联优先、文件静默忽略；写入清掉另一个，注销清 `clientSecretFile`。
 - **`config.inspectAccount` 是只读巡检面，不 materialize 凭据**——`openclaw status` / doctor 不该为「描述配置」触发 token 交换或扫码。`secretStatus` 三态：`available` / `configured_unavailable` / `missing`。
-- **日志脱敏**：INFO 以上日志不得落完整 openid / sessionKey（`/bot-logs` 原样导出本地日志）——openid 走 `shortId()`，sessionKey 记 sha256 前 8 位摘要。
-- **Secret input 的消息绝不进 AI transcript** → 见 §「交互面」。
+- **日志脱敏**：INFO 以上日志不得落完整 openid / sessionKey（排障时日志会被原样导出 / 分享）——openid 走 `shortId()`，sessionKey 记 sha256 前 8 位摘要。
 - **媒体 source 的 SSRF 守卫已按 `protocol` + DNS 加固**——`validateRemoteUrl` 用 `new URL()` 解析、按 `url.protocol` 白名单、解析 DNS 并拒绝内网地址；**剩余风险在调用方的「是否远程」前缀判定**（大小写 / 单斜杠 / 前导空格变体可绕过），见 [docs/agents/platform-capabilities.md](docs/agents/platform-capabilities.md)。
 
 ## Key gotchas（根级红线）
@@ -128,7 +123,7 @@ scripts/                  # 仓库工具脚本
 
 - **改配置类型必须同步 manifest schema，否则用户配置被拒收**——守卫 `tests/manifest-config-schema.test.ts`。
 - **`capabilities.tts.voice` 必须声明**（`captionedFinalText: false`），否则 TTS 被当普通音频发。
-- **`capabilities.nativeCommands` 刻意不声明**——与 `commands.text=false` 冲突。
+- **`capabilities.nativeCommands` 刻意不声明**——声明它会与框架 `commands.text=false` 的文本斜杠指令路由语义冲突。
 - **`messaging.inferTargetChatType` 必须实现**——否则 Gateway 报 `waiting for route`；其余一律 `undefined`。
 - **凭据口径见 § Security**。
 
@@ -173,12 +168,7 @@ scripts/                  # 仓库工具脚本
 - **`mentions.readDisplayMentions` 是读取期展示投影，不是入站清洗**——与 `stripMentions` 不要合并。
 - **`callback` 回流通道未接**——**不得把 `callback` 映射成 QQ `action.type=1`**。
 - **多题问答红线**——**禁止代替用户作答**、**禁止合成入站消息**；c2c 顺序发题期间入站文本暂存不转发。
-- **Secret input 的消息绝不进 AI transcript**——kind 恒 `env`；**多题待答时 capture 中间件必须放行**。
 
 ## QQ Bot 平台能力 vs 其他 OpenClaw 通道
 
 **别拿 Telegram 的 thread_id / topic / supergroup 对齐 QQBot**——写码前先确认该能力在 QQ 上不存在。完整语义、配额表、Telegram 对照见 [docs/agents/platform-capabilities.md](docs/agents/platform-capabilities.md)。
-
-## Skills
-
-- `skills/qqbot-channel`（目录 `/skills/`）— Guild/Channel API operations（notes / posts / schedules）。触发词：用户提到「频道」「子频道」等。由宿主 AI 加载，导行为不是构建步骤。

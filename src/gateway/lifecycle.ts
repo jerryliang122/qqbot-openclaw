@@ -23,7 +23,6 @@ import { createPluginLogger } from '../utils/plugin-logger.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
 import { registerGateway, unregisterGateway, getGateway } from '../outbound/outbound-service.js';
 import { saveCredentialBackup, loadCredentialBackup } from '../features/credential-backup.js';
-import { syncCommandPanels } from '../features/command-panel.js';
 import { CHANNEL_APPROVAL_NATIVE_RUNTIME_CONTEXT_CAPABILITY } from '../features/approval-capability.js';
 import { cleanupTypingByAccount } from '../typing-lifecycle.js';
 
@@ -133,12 +132,6 @@ async function initFeatures(
   //    回调 qqbotPlugin.approvalCapability.nativeRuntime 的 availability/presentation/transport）。
   //    账户停止时 abortSignal 触发，上下文自动注销。
   registerApprovalNativeContext(account.accountId, ctx);
-
-  // 2. 指令面板同步：把 openclaw essential 原生指令注册到 QQ Bot 指令面板（/v2/panels）。
-  //    每进程每账号仅一次；失败只记日志并由 once-guard 释放等待重连重试，不影响消息收发。
-  syncCommandPanels(account, ctx.cfg, log).catch((e) => {
-    log?.error(`[qqbot:${account.accountId}] command panel sync error: ${e}`);
-  });
 }
 
 /**

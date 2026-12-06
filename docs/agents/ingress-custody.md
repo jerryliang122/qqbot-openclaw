@@ -57,7 +57,7 @@ core 的 `contextHandoffMatches` / `bindParticipants` 逐字段校验（admissio
 6. **单次移交**：每个 resolved 对象 `handoff.consumed` 只能消费一次、数组内引用重复判 invalid ⇒ **每参与者每次独立新鲜 resolve**，绝不跨消息/跨 turn 复用。
 7. **数组多参与者**（core 原生支持，上限 16——`CHANNEL_ADMISSION_EVIDENCE_MAX_CONTRIBUTIONS`；插件在 `resolveIngressEvidence` 入口**硬裁剪到最新 16 个**，载体恒末位不受影响，被舍弃的最早参与者不触发 resolve）：**载体必须是数组末项**（末项 rawPrincipalRef 取 `sender.id`，非末项取各自 binding 的）；Telegram 先例就是传数组。合批去重 sender 正常 ≤ maxBatchSize(10)，裁剪是配置放宽/未来演进的保险。
 8. **参与者并发 + 共享截止时间**：逐个串行 await 会让 N 个停滞参与者拖成 N×timeout（10 人批最坏 ~50s、群全程 busy）——所有参与者并发起跑（`Promise.all` 保序），每人只分得剩余预算，总等待恒 ≈ 一个 timeout。
-9. **日志脱敏**：resolver 的 `err.message` 可能内嵌 openid / sessionKey——WARN 前用 `shortId()` / `sessionKeyDigest()`（`src/utils/redaction.ts`）替换原文（根级红线：INFO 以上日志不得落完整标识符，`/bot-logs` 原样导出）。
+9. **日志脱敏**：resolver 的 `err.message` 可能内嵌 openid / sessionKey——WARN 前用 `shortId()` / `sessionKeyDigest()`（`src/utils/redaction.ts`）替换原文（根级红线：INFO 以上日志不得落完整标识符——排障导出的日志是原样可见的）。
 
 ## 策略映射（`mapIngressPolicy`）——对齐 core `senderGateForDirect` 真实判定
 

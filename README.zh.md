@@ -48,7 +48,6 @@
 | 🔗 **URL 无限制** | 私聊可直接发送 URL |
 | ⌨️ **输入状态** | 实时显示"Bot 正在输入中…"状态 |
 | 📝 **Markdown** | 完整支持 Markdown 格式消息 |
-| 🛠️ **原生命令** | 支持 OpenClaw 原生命令 |
 | 💬 **引用上下文** | 解析用户回复的原始消息内容，注入 AI 上下文，让模型准确理解"在回复哪条消息" |
 | 📦 **大文件支持** | 大文件自动分片并行上传，最大支持 100 MB |
 | 🔐 **命令执行审批** | AI 执行命令前通过按钮消息请求审批，点击即可允许或拒绝 |
@@ -143,8 +142,6 @@ v1.6.6 起支持大文件传输：图片最大 20MB，视频最大 30MB，附件
 
 当 AI 需要执行命令时，插件会通过 QQ 消息发送带按钮的审批请求，你可以点击 **✅ 允许一次**、**⭐ 始终允许** 或 **❌ 拒绝** 来控制命令是否执行。
 
-通过 `/bot-approve` 指令可以管理审批模式（白名单 / 关闭 / 严格模式）。
-
 <img width="360" src="docs/images/approve.png" alt="命令执行审批演示" />
 
 ### 🎬 视频发送
@@ -158,104 +155,6 @@ AI 可直接发送视频，支持本地文件和公网 URL。
 <img width="360" src="docs/images/video-send.jpg" alt="发视频演示" />
 
 > **底层细节：** 上传去重缓存、有序队列发送、音频格式多层降级。
-
-### 🛠️ 斜杠指令
-
-插件内置一组斜杠指令，在消息进入 AI 队列前拦截处理，即时响应，用于诊断和管理。
-
-#### `/bot-ping` — 延迟测试
-
-> **你**：`/bot-ping`
->
-> **QQBot**：✅ pong！⏱ 延迟: 602ms（网络传输: 602ms，插件处理: 0ms）
-
-测量从 QQ 服务器推送到插件响应的端到端延迟，细分网络传输和插件处理两段耗时。
-
-<img width="360" src="docs/images/slash-ping.jpg" alt="Ping 演示" />
-
-#### `/bot-version` — 版本信息
-
-> **你**：`/bot-version`
->
-> **QQBot**：🦞框架版本：OpenClaw 2026.11.12 / 🤖QQBot 插件版本：v6.0.1 / 🌟GitHub 仓库
-
-一目了然查看框架版本、插件版本，并可直接跳转官方仓库。
-
-<img width="360" src="docs/images/slash-version.jpg" alt="Version 演示" />
-
-#### `/bot-help` — 指令列表
-
-> **你**：`/bot-help`
->
-> **QQBot**：列出所有可用的斜杠指令及说明，指令可点击快速输入。
-
-<img width="360" src="docs/images/slash-help.jpg" alt="Help 演示" />
-
-#### `/bot-logs` — 日志导出
-
-> **你**：`/bot-logs`
->
-> **QQBot**：📋 日志已打包（约 2000 行），正在发送文件… *（发送 .txt 文件）*
-
-导出最近约 2000 行网关日志为文件，方便快速排查问题。
-
-<img width="360" src="docs/images/slash-logs.jpg" alt="Logs 演示" />
-
-#### 用法查询
-
-所有指令都支持 `?` 后缀查看用法说明：
-
-> **你**：`/bot-ping ?`
->
-> **QQBot**：📖 /bot-ping 用法：…
-
-#### `/bot-approve` — 审批配置管理
-
-> **你**：`/bot-approve`
->
-> **QQBot**：🔐 命令执行审批配置 — 开启审批 / 关闭审批 / 严格模式 / 恢复默认 / 查看当前配置
-
-管理 AI 命令执行审批策略，支持以下子命令：
-
-| 子命令 | 说明 |
-|--------|------|
-| `/bot-approve on` | 开启审批（白名单模式，推荐） |
-| `/bot-approve off` | 关闭审批，命令直接执行 |
-| `/bot-approve always` | 严格模式，每次执行都需审批 |
-| `/bot-approve reset` | 恢复框架默认值 |
-| `/bot-approve status` | 查看当前审批配置 |
-
-#### `/bot-clear-storage` — 清理通过 QQBot 对话产生的文件以及下载的资源（保存在 OpenClaw 运行环境的主机上）
-
-`/bot-clear-storage` 列出对话产生的文件以及下载的资源目录里的文件，使用`/bot-clear-storage -- force`确定删除。
-
-#### `/bot-group-always` — 群消息响应模式切换
-
-> **你**：`/bot-group-always`
->
-> **QQBot**：🤖 群自主发言状态：❌ 仅被 @ 时回复
-
-运行时动态切换群聊默认 @触发行为，修改即时持久化，无需重启：
-
-| 子命令 | 说明 |
-|--------|------|
-| `/bot-group-always on` | AI 自主判断何时发言（无需 @） |
-| `/bot-group-always off` | 仅在被 @ 时回复 |
-| `/bot-group-always`（无参数） | 查看当前设置 |
-
-> ⚠️ 此指令修改账户级 `defaultRequireMention`，优先级低于具体群的 `groups.{groupId}.requireMention` 配置。
-
-#### `/bot-group-info` — 群推送模式与生效配置查询（群内使用）
-
-> **你**：`/bot-group-info`（在群里发送）
->
-> **QQBot**：🤖 群信息 — 推送模式推断（AT 系 / 全量）、requireMention、排队策略、历史模式、房间事件策略、今日主动消息用量
-
-回答「这个群为什么没上下文」这类排障问题：推送模式由**群主**拉 bot 进群时选择（仅 @ / @+最近N / 全量），此指令展示插件实际观测到的模式与所有生效配置值。
-
-同时展示**裁决后**的未 @ 消息入站策略——来自哪一层（群级 / 按 agent / 全局）、以及是否因 `message` 工具不可用被自动降级。「我开了 room_event 但群里一直没反应」时先看这里。
-
----
 
 ---
 
@@ -531,7 +430,7 @@ openclaw message send --channel "qqbot" \
 >
 > - 工作群设为 `requireMention: true` — 避免 AI 对每条闲聊都插嘴
 > - 专属 AI 陪伴群设为 `requireMention: false` — 像真人一样自然参与对话
-> - 通过 `/bot-group-always on|off` 指令可在运行时动态切换账户级默认值
+> - 账户级默认值是 `defaultRequireMention`；群级 `groups.{groupId}.requireMention` 恒优先于它
 
 #### 其他群配置项
 
@@ -720,7 +619,7 @@ channels.qqbot.groups.<id>.unmentionedInbound          （群级，最高）
 |------|------|
 | `"allowlist"`（默认） | 仅 `allowFrom` 白名单中的用户可私聊 |
 | `"open"` | 所有用户均可私聊 |
-| `"pairing"` | 白名单 + 配对码：陌生用户私聊时收到配对码，管理员 `/bot-pairing approve <code>` 放行 |
+| `"pairing"` | 白名单 + 配对码：陌生用户私聊时收到配对码，管理员经 OpenClaw CLI 放行（`openclaw pairing approve qqbot <code>`） |
 | `"disabled"` | 禁止所有私聊 |
 
 ```json
@@ -765,7 +664,7 @@ channels.qqbot.groups.<id>.unmentionedInbound          （群级，最高）
 >
 > **群场景只在明确叫 bot 时才回告**：本群不在 `groupAllowFrom` 里且消息 **@ 了机器人或引用了机器人的消息**时，机器人会公开回复一条含 `groupOpenid` 的诊断消息；普通闲聊（未点名 bot）仍然静默丢弃，避免在陌生群里对外广播白名单配置。
 
-> 也可通过 [**`/bot-group-always`** 指令](#bot-group-always--群消息响应模式切换) 在运行时动态切换账户级默认值，无需重启。
+> 账户级默认值每次派发都从配置读取——直接改 `openclaw.json` 里的 `defaultRequireMention` 即可生效，无需重启网关。
 
 ---
 

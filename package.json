@@ -18,7 +18,6 @@
   "files": [
     "dist",
     "src",
-    "skills",
     "scripts",
     "index.ts",
     "preload.cjs",

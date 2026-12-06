@@ -87,8 +87,8 @@ export const qqbotThreadingAdapter = {
  * 群限制交给配置显式声明）：
  * - full → undefined（完全交给 agent 自身 tools.profile）
  * - restricted → 安全白名单（信息类/会话类工具；**必须含 message**；
- *   不含 exec/process/文件写入/控制面/平台写操作——qqbot_platform_api
- *   支持任意 method+path 的平台写请求，提示词诱导即可变更/删除平台资源，
+ *   不含 exec/process/文件写入/控制面/平台写操作——平台写接口支持任意
+ *   method+path 的写请求，提示词诱导即可变更/删除平台资源，
  *   不得进 restricted 白名单）
  * - none → { allow: [], deny: ['*'] }（管理员显式全禁，保持原义）
  */

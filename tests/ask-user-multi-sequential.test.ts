@@ -1383,7 +1383,7 @@ await test('带附件的消息不被拦截层吞（附件照旧进框架）', as
 
 group('11. 第二轮评审修复：日志脱敏 / resolving 窗口防泄漏');
 
-await test('归属校验的拒绝日志不含完整 openid（INFO 可被 /bot-logs 导出）', async () => {
+await test('归属校验的拒绝日志不含完整 openid（INFO 日志可被直接读取导出）', async () => {
   const qid = `ask_${'3'.repeat(32)}`;
   const OWNER = 'OWNER_OPENID_0123456789abcdef0123456789abcdef';
   const TAPPER = 'TAPPER_OPENID_0123456789abcdef0123456789abcdef';

@@ -10,7 +10,6 @@
  * - 18/19/20（用户/群主动推送授权）留痕 + 记入 push-authorization-store，不 ack
  * - 未来未知类型：留痕不猜测，不 ack
  * - type=11 审批按钮与 data.type=2001 配置查询回归：新路由不破坏原有链路
- * - /bot-group-info 展示「推送授权事件」行
  *
  * 运行方式: npx tsx tests/interaction-extended-types.test.ts
  */
@@ -22,7 +21,6 @@ import {
   getPushAuthorizeFacts,
   _resetPushAuthorizeStore,
 } from "../src/features/push-authorization-store.js";
-import { botGroupInfo } from "../src/commands/bot-group-info.js";
 
 let passed = 0;
 let failed = 0;
@@ -361,35 +359,6 @@ await test("data.type=2001 配置查询：仍先于类型路由处理（ack 带 
   assert.strictEqual(calls.length, 1);
   assert.strictEqual(calls[0]!.code, 0);
   assert.ok(calls[0]!.data?.claw_cfg, "ack 数据带 claw_cfg");
-});
-
-// ======================================================================
-//  Part 4: /bot-group-info 展示
-// ======================================================================
-group("4. /bot-group-info 推送授权行");
-
-await test("有授权事件：展示最近事件与累计次数", async () => {
-  _resetPushAuthorizeStore();
-  const { log } = makeLogger();
-  const { ack: ackFn } = makeAck();
-  await handleInteraction(
-    makeEvent(19, { authorize_data: { opt_scene: "setting", scope: "group_push" } },
-      { group_openid: "GROUP1", group_member_openid: "M1" }),
-    ACCOUNT, RUNTIME, log, ackFn,
-  );
-
-  const cmd = botGroupInfo(ACCOUNT);
-  const out = await (cmd.handler as any)({ message: { groupOpenid: "GROUP1" } });
-  assert.ok(String(out).includes("推送授权事件"), "含推送授权行");
-  assert.ok(String(out).includes("group_push"), "含 scope");
-  assert.ok(String(out).includes("累计 1 次"), "含计数");
-});
-
-await test("无授权事件：展示未见提示", async () => {
-  _resetPushAuthorizeStore();
-  const cmd = botGroupInfo(ACCOUNT);
-  const out = await (cmd.handler as any)({ message: { groupOpenid: "GROUP-X" } });
-  assert.ok(String(out).includes("推送授权事件：未见"), "未见提示");
 });
 
 // ── 汇总 ──
