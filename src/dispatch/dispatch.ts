@@ -206,7 +206,17 @@ export function buildIngressBoundAdoptionLifecycle(params: {
     // unhandledRejection。
     onDeferred: async () => {
       dlog?.debug(`turn deferred behind active turn sessionKey=${sessionKey}`);
-      notifyTurnSubmitted();
+      // notifyTurnSubmitted 在 guard 之外，且框架对 onDeferred 不 await——
+      // 回调抛错会先于受保护钩子 reject 成 unhandledRejection（PR #154
+      // review 意见 2）。就地捕获并按 guard 的日志风格留痕；时序不变：
+      // 仍先于 guard(source.onDeferred) 触发，链不悬挂。
+      try {
+        notifyTurnSubmitted();
+      } catch (err) {
+        dlog?.warn(
+          `turn submitted notify failed (deferred) sessionKey=${sessionKeyDigest(sessionKey)}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
       await guard(source.onDeferred, 'onDeferred');
     },
     onDeferredHeartbeat: source.onDeferredHeartbeat,
@@ -1171,7 +1181,16 @@ export async function dispatchToOpenClaw(
         },
         onDeferred: () => {
           dlog?.debug(`turn deferred behind active turn sessionKey=${route.sessionKey}`);
-          notifyTurnSubmitted();
+          // 与 buildIngressBoundAdoptionLifecycle.onDeferred 同款隔离：框架对
+          // onDeferred 不 await，回调抛出的异常会直接冒进框架的 lane 决策段
+          // （PR #154 review 意见 2）。
+          try {
+            notifyTurnSubmitted();
+          } catch (err) {
+            dlog?.warn(
+              `turn submitted notify failed (deferred) sessionKey=${sessionKeyDigest(route.sessionKey)}: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
         },
         onAbandoned: () => {
           if (interruptible) {
