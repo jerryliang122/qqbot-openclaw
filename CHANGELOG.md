@@ -39,6 +39,12 @@
 
 ### 修复
 
+- **准入白名单「空名单」语义全量对齐（不改行为）**（issue #132 选项 B）：`openclaw.plugin.json` 的 `dmPolicy` / `groupPolicy` / `allowFrom` / `groupAllowFrom` 文案、`README.md` / `README.zh.md`、`docs/agents/` 全部对齐到 `src/middleware/access-control.ts` 的真实裁决链。**行为零变化**——`src/**/*.ts` 的判定逻辑一行未动。
+  - ⚠️ **修正一处与实现相反的文案**：此前 `dmPolicy` 的 UI help 写「open=开放（**需** `allowFrom=["*"]`）」，而实现里 `open` 分支**无条件放行**、根本不读名单 ⇒ 按旧文案理解会误以为必须配 `*`。现已改为「open=无条件开放（无需配置 allowFrom）」。
+  - **空名单 = 不施加限制**：默认模式是 `allowlist`，但 `allowFrom` / `groupAllowFrom` **没有任何条目**（或含 `"*"` / `"qqbot:*"` 变体）时不施加限制 ⇒ **默认安装即开放**（任何人可私聊、所有群可响应）。**想收紧**：显式配非空名单，或改用 `"pairing"` / `"disabled"`。
+  - **两个易踩细节**：「空」按**原始数组**判断——`[""]` / `["  "]` 这类纯空白条目**不算**空（归一后无条目 ⇒ 照常拦截）；`pairing` + 空名单**同样**走 fail-open（配对挑战被跳过）。
+  - **群侧语义**：`groupAllowFrom` 匹配的是**群 openid 本身**，不是群内某个成员（与 core 的群 sender 白名单语义错向）。
+  - 新增守卫 `tests/empty-allowlist-fail-open.test.ts`（16 例：c2c × 群 × 空名单 / `open` / 名单命中 / 名单外拒绝 + 反向锁）——锁住当前行为，防止被无意改回 fail-closed。**默认行为不变，无需改配置。**
 - **群准入策略 `groupPolicy` 默认值统一为 `allowlist`**（issue #160）：`src/config.ts` 的 `DEFAULT_GROUP_POLICY` 由 `open` 改为 `allowlist`，与 manifest（顶层 + `accounts.<id>` 两处 schema `default`）、`src/middleware/access-policy.ts` 兜底同值。**入站准入行为不变**——该常量只喂互动事件 ack 的 `claw_cfg.group_policy` 遥测字段（`src/gateway/event-handlers.ts`），**不是准入闸门**；改后默认安装上报给 QQ 平台的策略模式由 `open` 变为 `allowlist`，与闸门实际使用的模式一致。`src/middleware/access-control.ts` 群分支兜底同步由 `?? 'open'` 改为 `?? 'allowlist'`（零行为回归：该兜底只在 `ctx.state.policy` 整体缺失时生效，此时名单必为空、按空名单 fail-open 放行，与 `open` 分支同效）。`README.md` / `README.zh.md` 的默认值标注同步更正（此前误标 `open`）。**空名单 fail-open 语义不变**——`groupAllowFrom` 没有任何条目或含 `"*"` 时仍不施加限制（issue #132）。新增守卫 `tests/group-policy-default.test.ts`（含反向锁：`allowlist` + 非空名单未命中必须照常拦截）。**无需改配置。**
 - **c2c 私聊防抖合并改用本地到达戳排序**（issue #156）：QQ 平台 `timestamp` 是**客户端发送时间**，设备时钟不一致 ⇒ 窗口内合并正文的 `[消息 i/N]` 分节顺序可能错乱、被动回复锚点（载体 `messageId`）可能挂到并非最后到达的消息上（与 #144 群路径同款缺陷）。排序权威改为**本地到达时刻**——优先 SDK `ctx.receivedAt`、缺失回落构造时刻、平台 timestamp 仅最后回落；到达戳在构造 item 时**同步捕获**（任何 await 之前），与群路径共用同一实现（新增无环共享模块 `src/features/arrival-stamp.ts`，`group-merge.ts` 保留 `groupMergeArrivalMs` 导出名）。单条 flush、防抖窗口解析、旁路判定、admission/completion 解耦零行为变化；`inbound-debounce` 的合并 INFO 日志按 `shortId()` 脱敏。**无需改配置。**
 - **账号解析热路径不再同步读盘**（issue #140）：`resolveQQBotAccount` / `resolveDefaultQQBotAccountId` / `inspectQQBotAccount` 全部改为纯内存判定，新增 `tests/hotpath-no-disk-io.test.ts` 锁定「零同步 FS 调用」。
