@@ -63,7 +63,7 @@ drain 领到队首行后：
 窗口时长 = **框架 `resolveInboundDebounceMs(cfg,'qqbot')`**（`src/features/ingress-batcher.ts` 的 `resolveGroupMergeWindowMs`）：
 
 - **不新增群专属配置键** ⇒ `openclaw.plugin.json` 的 `coalesce` 段（顶层 + `accounts.<id>` 两处）逐字不动 ⇒ `tests/manifest-config-schema.test.ts` 无需改动；
-- 用户已有的 `messages.inbound.byChannel.qqbot.debounceMs`（或 `messages.inbound.debounceMs`）旋钮**直接生效**——此前群路径用的是插件内硬编码的 `DEFAULT_GROUP_MERGE_WINDOW_MS`（3000），该旋钮对群聊**完全无效**；
+- 用户已有的 `messages.inbound.byChannel.qqbot.debounceMs`（或 `messages.inbound.debounceMs`）旋钮**对两条路径都直接生效**——内存回落路径（`src/features/group-merge.ts`）此前用插件内硬编码的 `DEFAULT_GROUP_MERGE_WINDOW_MS`（3000），该常量已删除（issue #144），**降级期间旋钮同样生效**；
 - ⚠️ 框架该原语**默认返回 0**（不读插件默认、不套 c2c 的 3000）⇒ 未配框架 `messages.inbound.*` 时窗口为 0 ⇒ 领到队首行**即刻派发**（零延迟，与改造前的「空闲时零延迟直发」一致）；
 - 窗口上限 60s（框架 c2c 侧同款上限）——窗口过长会让「一条消息等窗口」变成用户可感知的延迟。
 
@@ -108,6 +108,11 @@ enqueueDurableGroupInbound() → 'handled' | 'not_applicable' | 'unavailable'
 | `unavailable` | 队列 API 不可用或入队失败 | 回落内存合批（`enqueueGroupInboundMessage`），接不住再直发 |
 
 **宁可失去耐久性，不可丢消息**——入队失败时必须回落而不是静默丢弃。⚠️ 但**「不可丢」是就"入队那一刻"而言**：回落路径保证消息**在本次进程内照常被派发**，不等于「重启也不丢」——内存合批的待发批次挂在进程内存上（`src/features/group-merge.ts` 的 `debouncers` map），**进程重启会丢掉尚未 flush 的批次**。这正是持久化路径要修的三个缺陷之一（§1 表里的「重启即蒸发」），降级期间该缺陷**原样回来**；到达序与幂等保证同理消失。
+
+**降级期间与主路径保持同口径的两项**（issue #144 criteria 3/4）：
+
+- **排序权威 = 本地到达时刻**（`GroupMergeItem.receivedAtMs`，入队构造时捕获，优先取 SDK `ctx.receivedAt`）——平台 `timestamp` 是客户端发送时间，群成员设备时钟不一致 ⇒ 按它排序就是排错。平台 timestamp 只作**最后回落**（本地戳缺失/非法时），不可解析则沉到最旧。改造前内存路径按平台 timestamp 排序，是与主路径不一致的隐性缺陷。
+- **合批窗口 = 框架旋钮**（`resolveGroupMergeWindowMs`，动态 import 以避开 `ingress-batcher` → `group-merge` 的静态环）⇒ 硬编码的 3000 已删除。⚠️ **行为变化**：框架该原语默认返回 **0** ⇒ 未配 `messages.inbound.*` 的部署在**降级期间不再合批**（逐条直发），与持久化路径一致；配了旋钮则两条路径都按旋钮收集。
 
 ## 7. 硬边界（本 PR 锁死）
 

@@ -54,6 +54,12 @@
   - **如何调优**：显式配置 `messages.queue.debounceMsByChannel.qqbot`（优先级高于插件 defaults 与 core 默认）。⚠️ **全局 `messages.queue.debounceMs` 不在框架这条链里**（`resolveQueueSettingsCore` 只读 `byChannel`）⇒ 设全局值对 qqbot 无效，必须用 `byChannel`。
   - **不受影响**：群合批窗口走另一条链（`resolveInboundDebounceMs(cfg,'qqbot')`），c2c 入站防抖走 `channels.qqbot.inboundDebounce`——两者都不读 `defaults.queue`。
 
+- **内存回落合批与持久化路径对齐：排序改本地到达时刻、合批窗口改用框架旋钮**（issue #144 criteria 3/4）。持久化入站不可用时的**内存回落路径**（`src/features/group-merge.ts`）此前有两处与主路径不一致的隐性缺陷，现已对齐：
+  - **排序权威改为本地到达时刻**（入队构造时捕获，优先取 SDK `ctx.receivedAt`）。此前按平台 `timestamp` 排序——那是**客户端发送时间**，群成员设备时钟不一致就会把批次排错；平台 timestamp 仅作最后回落。
+  - **合批窗口改用框架 `resolveInboundDebounceMs(cfg,'qqbot')`**，插件内硬编码的 `DEFAULT_GROUP_MERGE_WINDOW_MS = 3000` 已删除（根 `AGENTS.md` 红线：不得硬编码、不得新增群专属配置键）。
+  - ⚠️ **行为变化**：框架该原语**默认返回 0** ⇒ 未配置 `messages.inbound.*` 的部署，在**降级期间（持久化入站不可用时）不再合批**，改为逐条直发——与持久化路径的既有语义一致。若希望降级期间仍按窗口收集，显式配置 `messages.inbound.byChannel.qqbot.debounceMs`（或 `messages.inbound.debounceMs`），两条路径都会按该旋钮收集。
+  - **不受影响**：持久化路径（主路径）的行为一字未变；c2c 私聊防抖零改动。
+
 ---
 
 ## [7.0.0] - 2026-11-29
