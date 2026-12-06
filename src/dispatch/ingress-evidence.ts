@@ -69,6 +69,7 @@
 import { defineStableChannelIngressIdentity } from 'openclaw/plugin-sdk/channel-ingress-runtime';
 import type { RuntimeAdapters } from '../adapter/resolve.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
+import { normalizeAllowFromEntry, normalizeAllowFromList } from '../utils/allow-from.js';
 import { shortId, sessionKeyDigest } from '../utils/redaction.js';
 
 /** 单次 ingress resolve 的等待上限（超时按「该参与者不可用」降级，不阻断派发） */
@@ -87,13 +88,21 @@ const MAX_EVIDENCE_PARTICIPANTS = 16;
  * QQ 渠道的 stableId 是平台签发的 openid：同一 app 下每用户唯一、由平台认证
  * （非客户端自报），故 `authentication: 'verified'`；openid 属 PII，
  * `sensitivity: 'pii'` 供诊断脱敏。
+ *
+ * `normalize` 走通道白名单的单一归一化（utils/allow-from.ts：trim → 剥
+ * `qqbot:` 前缀 → 大写折叠，空值返回 null）。core 对**条目与 subject 两侧**
+ * 同用该钩子（`normalizeEntry ?? normalize` / `normalizeSubject ?? normalize`，
+ * 产物再 trim；`rawPrincipalRef` 校验用原始 `subject.stableId`，不受影响），
+ * 两侧同向折叠后 resolver 的匹配语义与 `dynamicAccessControl` 完全一致——
+ * 白名单条目写成大写 / 带 `qqbot:` 前缀等变体时不再被判 not-allowlisted
+ * 而丢 custody（telegram 参照实现同构：identity.normalize 接通道归一器）。
  */
 const qqbotIngressIdentity = defineStableChannelIngressIdentity({
   key: 'qqbot-openid',
   authentication: 'verified',
   normalize: (value: string) => {
-    const trimmed = value.trim();
-    return trimmed ? trimmed : null;
+    const normalized = normalizeAllowFromEntry(value);
+    return normalized ? normalized : null;
   },
   sensitivity: 'pii',
 });
@@ -162,14 +171,19 @@ export function mapIngressPolicy(input: IngressAccessPolicyInput): IngressPolicy
     dmPolicy = 'open';
     allowFrom = ['*'];
   } else if (input.c2cMode === 'allowlist') {
-    const entries = cleanEntries(input.allowFrom);
-    // 空/通配名单 = access-control 放行所有人 ⇒ 折叠 open，但必须随行 ['*']
-    if (!entries || entries.includes('*')) {
+    // 「空名单 ⇒ 开放」的长度判断基于**原始**名单（raw 数组长度，与
+    // access-control / approval-capability 口径一致）：纯空白条目归一后为空，
+    // 不得把「写了无效条目」翻转成开放。
+    // 通配判定与随行条目走**归一化**名单：`'qqbot:*'` 等变体同样折叠成
+    // open + ['*']；条目与 identity.normalize（entries/subject 两侧同用）
+    // 同向折叠，匹配语义与 dynamicAccessControl 一致。
+    const normalized = normalizeAllowFromList(input.allowFrom);
+    if (!input.allowFrom.length || normalized.includes('*')) {
       dmPolicy = 'open';
       allowFrom = ['*'];
     } else {
       dmPolicy = 'allowlist';
-      allowFrom = entries;
+      allowFrom = normalized;
     }
   } else if (input.c2cMode === 'pairing') {
     // 永不折叠：core 只在 dmPolicy='pairing' 下合并 pairing store
