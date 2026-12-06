@@ -112,7 +112,7 @@ enqueueDurableGroupInbound() → 'handled' | 'not_applicable' | 'unavailable'
 **降级期间与主路径保持同口径的两项**（issue #144 criteria 3/4）：
 
 - **排序权威 = 本地到达时刻**（`GroupMergeItem.receivedAtMs`，入队构造时捕获，优先取 SDK `ctx.receivedAt`）——平台 `timestamp` 是客户端发送时间，群成员设备时钟不一致 ⇒ 按它排序就是排错。平台 timestamp 只作**最后回落**（本地戳缺失/非法时），不可解析则沉到最旧。改造前内存路径按平台 timestamp 排序，是与主路径不一致的隐性缺陷。
-- **合批窗口 = 框架旋钮**（`resolveGroupMergeWindowMs`，动态 import 以避开 `ingress-batcher` → `group-merge` 的静态环）⇒ 硬编码的 3000 已删除。⚠️ **行为变化**：框架该原语默认返回 **0** ⇒ 未配 `messages.inbound.*` 的部署在**降级期间不再合批**（逐条直发），与持久化路径一致；配了旋钮则两条路径都按旋钮收集。
+- **合批窗口 = 框架旋钮**（`resolveGroupMergeWindowMs`，单一实现下沉在无环模块 `src/features/group-merge-window.ts`，两条组批路径静态共用；`ingress-batcher` 保留同名 re-export）⇒ 硬编码的 3000 已删除。⚠️ **行为变化**：框架该原语默认返回 **0** ⇒ 未配 `messages.inbound.*` 的部署在**降级期间不再合批**（逐条直发），与持久化路径一致；配了旋钮则两条路径都按旋钮收集。解析失败一律回落 0（宁可失去合批，不可丢消息），**入队路径零 await、零动态 import**——早期版本用「注册前 await 动态 import」实现，曾引出三条缺陷（import reject 被永久缓存 ⇒ 消息停止派发；等待期间群变闲 ⇒ 消息绕过合批；到达戳晚捕获 ⇒ 排序错），下沉到无环模块后同源消除。
 
 ## 7. 硬边界（本 PR 锁死）
 
