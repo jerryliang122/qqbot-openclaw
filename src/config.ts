@@ -456,11 +456,6 @@ export function resolveDefaultQQBotAccountId(cfg: OpenClawConfig): string {
       });
       if (runnable) return accountId;
     }
-    // 兼容旧形态：命名账号均无 appId（凭 backup 恢复）时保持原顺序返回第一个
-    const ids = Object.keys(qqbot.accounts);
-    if (ids.length > 0 && ids.every((id) => !qqbot.accounts?.[id]?.appId)) {
-      return ids[0];
-    }
   }
 
   // 3. 旧回退
