@@ -10,6 +10,7 @@
  */
 import type { Middleware } from '@tencent-connect/qqbot-nodejs';
 import { getPairingApi } from '../adapter/pairing.js';
+import { DEFAULT_ACCOUNT_ID } from '../config.js';
 import {
   ACCESS_NOTICE_SEND_TIMEOUT_MS,
   buildAccessNoticeText,
@@ -174,14 +175,29 @@ async function checkPairingMode(
       id: opts.senderId,
       accountId: opts.accountId,
     });
-    // 配对文案完全交给框架 `buildPairingReply`——它已自带
-    // `openclaw pairing approve qqbot <code>` 指引。插件曾在此追加一段
-    // `/bot-pairing approve` 提示，该斜杠命令已随本次移除退役，追加块会指向
-    // 不存在的命令，故删除（不再自造第二份审批指引，避免与框架文案漂移）。
-    const reply = api.buildReply({
+    // 配对文案以框架 `buildPairingReply` 为基底，它自带
+    // `openclaw pairing approve qqbot <code>`（默认账户口径）。插件曾在此
+    // 追加 `/bot-pairing approve` 提示，该斜杠命令已随本次移除退役，故删除。
+    // 但框架文案不含账户信息：`issueChallenge` 带 `opts.accountId` 发起，
+    // 命名账户上照框架提示执行会落到默认账户、配对批不下来——**仅命名账户**
+    // 追加插件自身审批路径的参数形态（见 adapter/pairing.ts 的 approveViaCli：
+    // `pairing approve --channel <channel> [--account <accountId>] <code>`）。
+    // 默认账户不追加，避免与框架文案重复。
+    let reply = api.buildReply({
       code: challenge.code,
       channel: 'qqbot',
     });
+    if (opts.accountId !== DEFAULT_ACCOUNT_ID) {
+      reply = [
+        reply,
+        '',
+        '命名账户请改用带 --account 的审批命令（框架提示默认作用于 default 账户）：',
+        '',
+        '```',
+        `openclaw pairing approve --channel qqbot --account ${opts.accountId} ${challenge.code}`,
+        '```',
+      ].join('\n');
+    }
 
     ctx.log?.info?.(`[access] pairing required for ${opts.senderId}`);
     await ctx.bot.sendText(ctx.replyTarget, reply).catch((err: unknown) => {

@@ -3,9 +3,13 @@
  *
  * 验证移除 concurrencyGuard 后，中间件链仍然正常工作。
  *
+ * mock 链断言锁定组成与顺序（手填列表）；另有「源码级回归守卫」直接读
+ * middleware-setup.ts / lifecycle.ts，防止已移除的中间件/模块被重新引入。
+ *
  * 运行方式: npx tsx tests/middleware-chain.test.ts
  */
 import assert from 'node:assert';
+import fs from 'node:fs';
 import type { QQBot, MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 
 let passed = 0;
@@ -113,12 +117,14 @@ test('mentionGate 中间件应该存在', () => {
 });
 
 test('slashCommand 中间件不应该存在', () => {
+  // mock 列表是手填的；下方「源码级回归守卫」另读真实源码防重新引入。
   const hasSlashCommand = mockMiddlewares.includes('slashCommand');
   assert.strictEqual(hasSlashCommand, false,
     'slashCommand 中间件应该已随 /bot-* 指令一并移除');
 });
 
 test('secretCapture 中间件不应该存在', () => {
+  // mock 列表是手填的；下方「源码级回归守卫」另读真实源码防重新引入。
   const hasSecretCapture = mockMiddlewares.includes('secretCapture');
   assert.strictEqual(hasSecretCapture, false,
     'secretCapture 中间件应该已随密钥输入链路一并移除');
@@ -169,6 +175,37 @@ test('信封格式化应该是最后一个中间件', () => {
   
   assert.strictEqual(envelopeFormatterIndex, lastIndex, 
     `envelopeFormatter 应该是最后一个注册的中间件`);
+});
+
+// ── 源码级回归守卫（mock 列表手填，锁不住生产代码）─────────
+
+group('源码级回归守卫：已移除的中间件/模块不得重新引入');
+
+const middlewareSetupSrc = fs.readFileSync(
+  new URL('../src/gateway/middleware-setup.ts', import.meta.url),
+  'utf8',
+);
+const lifecycleSrc = fs.readFileSync(
+  new URL('../src/gateway/lifecycle.ts', import.meta.url),
+  'utf8',
+);
+
+test('middleware-setup.ts 不含 slashCommand / secretCapture，也不 import 已移除模块', () => {
+  assert.ok(!middlewareSetupSrc.includes('slashCommand'),
+    'middleware-setup.ts 不应重新引入 slashCommand');
+  assert.ok(!middlewareSetupSrc.includes('secretCapture'),
+    'middleware-setup.ts 不应重新引入 secretCapture');
+  assert.ok(!/from\s+['"][^'"]*\.\.\/commands\//.test(middlewareSetupSrc),
+    'middleware-setup.ts 不应再 import ../commands/');
+  assert.ok(!/from\s+['"][^'"]*secret-capture\.js['"]/.test(middlewareSetupSrc),
+    'middleware-setup.ts 不应再 import ../middleware/secret-capture.js');
+});
+
+test('lifecycle.ts 不含 syncCommandPanels / command-panel', () => {
+  assert.ok(!lifecycleSrc.includes('syncCommandPanels'),
+    'lifecycle.ts 不应重新引入 syncCommandPanels');
+  assert.ok(!lifecycleSrc.includes('command-panel'),
+    'lifecycle.ts 不应重新引入 command-panel');
 });
 
 // ── 输出测试结果 ──────────────────────────────────────────

@@ -12,7 +12,10 @@
  *
  * 1. 正在运行的网关自身的 openclaw 安装（process.argv[1] 向上定位包根）
  * 2. require.resolve('openclaw')
- * 3. 兜底 PATH 上的 `openclaw`
+ * 3. 兜底 PATH 上的 `openclaw`——兜底要求「require.resolve 失败」，同进程内
+ *    制造不出来，故用**子进程隔离**验证：把 secret-store-cli.ts 复制到仓库外
+ *    临时目录、以该目录为 cwd 跑 probe，断言输出严格为兜底形态
+ *    `{ cmd: 'openclaw', args: [] }`；若仍解析到 openclaw 则显式 skip，不假装通过。
  *
  * 另锁定：解析结果被缓存（每次调用不再读盘），`__resetCachedCliForTest`
  * 能清缓存（否则测试之间互相污染）。
@@ -20,13 +23,31 @@
  * 运行方式: npx tsx tests/openclaw-cli-resolution.test.ts
  */
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 
 let passed = 0;
 let failed = 0;
+let skipped = 0;
 const failedTests: string[] = [];
+
+/** 显式跳过哨兵：由 test() 记为 skipped——不计入 passed，也不算 failed */
+class TestSkipped extends Error {
+  reason: string;
+  constructor(reason: string) {
+    super(reason);
+    this.name = 'TestSkipped';
+    this.reason = reason;
+  }
+}
+
+/** 在用例内显式跳过（抛哨兵终止该用例）；name 仅用于调用点自描述 */
+function skipTest(_name: string, reason: string): never {
+  throw new TestSkipped(reason);
+}
 
 function group(title: string) {
   console.log(`\n=== ${title} ===`);
@@ -38,6 +59,11 @@ async function test(name: string, fn: () => Promise<void> | void) {
     console.log(`  ✓ ${name}`);
     passed++;
   } catch (e) {
+    if (e instanceof TestSkipped) {
+      console.log(`  ⏭ ${name} — 跳过：${e.reason}`);
+      skipped++;
+      return;
+    }
     const msg = e instanceof Error ? e.message : String(e);
     console.log(`  ✗ ${name}\n    ${msg}`);
     failed++;
@@ -132,33 +158,104 @@ await test('优先级 2：argv[1] 命不中包根时回退到 require.resolve("o
   // 用一个既不是 openclaw 包根、向上 6 层也找不到 openclaw 的临时路径
   const notOpenClaw = fs.mkdtempSync(path.join(os.tmpdir(), 'qqbot-cli-notpkg-'));
   const restore = withArgv1(path.join(notOpenClaw, 'entry.mjs'));
+  let cli: { cmd: string; args: string[] } | undefined;
+  __resetCachedCliForTest();
   try {
-    __resetCachedCliForTest();
-    const cli = resolveOpenClawCli();
-    assertNodeForm(cli, '优先级 2');
-    // require.resolve 命中的是插件自身的 node_modules/openclaw（peer 依赖）
-    assert.ok(
-      cli.args[0]!.includes(`${path.sep}openclaw${path.sep}`) ||
-        path.basename(cli.args[0]!).startsWith('openclaw'),
-      `应解析到 openclaw 包的 bin 入口，实际拿到 ${cli.args[0]}`,
-    );
+    // 只把解析调用包在 try/catch：解析失败 ⇒ 显式跳过（不计入 passed）。
+    // 断言一律放在 catch 之外，失败要能直接抛给 test() 记为 failed。
+    cli = resolveOpenClawCli();
   } catch (e) {
     // 环境里没有可解析的 openclaw 包（理论上不该发生——preload 保证 peer 可用）
-    console.log(`    （跳过：当前环境无法 resolve openclaw 包 —— ${e instanceof Error ? e.message : String(e)}）`);
+    skipTest('优先级 2', `当前环境无法 resolve openclaw 包 —— ${e instanceof Error ? e.message : String(e)}`);
   } finally {
     restore();
     __resetCachedCliForTest();
     fs.rmSync(notOpenClaw, { recursive: true, force: true });
   }
+  assertNodeForm(cli!, '优先级 2');
+  // require.resolve 命中的是插件自身的 node_modules/openclaw（peer 依赖）
+  assert.ok(
+    cli!.args[0]!.includes(`${path.sep}openclaw${path.sep}`) ||
+      path.basename(cli!.args[0]!).startsWith('openclaw'),
+    `应解析到 openclaw 包的 bin 入口，实际拿到 ${cli!.args[0]}`,
+  );
 });
 
-await test('优先级 3：两处都命不中时兜底到 PATH 上的 openclaw', () => {
-  // 兜底分支依赖「require.resolve('openclaw') 失败」，无法在同进程内制造；
-  // 这里只锁兜底形态的契约：cmd 非空、args 为数组。
-  __resetCachedCliForTest();
-  const cli = resolveOpenClawCli();
-  assert.ok(typeof cli.cmd === 'string' && cli.cmd.length > 0, 'cmd 必须是非空字符串');
-  assert.ok(Array.isArray(cli.args), 'args 必须是数组');
+await test('优先级 3：子进程隔离下两处都命不中 → 兜底 PATH 形态（cmd=openclaw, args=[]）', () => {
+  // 兜底分支依赖「require.resolve('openclaw') 失败」，同进程内制造不出来
+  // （createRequire 锚定仓库内 __filename，必然能解析到 peer openclaw）。
+  // 故把无相对依赖的 secret-store-cli.ts 复制到仓库外临时目录、以该目录
+  // 为 cwd 跑 probe：argv[1] 与 require.resolve 都落不到仓库 node_modules，
+  // 才能真正走到兜底，并断言输出严格等于兜底形态。
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'qqbot-cli-fallback-'));
+  try {
+    // 固定为 ESM：与仓库内该文件的加载形态一致，避免 CJS/ESM 判型漂移。
+    fs.writeFileSync(path.join(tmpRoot, 'package.json'), '{"type":"module"}\n', 'utf8');
+    const cliSrc = fs.readFileSync(
+      new URL('../src/features/secret-store-cli.ts', import.meta.url),
+      'utf8',
+    );
+    fs.writeFileSync(path.join(tmpRoot, 'secret-store-cli.ts'), cliSrc, 'utf8');
+    const probePath = path.join(tmpRoot, 'probe.ts');
+    fs.writeFileSync(
+      probePath,
+      [
+        "import { resolveOpenClawCli } from './secret-store-cli.ts';",
+        'const cli = resolveOpenClawCli();',
+        "console.log('__QQBOT_CLI_PROBE__' + JSON.stringify({ cli, execPath: process.execPath }));",
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    // 直接调用仓库内 tsx CLI，避免 npx 在临时目录触发安装/联网。
+    const tsxCli = createRequire(import.meta.url).resolve('tsx/cli');
+
+    // 清掉会把仓库 node_modules 泄漏给子进程的环境变量：NODE_PATH 会进
+    // require.resolve 搜索路径，NODE_OPTIONS 可能注入额外 loader/preload。
+    const childEnv: NodeJS.ProcessEnv = { ...process.env };
+    delete childEnv.NODE_PATH;
+    delete childEnv.NODE_OPTIONS;
+
+    const result = spawnSync(process.execPath, [tsxCli, probePath], {
+      cwd: tmpRoot,
+      env: childEnv,
+      encoding: 'utf8',
+      timeout: 30_000,
+    });
+    assert.ok(!result.error, `probe 子进程启动失败：${result.error?.message ?? ''}`);
+    assert.equal(
+      result.status,
+      0,
+      `probe 子进程非零退出（status=${result.status}）：${result.stderr ?? ''}`,
+    );
+
+    const marker = '__QQBOT_CLI_PROBE__';
+    const line = (result.stdout ?? '').split('\n').find((l) => l.startsWith(marker));
+    assert.ok(line, `probe 未输出结果行，stdout=${result.stdout ?? ''}, stderr=${result.stderr ?? ''}`);
+    const parsed = JSON.parse(line!.slice(marker.length)) as {
+      cli: { cmd: string; args: string[] };
+      execPath: string;
+    };
+    const cli = parsed.cli;
+    assert.ok(
+      cli && typeof cli.cmd === 'string' && Array.isArray(cli.args),
+      `probe 输出不是合法 CliCommand：${line}`,
+    );
+
+    // 仍解析到 openclaw（[node, <bin>] 形态）⇒ 环境没隔离干净：显式 skip，
+    // 不假装通过；其余任何非兜底形态都继续往下断言、算失败。
+    const resolvedNodeForm =
+      cli.cmd === parsed.execPath || (path.isAbsolute(cli.cmd) && cli.args.length === 1);
+    if (resolvedNodeForm) {
+      skipTest('优先级 3', '当前环境无法隔离 require.resolve("openclaw")，PATH 兜底未覆盖');
+    }
+
+    assert.equal(cli.cmd, 'openclaw', `两处都命不中应兜底到 PATH openclaw，实际 cmd=${cli.cmd}`);
+    assert.equal(cli.args.length, 0, `兜底 args 应为空，实际 ${JSON.stringify(cli.args)}`);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });
 
 group('缓存与复位');
@@ -219,9 +316,10 @@ await test('复位后能切换到另一个包根（缓存不串味）', () => {
 // ── 汇总 ──────────────────────────────────────────────────────────────────
 
 console.log(`\n${'='.repeat(50)}`);
+console.log(`passed / failed / skipped: ${passed} / ${failed} / ${skipped}`);
 if (failed > 0) {
-  console.log(`✗ ${failed} failed, ${passed} passed`);
+  console.log(`✗ ${failed} failed`);
   for (const name of failedTests) console.log(`  - ${name}`);
   process.exit(1);
 }
-console.log(`✓ all ${passed} tests passed`);
+console.log(`✓ ${passed} passed${skipped > 0 ? `, ${skipped} skipped` : ''}`);
