@@ -65,3 +65,80 @@ jobs:
             --reporter=text --reporter=text-summary \
             | tee -a "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+  # 冒烟 job：peerDependencies.openclaw 无上界（>=2026.11.12），用户实际装到的
+  # 是 registry latest——本 job 用 latest stable 验证「新版 SDK 是否破坏插件」。
+  # 通知型（continue-on-error）：失败不阻塞 PR，只暴露兼容性回归；钉版 job 不受影响。
+  # devDependency 钉版不动（钉版 ≡ peer 最低版本红线），latest 仅经 --no-save 覆盖
+  # node_modules，package.json / package-lock.json 保持零改动。
+  smoke-latest:
+    name: Smoke · openclaw latest stable (non-blocking)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: true
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies (pinned)
+        run: npm install --no-fund --no-audit
+
+      - name: Resolve openclaw latest stable
+        run: |
+          latest="$(npm view openclaw dist-tags --json | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).latest")"
+          if [ -z "$latest" ]; then
+            echo "::error::could not resolve 'latest' dist-tag for openclaw"
+            exit 1
+          fi
+          echo "openclaw latest stable = $latest"
+          echo "openclaw latest stable = $latest" >> "$GITHUB_STEP_SUMMARY"
+          echo "OPENCLAW_LATEST=$latest" >> "$GITHUB_ENV"
+
+      - name: Install openclaw latest stable (no-save)
+        run: |
+          npm install --no-fund --no-audit --no-save "openclaw@$OPENCLAW_LATEST"
+          installed="$(node -p "require('openclaw/package.json').version")"
+          echo "installed openclaw = $installed"
+          if [ "$installed" != "$OPENCLAW_LATEST" ]; then
+            echo "::error::installed openclaw@$installed != expected latest stable @$OPENCLAW_LATEST"
+            exit 1
+          fi
+          git diff --exit-code -- package.json package-lock.json \
+            || { echo "::error::manifests must stay untouched by the smoke install"; exit 1; }
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Runtime access lint
+        run: npm run lint:runtime
+
+      - name: Build
+        run: npm run build
+
+      - name: Test
+        run: |
+          status=0
+          for f in tests/*.test.ts; do
+            echo "::group::$f"
+            if ! npx tsx "$f"; then
+              echo "::error file=$f::test failed"
+              status=1
+            fi
+            echo "::endgroup::"
+          done
+          exit $status
+
+      - name: Failure note
+        if: failure()
+        run: |
+          {
+            echo "### ⚠️ openclaw latest stable 冒烟失败"
+            echo
+            echo "openclaw latest stable = \`${OPENCLAW_LATEST:-unknown}\`——新版 SDK 可能破坏插件"
+            echo "（钉版 job 不受影响；请开「钉版 X 与 latest Y 不兼容」跟进 issue）。"
+          } >> "$GITHUB_STEP_SUMMARY"
