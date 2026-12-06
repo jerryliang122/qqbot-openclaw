@@ -263,12 +263,11 @@ export const qqbotPlugin = createChatChannelPlugin({
     mentions: qqbotMentionsAdapter,
 
     setup: qqbotSetupAdapter,
-    // setupWizard 类型断言：ChannelSetupWizard 与框架期望的接口存在差异
-    // 主要差异在于 credentials 字段的结构，运行时行为正确
-    setupWizard: qqbotSetupWizard as unknown as Parameters<typeof createChatChannelPlugin>[0]['base']['setupWizard'],
-    // auth.login 类型断言：框架接口可能不包含 login 字段
-    // 运行时行为正确，类型断言确保类型安全
-    auth: { login: qqbotLogin as unknown as NonNullable<Parameters<typeof createChatChannelPlugin>[0]['base']['auth']>['login'] },
+    // setupWizard / auth.login 直接按框架契约类型赋值——
+    // 双重类型断言会遮蔽契约漂移（框架改签名时 typecheck 不再报错），
+    // 故此处**不写**双重断言（issue #136）。
+    setupWizard: qqbotSetupWizard,
+    auth: { login: qqbotLogin },
 
     approvalCapability: getQQBotApprovalCapability(),
   },
