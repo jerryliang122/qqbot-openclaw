@@ -814,8 +814,7 @@ export function resolveQQBotInlineButtonsScope(
  *
  * ⚠️ **前缀形态也要归一**：白名单条目可能写成 `qqbot:group:<id>` /
  * `group:<id>`，而 `parseTarget` 出来的 `targetId` 是**裸 id**。只剥
- * **与目标 scope 一致**的前缀，避免跨 scope 误配；裸 `qqbot:<id>`
- * （无 scope 段）也剥掉渠道前缀——与准入白名单同构的条目形态。
+ * **与目标 scope 一致**的前缀，避免跨 scope 误配。
  *
  * 注：这是**功能开关**的白名单，不是准入闸门——准入白名单
  * （access-control 里的 `allowFrom` / `groupAllowFrom`）走 `utils/allow-from.ts`
