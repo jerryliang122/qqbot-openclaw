@@ -6,8 +6,11 @@
  * 抛错会冒泡成 turn 失败，与函数自述契约「钩子回调不能抛」矛盾。
  *
  * 覆盖：
- * 1. onDeferred 上游同步抛错 → 不冒泡，onTurnSubmitted 仍恰好通知一次；
- * 2. onDeferred 上游返回 rejected promise → 同样不冒泡；
+ * 1. onDeferred 上游同步抛错 → 不冒泡（bound.onDeferred 不 reject ⇒ 框架不会
+ *    把该 turn 判为失败），onTurnSubmitted 仍恰好通知一次，且异常被记录为
+ *    **WARN**（issue #145 验收：异常被记录为 warning；断言只认 digest 化
+ *    sessionKey，不落完整值）；
+ * 2. onDeferred 上游返回 rejected promise → 同样不冒泡 + WARN；
  * 3. 正常路径仍转发上游钩子（隔离不吞调用）；
  * 4. 三个钩子异常隔离形态一致（onAdopted / onAbandoned 同场景不回归）。
  *
@@ -15,6 +18,16 @@
  */
 import assert from 'node:assert/strict';
 import { buildIngressBoundAdoptionLifecycle } from '../src/dispatch/dispatch.js';
+import { sessionKeyDigest } from '../src/utils/redaction.js';
+
+/** 与被测入口绑定的 sessionKey（断言中只允许以 digest 形态出现） */
+const SESSION_KEY = 'agent:main:qqbot:group:g1';
+
+function makeCapturingLogger() {
+  const warnings: string[] = [];
+  const log = { debug() {}, info() {}, warn: (m: string) => warnings.push(m) } as any;
+  return { log, warnings };
+}
 
 let passed = 0;
 let failed = 0;
@@ -37,7 +50,7 @@ async function test(name: string, fn: () => Promise<void> | void) {
   }
 }
 
-function makeBound(hookOverrides: Record<string, unknown> = {}) {
+function makeBound(hookOverrides: Record<string, unknown> = {}, log?: ReturnType<typeof makeCapturingLogger>['log']) {
   const calls: string[] = [];
   let notified = 0;
   const lifecycle = {
@@ -59,8 +72,9 @@ function makeBound(hookOverrides: Record<string, unknown> = {}) {
   };
   const bound = buildIngressBoundAdoptionLifecycle({
     ingress: lifecycle as never,
+    dlog: log,
     isGroup: true,
-    sessionKey: 'agent:main:qqbot:group:g1',
+    sessionKey: SESSION_KEY,
     notifyTurnSubmitted: () => {
       notified += 1;
     },
@@ -70,24 +84,36 @@ function makeBound(hookOverrides: Record<string, unknown> = {}) {
 
 group('onDeferred 异常隔离（issue #145）');
 
-await test('上游 onDeferred 同步抛错 → 不冒泡，通知仍恰好一次', async () => {
+await test('上游 onDeferred 同步抛错 → 不冒泡、记 WARN、通知仍恰好一次', async () => {
+  const logger = makeCapturingLogger();
   const { bound, getNotified } = makeBound({
     onDeferred: () => {
       throw new Error('drain bookkeeping exploded');
     },
-  });
-  await bound.onDeferred();
+  }, logger.log);
+  // bound.onDeferred 决不能 reject：框架把钩子拒绝视为该 turn 失败（issue #145 验收）
+  await assert.doesNotReject(() => bound.onDeferred());
   assert.equal(getNotified(), 1, 'notifyTurnSubmitted 必须在 guard 之前发生（否则链悬挂）');
+  // 异常必须被记录为 WARN（issue #145 验收：异常被记录为 warning）
+  assert.equal(logger.warnings.length, 1, 'onDeferred 抛错必须产生恰好一条 WARN');
+  assert.ok(logger.warnings[0]!.includes('onDeferred hook failed'), `WARN 应标记失败钩子：${logger.warnings[0]}`);
+  assert.ok(logger.warnings[0]!.includes('drain bookkeeping exploded'), 'WARN 应含原始错误信息');
+  assert.ok(logger.warnings[0]!.includes(sessionKeyDigest(SESSION_KEY)), 'sessionKey 只能以 digest 形态出现');
+  assert.ok(!logger.warnings[0]!.includes(SESSION_KEY), 'WARN 不得落完整 sessionKey（脱敏红线）');
 });
 
-await test('上游 onDeferred 返回 rejected promise → 同样不冒泡', async () => {
+await test('上游 onDeferred 返回 rejected promise → 同样不冒泡、记 WARN', async () => {
+  const logger = makeCapturingLogger();
   const { bound, getNotified } = makeBound({
     onDeferred: async () => {
       throw new Error('async boom');
     },
-  });
-  await bound.onDeferred();
+  }, logger.log);
+  await assert.doesNotReject(() => bound.onDeferred());
   assert.equal(getNotified(), 1);
+  assert.equal(logger.warnings.length, 1, 'rejected promise 同样必须产生一条 WARN');
+  assert.ok(logger.warnings[0]!.includes('onDeferred hook failed'), `WARN 应标记失败钩子：${logger.warnings[0]}`);
+  assert.ok(!logger.warnings[0]!.includes(SESSION_KEY), 'WARN 不得落完整 sessionKey（脱敏红线）');
 });
 
 await test('正常路径：onDeferred 仍转发上游钩子（隔离不吞调用）', async () => {
