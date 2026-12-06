@@ -58,6 +58,7 @@ import { shortId } from '../utils/redaction.js';
 import { findPendingMultiQuestionByConversation } from './question-helpers.js';
 import { isGroupBusy, onGroupIdle } from './group-session-busy.js';
 import { withDetachedWebhookWork } from './detached-webhook-work.js';
+import { resolveGroupMergeWindowMs } from './group-merge-window.js';
 
 /** dlog 缺席时 onFlush 冲刷包裹用的静默 logger（guards 不可用的 WARN 才会用到） */
 const SILENT_GROUP_MERGE_LOG: PluginLogger = {
@@ -70,7 +71,8 @@ import { mergeProcessedAttachments } from './inbound-debounce.js';
 
 /**
  * ⚠️ 这里**没有**合批窗口常量——窗口来自框架旋钮
- * （`resolveGroupMergeWindowMs`，见 `resolveMergeWindowMs`）。
+ * （`resolveGroupMergeWindowMs`，单一实现见 `./group-merge-window.ts`，
+ * 与持久化入站路径共用；解析失败回落 0 = 不合批、逐条直发）。
  *
  * 插件内不得再出现硬编码窗口（issue #144）：用户已有的
  * `messages.inbound.byChannel.qqbot.debounceMs` 必须在**降级期间同样生效**。
@@ -413,40 +415,6 @@ function trimToCapacity(
   return { kept, dropped: items.length - kept.length };
 }
 
-/**
- * 合批窗口解析器（框架旋钮）——**动态载入**。
- *
- * ⚠️ 必须**动态** import：ingress-batcher 静态 import 本模块
- * （`buildIngressParticipants` / `DEFAULT_GROUP_MERGE_MAX_BATCH_SIZE` /
- * `GROUP_MERGE_MAX_BODY_CHARS`），静态回引会构成环——与 `ingress-queue.ts`
- * 的同类处理（及其事故记录）保持一致。
- */
-type MergeWindowResolver = (runtime: PluginRuntime) => number;
-
-/** 已解析的窗口解析器（首次载入后缓存，供 debouncer 逐条热更新用） */
-let mergeWindowResolver: MergeWindowResolver | undefined;
-/** 载入中的 Promise（避免每条消息都走一次 import） */
-let mergeWindowLoader: Promise<MergeWindowResolver> | undefined;
-
-/** 动态载入窗口解析器（只载入一次） */
-async function loadMergeWindowResolver(): Promise<MergeWindowResolver> {
-  mergeWindowLoader ??= import('./ingress-batcher.js').then((mod) => mod.resolveGroupMergeWindowMs);
-  const resolve = await mergeWindowLoader;
-  mergeWindowResolver = resolve;
-  return resolve;
-}
-
-/**
- * 取框架合批窗口（毫秒）——来源 `resolveInboundDebounceMs(cfg,'qqbot')`。
- *
- * 与持久化路径（`ingress-batcher.ts` 的 `resolveGroupMergeWindowMs`）**同源**
- * ⇒ 用户旋钮在降级期间同样生效（issue #144）。未配置时为 **0**（零延迟直发）。
- */
-async function resolveMergeWindowMs(runtime: PluginRuntime): Promise<number> {
-  const resolve = mergeWindowResolver ?? await loadMergeWindowResolver();
-  return resolve(runtime);
-}
-
 function getOrCreateDebouncer(item: GroupMergeItem, mergeWindowMs: number): Debouncer {
   const existing = debouncers.get(item.account.accountId);
   if (existing) return existing.debouncer;
@@ -457,8 +425,8 @@ function getOrCreateDebouncer(item: GroupMergeItem, mergeWindowMs: number): Debo
   const debouncer = createInboundDebouncer<GroupMergeItem>({
     // 合批窗口 = **框架旋钮**（不硬编码、不新增群专属配置键）
     debounceMs: mergeWindowMs,
-    // 逐条解析（配置热更新生效；0 = 无窗口 = 逐条直发）
-    resolveDebounceMs: (i) => (mergeWindowResolver ? mergeWindowResolver(i.runtime) : 0),
+    // 逐条解析（配置热更新生效；0 = 无窗口 = 逐条直发；解析失败同样回落 0）
+    resolveDebounceMs: (i) => resolveGroupMergeWindowMs(i.runtime),
     // 最长持有时长（兜底强制冲刷；0 = 永不强制 → 用极大值表达）
     maxWaitMs: (i) => {
       const groupCfg = resolveGroupConfigFromAccount(i.account, groupOpenidOf(i));
@@ -626,9 +594,9 @@ export async function enqueueGroupInboundMessage(
   if (groupCfg.coalesce.strategy !== 'plugin') return false;
 
   const cfg = (getAdapters(runtime).getConfig?.() ?? {}) as Record<string, unknown>;
-  // 合批窗口 = 框架旋钮（`resolveInboundDebounceMs(cfg,'qqbot')`）——
-  // 与持久化路径同源，用户旋钮在降级期间同样生效（issue #144）
-  const mergeWindowMs = await resolveMergeWindowMs(runtime);
+  // 本地到达时刻（排序权威）——**任何 await 之前**同步捕获：入队路径在把
+  // item 注册到防抖器之前不允许 await（并发入队的「恢复顺序」≠「到达顺序」，
+  // 晚捕获会把批次排错，issue #144 / 评审：到达时间戳捕获过晚）
   const item: GroupMergeItem = {
     ctx,
     msg,
@@ -636,13 +604,15 @@ export async function enqueueGroupInboundMessage(
     runtime,
     log,
     cfg,
-    // 本地到达时刻（排序权威）——构造时捕获
     receivedAtMs: captureLocalArrivalMs(ctx),
   };
-  const key = buildGroupMergeKey(item);
-
-  const debouncer = getOrCreateDebouncer(item, mergeWindowMs);
+  // 合批窗口 = 框架旋钮（`resolveInboundDebounceMs(cfg,'qqbot')`）——与持久化
+  // 路径同源（`group-merge-window.ts` 单一实现）。**同步**解析：动态 import
+  // 已随无环下沉消失，解析失败在 resolver 内部回落 0（不合批、逐条直发），
+  // 绝不阻塞注册/派发（评审：回退消息停止派发 / 空闲转换绕过合批）
+  const debouncer = getOrCreateDebouncer(item, resolveGroupMergeWindowMs(runtime));
   const entry = debouncers.get(account.accountId)!;
+  const key = buildGroupMergeKey(item);
   entry.keys.add(key);
   // 惰性订阅该群的「变闲」事件（按群，不是按账号——见 ensureGroupIdleSubscription）
   ensureGroupIdleSubscription(account.accountId, groupOpenid, key, log);
