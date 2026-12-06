@@ -1,7 +1,6 @@
 import type { ResolvedQQBotAccount, QQBotAccountConfig, ToolPolicy, GroupConfig, GroupCoalesceConfig, GroupToolPolicy, ProgressCardConfig, QQBotInlineButtonsScope } from "./types.js";
 import type { OpenClawConfig, GroupPolicy } from "openclaw/plugin-sdk";
 import fs from "node:fs";
-import { loadCredentialBackup } from "./features/credential-backup.js";
 import { parseTarget } from "./outbound/target.js";
 
 // ============ Agent-aware mentionPatterns 解析 ============
@@ -398,13 +397,15 @@ export function listQQBotAccountIds(cfg: OpenClawConfig): string[] {
 }
 
 /**
- * 判断一个账号形状是否「可运行」：配置内声明了 appId、未被禁用，且任一
- * 凭证来源可用（配置内 secret / secretFile / 环境变量 / 凭证暂存备份）。
+ * 判断一个账号形状是否「可运行」：配置内声明了 appId、未被禁用，且配置内
+ * 声明了凭据来源（内联 secret / secretFile / 环境变量 secret）。
  *
  * appId 必须来自配置——listQQBotAccountIds 只枚举配置里有 appId 的账号，
- * 框架据此决定启动哪些账号；备份只能补 secret（appId 在、secret 丢的
- * 恢复场景，lifecycle 启动时会用备份恢复），不能让一个未被枚举、根本
- * 不会被启动的账号被选为默认（Sourcery 复审：选中≠可运行）。
+ * 框架据此决定启动哪些账号 ⇒ **被选中 ⇒ 可被枚举启动**这条一致性成立。
+ *
+ * ⚠️ 凭据暂存备份机制已移除（issue #143）⇒ 这里**不再有任何磁盘探测**：
+ * 判定是纯内存的（根 `AGENTS.md` § Security「`resolveQQBotAccount` 是热路径，
+ * 全程不读盘」）。
  *
  * 用于默认账号解析——只看 appId 是否存在会把已登出（secret 被删、appId 残留）
  * 或停用的顶层账号当成默认账号，导致 message 工具等框架侧主动发送解析到
@@ -414,16 +415,9 @@ function accountShapeRunnable(params: {
   appId: string;
   enabled: boolean;
   hasSecretSource: boolean;
-  accountId: string;
 }): boolean {
   if (!params.appId || !params.enabled) return false;
-  if (params.hasSecretSource) return true;
-  // 配置缺 secret 但备份可恢复（appId 已在配置内，账号会被枚举启动）
-  try {
-    return loadCredentialBackup(params.accountId) !== null;
-  } catch {
-    return false;
-  }
+  return params.hasSecretSource;
 }
 
 /**
@@ -447,7 +441,6 @@ export function resolveDefaultQQBotAccountId(cfg: OpenClawConfig): string {
         || qqbot?.clientSecretFile
         || resolveQQBotEnvClientSecret(),
       ),
-      accountId: DEFAULT_ACCOUNT_ID,
     });
     if (runnable) return DEFAULT_ACCOUNT_ID;
   }
@@ -460,7 +453,6 @@ export function resolveDefaultQQBotAccountId(cfg: OpenClawConfig): string {
         appId: normalizeAppId(account.appId),
         enabled: account.enabled !== false,
         hasSecretSource: Boolean(account.clientSecret || account.clientSecretFile),
-        accountId,
       });
       if (runnable) return accountId;
     }
@@ -566,7 +558,7 @@ export interface QQBotAccountInspection {
   /**
    * - `available`：凭据已在配置/环境变量中就位
    * - `configured_unavailable`：凭据来源已配置，但**当前只读路径不materialize**
-   *   （凭据文件在运行期才读、暂存备份在运行期才恢复）
+   *   （凭据文件在运行期才读）
    * - `missing`：未配置任何凭据来源
    */
   secretStatus: "available" | "configured_unavailable" | "missing";
@@ -594,10 +586,8 @@ export function inspectQQBotAccount(
   } else if (account.secretSource === "file") {
     // 凭据文件已配置，但文件在账号启动时才读 → 当前只读路径不materialize
     secretStatus = "configured_unavailable";
-  } else if (hasCredentialBackup(account.accountId)) {
-    // 配置里没有凭据，但暂存备份可在运行期恢复 → 已配置、当前路径取不到
-    secretStatus = "configured_unavailable";
   } else {
+    // 未配置任何凭据来源（凭据暂存备份机制已移除，issue #143）
     secretStatus = "missing";
   }
 
@@ -611,17 +601,6 @@ export function inspectQQBotAccount(
     secretSource: account.secretSource,
     secretStatus,
   };
-}
-
-/**
- * 凭据备份是否存在（只读探测，不抛错）
- */
-function hasCredentialBackup(accountId: string): boolean {
-  try {
-    return loadCredentialBackup(accountId) !== null;
-  } catch {
-    return false;
-  }
 }
 
 /**
@@ -768,10 +747,10 @@ function normalizeInlineButtonsScope(raw: unknown): QQBotInlineButtonsScope | un
  * - 声明一致 ⇒ 用它（覆盖通道级）；
  * - 声明不一致 ⇒ 用通道级（没有账号上下文时，唯一有定义的答案是全局开关）。
  *
- * ⚠️ 这条路径**不能**走 `resolveDefaultQQBotAccountId`——它的「可运行」判定
- * 会 `loadCredentialBackup` **同步读盘**（凭据只在账号启动时读一次，见根
- * AGENTS.md § Security），而作用域解析在**每轮提示词装配 + 每次出站渲染**
- * 都会走 ⇒ 必须无盘（Sourcery 评审发现）。
+ * ⚠️ 这条路径**不能**走 `resolveDefaultQQBotAccountId`——它按「可运行性」
+ * （appId + 凭据来源）判定账号，而作用域解析在**每轮提示词装配 + 每次出站渲染**
+ * 都会走，且与凭据无关 ⇒ 直接看配置里**显式声明了**的账号（凭据暂存备份机制
+ * 已移除，该路径也不再触碰磁盘）。
  */
 function resolveUnscopedInlineButtonsScope(
   qqbot: QQBotChannelConfig | undefined,

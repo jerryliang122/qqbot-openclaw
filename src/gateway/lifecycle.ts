@@ -2,7 +2,6 @@
  * Gateway 生命周期管理
  *
  * 封装 startAccount / logoutAccount 的业务逻辑：
- * - 凭证恢复
  * - QQBotGateway 实例创建与注册
  * - 注册 "approval.native" 运行时上下文（框架据此自动引导 native 审批 handler）
  * - 登出时凭证清除
@@ -12,7 +11,6 @@ import type { ResolvedQQBotAccount } from '../types.js';
 import {
   DEFAULT_ACCOUNT_ID,
   resolveQQBotAccount,
-  applyQQBotAccountConfig,
   resolveQQBotEnvClientSecret,
   materializeQQBotAccountSecret,
 } from '../config.js';
@@ -22,7 +20,6 @@ import { QQBotGateway } from './qqbot-gateway.js';
 import { createPluginLogger } from '../utils/plugin-logger.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
 import { registerGateway, unregisterGateway, getGateway } from '../outbound/outbound-service.js';
-import { saveCredentialBackup, loadCredentialBackup } from '../features/credential-backup.js';
 import { CHANNEL_APPROVAL_NATIVE_RUNTIME_CONTEXT_CAPABILITY } from '../features/approval-capability.js';
 import { cleanupTypingByAccount } from '../typing-lifecycle.js';
 
@@ -61,27 +58,6 @@ export async function startAccountWithCredentialRecovery(ctx: StartAccountContex
     }
   }
 
-  // 凭证恢复：配置中 appId/secret 为空时尝试从暂存文件恢复
-  if (!account.appId || !account.clientSecret) {
-    const backup = loadCredentialBackup(account.accountId);
-    if (backup) {
-      log?.info(`[qqbot:${account.accountId}] 从暂存文件恢复凭证 (appId=${backup.appId})`);
-      try {
-        const restoredCfg = applyQQBotAccountConfig(cfg, account.accountId, {
-          appId: backup.appId,
-          clientSecret: backup.clientSecret,
-            });
-        const adapters = getAdapters(runtime);
-        if (adapters.persistConfig) {
-          await adapters.persistConfig(() => restoredCfg);
-        }
-        account = resolveQQBotAccount(restoredCfg, account.accountId);
-      } catch (e) {
-        log?.error(`[qqbot:${account.accountId}] 凭证恢复失败: ${e}`);
-      }
-    }
-  }
-
   // 账号启动留痕：哪个账号、以什么凭证来源、什么传输模式启动了
   // （secret 只打来源不打值）——多账号排障时定位配置实际生效形态
   log.info(
@@ -97,7 +73,6 @@ export async function startAccountWithCredentialRecovery(ctx: StartAccountContex
   await gw.start(
     {
       onReady: () => {
-        saveCredentialBackup(account.accountId, account.appId, account.clientSecret);
         ctx.setStatus({
           ...ctx.getStatus(),
           running: true,

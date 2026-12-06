@@ -23,7 +23,6 @@ import {
   applyQQBotAccountConfig,
   inspectQQBotAccount,
 } from './config.js';
-import { loadCredentialBackup } from './features/credential-backup.js';
 import { qqbotSetupWizard } from './setup/surface.js';
 import { qqbotLogin } from './setup/login.js';
 import { createQQBotPluginBase } from './plugin-base.js';
@@ -204,7 +203,8 @@ const qqbotConfigAdapter = {
     if (account?.appId && account?.clientSecret) return true;
     // 凭据文件：文件在账号启动时读一次，此处不读盘但配置来源已就位 → 视为已配置
     if (account?.appId && account?.secretSource === 'file' && account?.clientSecretFile) return true;
-    return loadCredentialBackup(account?.accountId) !== null;
+    // 无凭据来源 ⇒ 未配置（凭据暂存备份机制已移除，issue #143）
+    return false;
   },
   describeAccount: (account: ResolvedQQBotAccount, _cfg: OpenClawConfig) => ({
     accountId: account?.accountId ?? DEFAULT_ACCOUNT_ID,

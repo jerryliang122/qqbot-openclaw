@@ -23,7 +23,6 @@
 
 import assert from 'node:assert';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
@@ -345,37 +344,24 @@ await test('A8: 残影场景下 resolveQQBotAccount(cfg, undefined) 与 defaultA
   );
 });
 
-await test('A9: 备份补 secret（appId 必须在配置内）——选中即可枚举启动（Sourcery 复审二轮 #1）', async () => {
-  const backupFile = path.join(
-    os.homedir(), '.openclaw', 'qqbot', 'data', 'credential-backup', 'current.json',
-  );
-  if (fs.existsSync(backupFile)) {
-    console.log('  (本机已存在真实凭证备份，跳过写盘用例以免覆盖)');
-    return;
-  }
-  const { saveCredentialBackup } = await import('../src/features/credential-backup.ts');
-  try {
-    saveCredentialBackup('live', 'LIVE', 's');
-    const cfg = {
-      channels: {
-        qqbot: {
-          appId: 'STALE',
-          accounts: {
-            staleSibling: { appId: 'OLD' }, // 有 appId 无凭证且无备份 → 不可运行
-            live: { appId: 'LIVE' }, // appId 已声明（会被枚举启动），secret 由备份恢复
-            notListed: {}, // 无 appId：listQQBotAccountIds 不枚举 → 永不被启动 → 不可选
-          },
+await test('A9: 凭据暂存备份机制已移除（issue #143）——只有 appId、无凭据来源的账号不可运行', () => {
+  const cfg = {
+    channels: {
+      qqbot: {
+        appId: 'STALE',
+        accounts: {
+          staleSibling: { appId: 'OLD' }, // 有 appId 无凭据来源 → 不可运行
+          live: { appId: 'LIVE', clientSecret: 's' }, // 有凭据来源 → 可运行
+          notListed: {}, // 无 appId：listQQBotAccountIds 不枚举 → 永不被启动 → 不可选
         },
       },
-    } as never;
-    // 一致性前提：被选中的账号必须在框架的枚举/启动范围内
-    const listed = listQQBotAccountIds(cfg);
-    assert.ok(listed.includes('live'), 'live 应被枚举');
-    assert.ok(!listed.includes('notListed'), '无 appId 的账号不应被枚举');
-    assert.strictEqual(resolveDefaultQQBotAccountId(cfg), 'live');
-  } finally {
-    fs.rmSync(backupFile, { force: true });
-  }
+    },
+  } as never;
+  // 一致性前提：被选中的账号必须在框架的枚举/启动范围内
+  const listed = listQQBotAccountIds(cfg);
+  assert.ok(listed.includes('live'), 'live 应被枚举');
+  assert.ok(!listed.includes('notListed'), '无 appId 的账号不应被枚举');
+  assert.strictEqual(resolveDefaultQQBotAccountId(cfg), 'live');
 });
 
 // ── 汇总 ──
