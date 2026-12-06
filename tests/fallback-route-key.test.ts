@@ -294,7 +294,7 @@ await test('群聊路由 peerId 取 groupId 而非 senderId', () => {
 });
 
 /**
- * 已安装的 openclaw 必须**精确等于**仓库声明的钉版（地板一致性）。
+ * 已安装的 openclaw 必须**精确等于**期望版本（地板一致性）。
  *
  * ⚠️ 这里刻意**从 package.json 读钉版**、而不是把版本号写死在用例里——
  * 2026-11-29 抬地板到 2026.11.12 时，本用例因为写死 `2026.10.5` 直接变红
@@ -302,11 +302,27 @@ await test('群聊路由 peerId 取 groupId 而非 senderId', () => {
  * 那条查「声明的钉版是否 == peer 最低版本」，本条查「**装进 node_modules 的**
  * 是否就是声明的那个版本」）。写死版本号意味着每次抬地板都要记得改这里——
  * 漏改就是一个与插件无关、纯环境性的红，排查成本远高于收益。
+ *
+ * 冒烟环境例外（`OPENCLAW_SMOKE_LATEST` 已设置，见 ci.yml `smoke-latest` job）：
+ * 冒烟用 `--no-save` 把 node_modules 的 openclaw 刻意覆盖成 latest stable，
+ * 「installed ≡ 钉版」的前提被冒烟设计本身违反，按钉版断言只会恒红。此时把
+ * 期望值换成冒烟目标——仍做**等强度**的逐字相等断言（「装的就是我们以为的
+ * 那个版本」），不是跳过。钉版 job / 本地不设该变量，断言行为完全不变。
  */
-await test('已安装 openclaw 与仓库钉版逐字一致（地板一致性）', () => {
+await test('已安装 openclaw 与期望版本逐字一致（地板一致性）', () => {
   const installed = JSON.parse(
     readFileSync(path.join(repoRoot, 'node_modules/openclaw/package.json'), 'utf8'),
   ).version;
+  const smokeTarget = process.env.OPENCLAW_SMOKE_LATEST;
+  if (smokeTarget) {
+    assert.equal(
+      installed,
+      smokeTarget,
+      `node_modules openclaw 版本漂移：装的是 ${installed}，冒烟目标是 ${smokeTarget}` +
+        `（冒烟安装可能失败或被覆盖回钉版）。`,
+    );
+    return;
+  }
   const repoPkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
   const pinned = repoPkg.devDependencies?.openclaw;
   assert.ok(pinned, 'package.json 应声明 devDependencies.openclaw 钉版');
