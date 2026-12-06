@@ -22,6 +22,7 @@ import type { Middleware } from '@tencent-connect/qqbot-nodejs';
 import type { ResolvedQQBotAccount } from '../types.js';
 import { resolveGroupConfigFromAccount } from '../config.js';
 import { resolveGroupRoomEventPolicy, type RoomEventPolicy } from '../features/room-event.js';
+import { resolveQqbotAccessPolicy } from './access-policy.js';
 
 export interface PolicyInjectorOptions {
   /** 获取 runtime（用于读配置快照与解析 agent 路由） */
@@ -59,14 +60,19 @@ export function createPolicyInjector(
     const msg = ctx.message as any;
     const scope = msg.kind as 'c2c' | 'group' | 'dm' | 'channel';
 
+    // 准入策略结论统一来自 resolveQqbotAccessPolicy（issue #135 单一事实源）：
+    // security 适配器（src/channel.ts security.dm）读同一函数给 core 供数，
+    // 两侧各算各的必然漂移。字段口径（含 ?? 'allowlist' 兜底）见 access-policy.ts。
+    const accessPolicy = resolveQqbotAccessPolicy(account);
+
     const policy: Record<string, unknown> = {
       scope,
       accountId: account.accountId,
       // 访问控制：dmPolicy（c2c） / groupPolicy（group），默认 allowlist
-      c2cMode: account.config?.dmPolicy ?? 'allowlist',
-      groupMode: account.config?.groupPolicy ?? 'allowlist',
-      allowFrom: account.config?.allowFrom ?? [],
-      groupAllowFrom: account.config?.groupAllowFrom ?? [],
+      c2cMode: accessPolicy.dmMode,
+      groupMode: accessPolicy.groupMode,
+      allowFrom: accessPolicy.dmAllowFrom,
+      groupAllowFrom: accessPolicy.groupAllowFrom,
     };
 
     if (scope === 'group') {

@@ -36,6 +36,8 @@ import { qqbotAgentPromptAdapter } from './agent-prompt-adapter.js';
 import { getQQBotApprovalCapability } from './features/approval-capability.js';
 import { stripMentionText } from './utils/mention.js';
 import { readQQBotDisplayMentions } from './features/display-mentions.js';
+import { normalizeAllowFromEntry } from './utils/allow-from.js';
+import { resolveQqbotAccessPolicy } from './middleware/access-policy.js';
 
 /**
  * QQBot Threading Adapter
@@ -242,7 +244,57 @@ const qqbotConfigAdapter = {
 };
 
 /**
+ * QQBot Security Adapter（issue #135）
+ *
+ * 让 core 面（doctor / status / 审批 / 命令鉴权）读到与插件中间件
+ * **一致**的 DM 准入策略。写法用 `createChatChannelPlugin` 的
+ * `security.dm` 简写：装配（policy/allowFrom 路径、approveHint 等
+ * `ChannelSecurityDmPolicy` 组装）全部由 core 自带的
+ * `buildAccountScopedDmSecurityPolicy` 完成——插件侧只提供两个取值
+ * accessor，且都委托给 `resolveQqbotAccessPolicy`（与
+ * policy-injector 同一事实源），**不存在第二份策略解析**。
+ *
+ * 同步变体的理由：取值只读 `resolveQQBotAccount` 的内存产物（热路径、
+ * 不读盘），异步变体 `resolveDmPolicyAsync` 没有必要——框架取值口径
+ * 是 `resolveDmPolicyAsync ?? resolveDmPolicy`，声明同步版即可。
+ *
+ * 刻意**不声明**（回归测试 tests/security-adapter.test.ts 锁定）：
+ * - `resolveDirectToolPolicy`：框架仅在 chatType==='direct' 的会话上调用
+ *   它取**工具** allow/deny（参考 Telegram：读 dm 侧 tools/toolsBySender
+ *   配置）。QQ 没有 c2c 维度的工具策略配置面（群维度的
+ *   `groups.<id>.tools` 已由 `groups.resolveToolPolicy` 声明，同一事实源
+ *   `config.ts` 的 `resolveGroupToolPolicyConfig`）；把 dmPolicy（准入）
+ *   映射成工具白/黑名单是语义错配，故不声明。
+ * - `dmRouting.resolveDmScope / resolveDmRoute`：钉版框架里
+ *   `resolveAgentRoute` 对入参 dmScope 的优先级是
+ *   `dmScope ?? cfg.session?.dmScope ?? 'main'`——通道返回非 undefined
+ *   会**覆盖**用户显式 `session.dmScope`（如 per-peer 隔离），而 QQ c2c
+ *   会话粒度本就完全遵循框架该配置链（默认 main 共享，红线见
+ *   docs/agents/session-and-dispatch.md），通道侧没有任何额外语义可加。
+ */
+const qqbotSecurityAdapter = {
+  dm: {
+    channelKey: 'qqbot',
+    resolvePolicy: (account: ResolvedQQBotAccount) => resolveQqbotAccessPolicy(account).dmMode,
+    resolveAllowFrom: (account: ResolvedQQBotAccount) => resolveQqbotAccessPolicy(account).dmAllowFrom,
+    // 与 manifest schema 的 dmPolicy default 及中间件兜底同值：
+    // 三处一致（配置缺省时三面结论仍相同）。
+    defaultPolicy: 'allowlist',
+    allowFromPathSuffix: 'allowFrom',
+    policyPathSuffix: 'dmPolicy',
+    approveChannelId: 'qqbot',
+    // 白名单归一化单一事实源（issue #134）：core 侧匹配经同一函数折叠，
+    // 与插件中间件的匹配语义一致（大写向、剥 qqbot: 前缀）。
+    normalizeEntry: normalizeAllowFromEntry,
+  },
+} as const;
+
+/**
  * QQBot Channel Plugin
+ *
+ * `security` 是 `createChatChannelPlugin` 的顶层参数（与 `base` 平级，
+ * 简写形态 `security.dm` 只在顶层参数位有效；放进 `base` 里只剩完整
+ * 形态 `ChannelSecurityAdapter`，类型检查会拦下）。
  */
 export const qqbotPlugin = createChatChannelPlugin({
   base: {
@@ -271,4 +323,6 @@ export const qqbotPlugin = createChatChannelPlugin({
 
     approvalCapability: getQQBotApprovalCapability(),
   },
+
+  security: qqbotSecurityAdapter,
 });
