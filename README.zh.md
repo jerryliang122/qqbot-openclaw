@@ -507,6 +507,24 @@ Carol                          ← 气泡标签 = 载体（批次内最后一条
 }
 ```
 
+**队列防抖窗口**：followup 队列还会先等一个短暂窗口，把快速连发的多条消息收进同一轮。插件**不声明**自己的队列防抖默认值，qqbot 会话走 OpenClaw core 默认 **500ms**。要调窗口长度，须按通道显式配置——框架解析这个窗口只读 `messages.queue.debounceMsByChannel.<channel>`，**全局 `messages.queue.debounceMs` 对 qqbot 无效**：
+
+```json
+{
+  "messages": {
+    "queue": {
+      "debounceMsByChannel": {
+        "qqbot": 1000
+      }
+    }
+  }
+}
+```
+
+> 别把这条链和另外两个时长旋钮混淆：**群合批窗口**走 `messages.inbound.byChannel.qqbot` / `messages.inbound.debounceMs`（群消息收集多久再合批）；**c2c 入站防抖**走 `channels.qqbot.inboundDebounce.enabled` / `debounceMs`（默认 `3000`，钳制 `[0, 60000]`，把文件与其后紧随的文字消息合并成一次派发）。两者都不读 `messages.queue.*`。
+>
+> **升级提示**：此前未显式配置队列防抖的用户，窗口由 1000ms 变为 500ms——消息更快进入同一轮，但连续消息的合并窗口变短。
+
 #### 房间事件模式（全量模式群，可选）
 
 > 前提：群主把该群的推送范围设为「接收所有消息」（全量模式）。AT 模式的群收不到未 @ 消息，此配置无效果。

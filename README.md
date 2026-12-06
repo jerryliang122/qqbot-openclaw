@@ -605,6 +605,24 @@ Carol                          ← bubble label = the carrier (last message of t
 }
 ```
 
+**Queue debounce window**: the followup queue also waits briefly to collect rapid consecutive messages into one turn. The plugin does not declare a queue-debounce default of its own, so qqbot sessions use the OpenClaw default of **500ms**. To tune the window, set the per-channel value — the framework resolves it from `messages.queue.debounceMsByChannel.<channel>` only, so the global `messages.queue.debounceMs` has **no effect** on qqbot:
+
+```json
+{
+  "messages": {
+    "queue": {
+      "debounceMsByChannel": {
+        "qqbot": 1000
+      }
+    }
+  }
+}
+```
+
+> Don't confuse this chain with two other timing knobs: the **group merge window** (`messages.inbound.byChannel.qqbot` / `messages.inbound.debounceMs`) controls how long group messages are collected before batching; the **c2c inbound debounce** (`channels.qqbot.inboundDebounce.enabled` / `debounceMs`, default `3000`, clamped to `[0, 60000]`) merges a file with the text message sent right after it. Neither reads `messages.queue.*`.
+>
+> **Upgrade note**: if you never set a queue debounce explicitly, the window changed from 1000ms to 500ms — messages enter the same turn sooner, but consecutive messages now merge within a shorter window.
+
 #### C2C Private Chat (Exclusive Strategy)
 
 - **User can interrupt** — sending a new message cancels the previous one
