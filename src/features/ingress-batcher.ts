@@ -26,7 +26,6 @@ import { createHash } from 'node:crypto';
 import type { MiddlewareContext, QQBotInboundMessage } from '@tencent-connect/qqbot-nodejs';
 import type { PluginRuntime } from 'openclaw/plugin-sdk';
 import type { ChannelIngressQueueRecord } from 'openclaw/plugin-sdk/channel-outbound';
-import { resolveInboundDebounceMs } from 'openclaw/plugin-sdk/channel-inbound';
 import { createIngressEffectOnce } from 'openclaw/plugin-sdk/ingress-effect-once';
 import type { ResolvedQQBotAccount } from '../types.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
@@ -41,6 +40,7 @@ import { shortId } from '../utils/redaction.js';
 import { withDetachedWebhookWork } from './detached-webhook-work.js';
 import { mergeProcessedAttachments } from './inbound-debounce.js';
 import { buildIngressParticipants } from './group-merge.js';
+import { resolveGroupMergeWindowMs } from './group-merge-window.js';
 import { resolveWakeDecision } from './room-event.js';
 import {
   decodeIngressPayload,
@@ -71,14 +71,6 @@ const SILENT_INGRESS_LOG: PluginLogger = {
 const EFFECT_TTL_MS = 24 * 60 * 60_000;
 /** 幂等记录条数上限 */
 const EFFECT_MAX_ENTRIES = 5_000;
-
-/**
- * 合批窗口时长上限（毫秒）。
- *
- * 窗口期内 claim 一直持有（租约 5 分钟），窗口过长会让「一条消息等窗口」
- * 变成用户可感知的延迟；框架 c2c 侧同款上限（60s）。
- */
-const MAX_GROUP_MERGE_WINDOW_MS = 60_000;
 
 /** 收集窗口内的重读间隔（毫秒）——窗口期内按此节奏重读 lane backlog */
 const COLLECT_POLL_MS = 100;
@@ -199,26 +191,11 @@ function resolveAccount(handle: IngressAccountHandle): ResolvedQQBotAccount {
 }
 
 /**
- * 合批窗口时长（毫秒）——**来源是框架的 `resolveInboundDebounceMs(cfg,'qqbot')`**。
- *
- * 不新增群专属配置键 ⇒ `openclaw.plugin.json` 的 `coalesce` 段逐字不动
- * ⇒ 用户已有的 `messages.inbound.byChannel.qqbot.debounceMs` 旋钮**直接生效**
- * （此前群路径用的是插件内硬编码的 `DEFAULT_GROUP_MERGE_WINDOW_MS`，旋钮无效）。
- *
- * ⚠️ 框架该原语**默认返回 0**（不读插件默认、不套 c2c 的 3000）⇒ 未配框架
- * `messages.inbound.*` 时窗口为 0 ⇒ 领到队首行即刻派发（**零延迟**，与改造前
- * 的「空闲时零延迟直发」一致）。只有用户显式配了旋钮才会进入窗口收集。
+ * 合批窗口时长（毫秒）——实现下沉在 `group-merge-window.ts`
+ * （**单一事实源**：内存合批路径与持久化路径共用的无环模块，解析失败回落 0）。
+ * 此处保留既有导出（PR #151 引入的公共面，消费方仍在）。
  */
-export function resolveGroupMergeWindowMs(runtime: PluginRuntime): number {
-  try {
-    const cfg = (getAdapters(runtime).getConfig?.() ?? {}) as never;
-    const ms = resolveInboundDebounceMs({ cfg, channel: 'qqbot' });
-    if (!Number.isFinite(ms) || ms <= 0) return 0;
-    return Math.min(ms, MAX_GROUP_MERGE_WINDOW_MS);
-  } catch {
-    return 0;
-  }
-}
+export { resolveGroupMergeWindowMs };
 
 /**
  * 可被中止打断的等待（收集窗口用）。
