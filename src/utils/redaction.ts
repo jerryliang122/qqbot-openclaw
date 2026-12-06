@@ -37,3 +37,17 @@ export function sessionKeyDigest(sessionKey: string | undefined | null): string 
   if (!sessionKey) return '?';
   return createHash('sha256').update(sessionKey).digest('hex').slice(0, 8);
 }
+
+/**
+ * 投递目标摘要（`qqbot:c2c:<openid>` / `qqbot:group:<groupOpenid>` 等复合串）。
+ *
+ * 这类串不是裸 openid，直接 `shortId()` 只会截出 `qqbot:c2…`，丢失排障信息；
+ * 保留 scope 段（c2c / group，非敏感且排障必需），只对 id 段做 `shortId()`。
+ * 形态不匹配时（非本通道复合串）退化为普通 `shortId()`。
+ */
+export function shortTarget(target: string | undefined | null): string {
+  if (!target) return '?';
+  const m = /^qqbot:(c2c|group):(.+)$/i.exec(target);
+  if (!m) return shortId(target);
+  return `qqbot:${m[1].toLowerCase()}:${shortId(m[2])}`;
+}

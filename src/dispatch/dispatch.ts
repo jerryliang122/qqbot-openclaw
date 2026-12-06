@@ -28,6 +28,7 @@ import { StreamingController, shouldUseStreaming } from '../outbound/streaming-c
 import { ProgressCardPublisher } from '../outbound/progress-card-publisher.js';
 import { getAdapters, type RuntimeAdapters } from '../adapter/resolve.js';
 import { clearGroupHistory, trimGroupHistoryAfterLastBot } from '../features/history-store.js';
+import { shortId, sessionKeyDigest, shortTarget } from '../utils/redaction.js';
 import {
   isAskUserPayload,
   isNonSingleAskUserPayload,
@@ -84,7 +85,7 @@ function warnRoomEventDegraded(
   if (roomEventDegradedGroups.has(key)) return;
   roomEventDegradedGroups.add(key);
   dlog?.warn(
-    `[room-event] group=${groupId} 降级为 user_request：${reason ?? 'message 工具不可用'}。`
+    `[room-event] group=${shortId(groupId)} 降级为 user_request：${reason ?? 'message 工具不可用'}。`
     + 'room_event 的唯一发声通道是 message 工具，缺它会导致群里永久沉默。'
     + '修法：把 message 加进该群工具白名单（channels.qqbot.groups.<id>.tools.allow），'
     + '或设 groups.<id>.roomEventRequireMessageTool=false 保持严格静默。',
@@ -185,7 +186,7 @@ export function buildIngressBoundAdoptionLifecycle(params: {
       await fn?.();
     } catch (err) {
       dlog?.warn(
-        `ingress ${label} hook failed sessionKey=${sessionKey}: ${err instanceof Error ? err.message : String(err)}`,
+        `ingress ${label} hook failed sessionKey=${sessionKeyDigest(sessionKey)}: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   };
@@ -206,7 +207,7 @@ export function buildIngressBoundAdoptionLifecycle(params: {
     onDeferredHeartbeat: source.onDeferredHeartbeat,
     deferredHeartbeatIntervalMs: source.deferredHeartbeatIntervalMs,
     onAbandoned: async () => {
-      dlog?.info(`group turn abandoned without owning reply lane sessionKey=${sessionKey}`);
+      dlog?.info(`group turn abandoned without owning reply lane sessionKey=${sessionKeyDigest(sessionKey)}`);
       notifyTurnSubmitted();
       await guard(source.onAbandoned, 'onAbandoned');
     },
@@ -563,10 +564,10 @@ export async function dispatchToOpenClaw(
   // 便于观察 mentionPatterns 与引用唤醒的实际命中
   if (inboundEventKind === 'room_event') {
     dlog?.info(
-      `[room-event] passive room event group=${envelope.groupId} sender=${envelope.senderId} contentLen=${(msg.content ?? '').length}`,
+      `[room-event] passive room event group=${shortId(envelope.groupId)} sender=${shortId(envelope.senderId)} contentLen=${(msg.content ?? '').length}`,
     );
   } else if (isGroup && roomEventPolicy.effectiveMode === 'room_event' && !/^\//.test(assembled.rawBody ?? '')) {
-    dlog?.info(`[wake] ${wake.source} → user_request group=${envelope.groupId} sender=${envelope.senderId}`);
+    dlog?.info(`[wake] ${wake.source} → user_request group=${shortId(envelope.groupId)} sender=${shortId(envelope.senderId)}`);
   }
 
   if (queueModeOverride && !frameworkQueueAnnounced) {
@@ -1169,10 +1170,10 @@ export async function dispatchToOpenClaw(
         },
         onAbandoned: () => {
           if (interruptible) {
-            dlog?.info(`turn abandoned (superseded) — aborting sessionKey=${route.sessionKey}`);
+            dlog?.info(`turn abandoned (superseded) — aborting sessionKey=${sessionKeyDigest(route.sessionKey)}`);
             turnAbort.abort();
           } else {
-            dlog?.info(`group turn abandoned without owning reply lane sessionKey=${route.sessionKey}`);
+            dlog?.info(`group turn abandoned without owning reply lane sessionKey=${sessionKeyDigest(route.sessionKey)}`);
           }
           // 防御路径：未经采纳/排队即被弃的 turn，链同样该放行
           notifyTurnSubmitted();
@@ -1283,7 +1284,7 @@ export async function dispatchToOpenClaw(
             // replyOptions.turnAdoptionLifecycle（框架校验所有权一致性）。
             turnAdoptionLifecycle,
             onDispatchSkipped: (reason: string) => {
-              dlog?.info(`dispatch skipped reason=${reason} sessionKey=${route.sessionKey}`);
+              dlog?.info(`dispatch skipped reason=${reason} sessionKey=${sessionKeyDigest(route.sessionKey)}`);
             },
           },
           runDispatch: () => {
@@ -1477,7 +1478,7 @@ export async function dispatchToOpenClaw(
       streamedVisible || outboundSendOk > 0 || deliveredMediaUrls.size > 0;
     if (!deliveredVisible) {
       dlog?.warn(
-        `sending failure fallback (deliverErrors=${deliverErrorCount} sendFails=${outboundSendFail} dispatchError=${hadDispatchError()}) to ${qualifiedTarget}`,
+        `sending failure fallback (deliverErrors=${deliverErrorCount} sendFails=${outboundSendFail} dispatchError=${hadDispatchError()}) to ${shortTarget(qualifiedTarget)}`,
       );
       try {
         const result = await sendText({
