@@ -34,6 +34,13 @@
   - **未迁的其余同步审批 API**：上游同家族还弃用了 `createApproverRestrictedNativeApprovalCapability` / `createNativeApprovalChannelRouteGates` / `resolveApprovalRequestAccountId` / `doesApprovalRequestMatchChannelAccount` 等——**本插件一个都没用**，故无需迁移；`ChannelApprovalCapability.authorizeActorAction`（同步授权回调）虽在类型层标了 `@deprecated Prefer authorizeActorActionAsync`，但框架侧是 `authorizeActorActionAsync ?? authorizeActorAction` 二选一、**不产生运行时弃用告警**，移除日未公开 ⇒ 暂不动。
   - **叙事**：见 [`docs/agents/sdk-compat.md`](docs/agents/sdk-compat.md) §「审批 native runtime 的同步工厂已弃用」。
 
+### 变更
+
+- **不再用插件 `defaults.queue.debounceMs` 覆盖 core 队列防抖默认值**（issue #137）：删除 `src/plugin-base.ts` 里的 `defaults.queue.debounceMs: 1000`，qqbot 的**会话队列防抖**回到 core 默认 **500ms**。
+  - **行为变化**：此前未显式配置的用户，防抖窗口由 1000ms 变为 500ms（消息更快进入同一轮，但连续消息的合并窗口变短）。
+  - **如何调优**：显式配置 `messages.queue.debounceMsByChannel.qqbot`（优先级高于插件 defaults 与 core 默认）。⚠️ **全局 `messages.queue.debounceMs` 不在框架这条链里**（`resolveQueueSettingsCore` 只读 `byChannel`）⇒ 设全局值对 qqbot 无效，必须用 `byChannel`。
+  - **不受影响**：群合批窗口走另一条链（`resolveInboundDebounceMs(cfg,'qqbot')`），c2c 入站防抖走 `channels.qqbot.inboundDebounce`——两者都不读 `defaults.queue`。
+
 ---
 
 ## [7.0.0] - 2026-11-29

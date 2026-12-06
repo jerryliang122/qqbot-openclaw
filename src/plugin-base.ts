@@ -79,10 +79,12 @@ export function createQQBotPluginBase(params: QQBotPluginBaseParams = {}) {
     reload: {
       configPrefixes: ['channels.qqbot'],
     },
-    defaults: {
-      queue: {
-        debounceMs: 1000,
-      },
-    },
+    // 刻意**不**声明 `defaults.queue.debounceMs`（issue #137）：框架
+    // `resolveQueueSettingsCore` 的优先级是「会话指令 > messages.queue.debounceMsByChannel.<channel>
+    // > 插件 defaults > core 500」。插件曾声明 1000 盖掉 core 默认，而**全局**
+    // `messages.queue.debounceMs` 不在这条链里（只有 byChannel 生效）⇒ 用户设全局值会被
+    // 插件 defaults 盖掉。删除后回到 core 500；需要更长窗口的用户显式配
+    // `messages.queue.debounceMsByChannel.qqbot`。（群合批窗口是另一条链：
+    // `resolveInboundDebounceMs(cfg,'qqbot')`，不受此处影响。）
   };
 }
