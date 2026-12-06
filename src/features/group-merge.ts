@@ -54,6 +54,7 @@ import { getAdapters } from '../adapter/resolve.js';
 import { runWithRequestContext } from '../request-context.js';
 import { dispatchToOpenClaw } from '../dispatch/index.js';
 import { resolveGroupConfigFromAccount } from '../config.js';
+import { shortId } from '../utils/redaction.js';
 import { findPendingMultiQuestionByConversation } from './question-helpers.js';
 import { isGroupBusy, onGroupIdle } from './group-session-busy.js';
 import { withDetachedWebhookWork } from './detached-webhook-work.js';
@@ -499,7 +500,7 @@ function getOrCreateDebouncer(item: GroupMergeItem, mergeWindowMs: number): Debo
         : undefined;
       if (dropped > 0) {
         dlog?.info(
-          `[group-merge] dropped ${dropped} older group message(s) (cap=${maxBatchSize} msgs / ${GROUP_MERGE_MAX_BODY_CHARS} chars, group=${groupOpenidOf(last)}, kept=${kept.length})`,
+          `[group-merge] dropped ${dropped} older group message(s) (cap=${maxBatchSize} msgs / ${GROUP_MERGE_MAX_BODY_CHARS} chars, group=${shortId(groupOpenidOf(last))}, kept=${kept.length})`,
         );
       }
 
@@ -523,7 +524,7 @@ function getOrCreateDebouncer(item: GroupMergeItem, mergeWindowMs: number): Debo
             }
             const carrier = kept[kept.length - 1]!;
             dlog?.info(
-              `[group-merge] merged ${kept.length} group messages group=${groupOpenidOf(carrier)} anchorMsgId=${carrier.msg.messageId}`,
+              `[group-merge] merged ${kept.length} group messages group=${shortId(groupOpenidOf(carrier))} anchorMsgId=${carrier.msg.messageId}`,
             );
             // 批内任一条"在叫 bot" ⇒ 整批按 user_request 投递。
             // ⚠️ 置位必须在**装配之后**：装配器按各成员自己的 mention 状态渲染
