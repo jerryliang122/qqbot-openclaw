@@ -71,6 +71,7 @@ const {
   flushGroupMergeQueue,
   flushAllGroupMergeQueues,
   resetGroupMergeStateForTest,
+  groupMergeArrivalMs,
   DEFAULT_GROUP_MERGE_MAX_BATCH_SIZE,
   DEFAULT_GROUP_MERGE_MAX_HOLD_MS,
 } = await import('../src/features/group-merge.ts');
@@ -97,7 +98,26 @@ interface CapturedInbound {
   replyOptions?: any;
 }
 
-function makeFakeRuntime(captured: CapturedInbound[], hang?: Promise<void>) {
+/**
+ * 框架合批窗口（毫秒）——**合批窗口的唯一来源**。
+ *
+ * 插件侧不再有硬编码窗口（issue #144）：窗口 = 框架
+ * `resolveInboundDebounceMs(cfg,'qqbot')` ⇒ 框架配置里
+ * `messages.inbound.byChannel.qqbot` 才是合批窗口的开关。
+ */
+const FRAMEWORK_MERGE_WINDOW_MS = 1000;
+
+/** 框架配置快照（合批窗口来源） */
+function makeFrameworkCfg(windowMs?: number): Record<string, unknown> {
+  if (windowMs === undefined) return {};
+  return { messages: { inbound: { byChannel: { qqbot: windowMs } } } };
+}
+
+function makeFakeRuntime(
+  captured: CapturedInbound[],
+  hang?: Promise<void>,
+  frameworkCfg: Record<string, unknown> = makeFrameworkCfg(FRAMEWORK_MERGE_WINDOW_MS),
+) {
   let pendingCtxPayload: any;
   return {
     version: 'test',
@@ -140,7 +160,8 @@ function makeFakeRuntime(captured: CapturedInbound[], hang?: Promise<void>) {
         recordInboundSession: async () => {},
       },
     },
-    config: { current: {} },
+    // 框架配置快照：合批窗口从这里解析（`resolveInboundDebounceMs(cfg,'qqbot')`）
+    config: { current: () => frameworkCfg },
   } as any;
 }
 
@@ -161,6 +182,11 @@ function makeGroupMsgAndCtx(overrides: {
   groupId?: string;
   mentioned?: boolean;
   timestamp?: string;
+  /**
+   * 本地到达时刻（epoch ms）——SDK 创建上下文时打的戳（`ctx.receivedAt`）。
+   * 排序权威来源（issue #144）；不传 = 走构造时刻回落。
+   */
+  receivedAt?: number;
   history?: Array<{ senderId: string; senderName?: string; content: string }>;
   /** 语音 transcript 注入（与真实链路一致：voiceText 由 formatVoiceText 生成） */
   transcripts?: Array<{ text: string; source: 'stt' | 'asr' | 'fallback'; duration?: number; localPath?: string; remoteUrl?: string }>;
@@ -201,6 +227,8 @@ function makeGroupMsgAndCtx(overrides: {
     },
     message: { content: msg.content },
     signal: undefined,
+    // SDK 创建上下文时打的本地到达戳（排序权威来源，issue #144）
+    ...(overrides.receivedAt !== undefined ? { receivedAt: overrides.receivedAt } : {}),
   } as any;
   return { msg, ctx };
 }
@@ -218,26 +246,49 @@ function makeAccount(coalesce?: any, groups?: any): any {
   };
 }
 
+/** 收集插件日志（脱敏断言用） */
+function makeCapturingLogger(lines: string[]): any {
+  const logger: any = {
+    info: (m: string) => { lines.push(String(m)); },
+    warn: (m: string) => { lines.push(String(m)); },
+    error: (m: string) => { lines.push(String(m)); },
+    debug: () => {},
+    child: () => logger,
+  };
+  return logger;
+}
+
 function setupScenario(opts: {
   coalesce?: any;
   groups?: any;
   hang?: Promise<void>;
+  /** 框架配置（合批窗口来源 = `messages.inbound.byChannel.qqbot`） */
+  frameworkCfg?: Record<string, unknown>;
+  /** 捕获插件日志（脱敏断言用；默认不接管，日志照常走框架 logger） */
+  captureLogs?: boolean;
 } = {}) {
   resetGroupMergeStateForTest();
   resetGroupBusyStateForTests();
   _resetAdaptersCache();
   installFakeGateway();
   const captured: CapturedInbound[] = [];
-  const runtime = makeFakeRuntime(captured, opts.hang);
+  const logLines: string[] = [];
+  const runtime = makeFakeRuntime(
+    captured,
+    opts.hang,
+    opts.frameworkCfg ?? makeFrameworkCfg(FRAMEWORK_MERGE_WINDOW_MS),
+  );
   return {
     account: makeAccount(opts.coalesce, opts.groups),
     runtime,
     captured,
+    logLines,
+    log: opts.captureLogs ? makeCapturingLogger(logLines) : undefined,
   };
 }
 
-function fire(scenario: { account: any; runtime: any }, mc: { msg: any; ctx: any }): Promise<boolean> {
-  return enqueueGroupInboundMessage(mc.ctx, mc.msg, scenario.account, scenario.runtime);
+function fire(scenario: { account: any; runtime: any; log?: any }, mc: { msg: any; ctx: any }): Promise<boolean> {
+  return enqueueGroupInboundMessage(mc.ctx, mc.msg, scenario.account, scenario.runtime, scenario.log);
 }
 
 // ── 1. 忙碌信号 ──
@@ -995,6 +1046,132 @@ await test('显式 flushGroupMergeQueue 可提前放行某群批次', async () =
 
   release();
   await keepAlive(pa);
+});
+
+// ── 8. 排序权威：本地到达时刻（issue #144）──
+
+group('排序权威：本地到达时刻（不是平台 timestamp，issue #144）');
+
+await test('groupMergeArrivalMs：本地到达戳优先，平台 timestamp 仅作最后回落', () => {
+  const msg = { timestamp: new Date(5_000).toISOString() } as any;
+  // 本地戳在 ⇒ 平台 timestamp 一律不看
+  assert.equal(groupMergeArrivalMs({ receivedAtMs: 1_000, msg }), 1_000);
+  // 本地戳缺失 / 非法 ⇒ 回落平台 timestamp
+  assert.equal(groupMergeArrivalMs({ msg }), 5_000);
+  assert.equal(groupMergeArrivalMs({ receivedAtMs: 0, msg }), 5_000);
+  assert.equal(groupMergeArrivalMs({ receivedAtMs: Number.NaN, msg }), 5_000);
+  // 平台 timestamp 也不可解析 ⇒ 0（沉到最前＝最旧）
+  assert.equal(groupMergeArrivalMs({ msg: { timestamp: 'not-a-date' } as any }), 0);
+});
+
+await test('平台 timestamp 乱序 → 按本地到达序合并（载体 = 本地最新到达）', async () => {
+  let release!: () => void;
+  const hang = new Promise<void>((r) => { release = r; });
+  const scenario = setupScenario({ hang });
+
+  // A：本地最早到达（1000），但平台 timestamp 最晚（9000）——设备时钟快
+  const a = makeGroupMsgAndCtx({
+    content: '问题A', senderId: 'U_A', receivedAt: 1_000, timestamp: new Date(9_000).toISOString(),
+  });
+  // B：本地中间到达（2000），平台 timestamp 最早（1000）
+  const b = makeGroupMsgAndCtx({
+    content: '问题B', senderId: 'U_B', receivedAt: 2_000, timestamp: new Date(1_000).toISOString(),
+  });
+  // C：本地最晚到达（3000），平台 timestamp 居中（5000）
+  const c = makeGroupMsgAndCtx({
+    content: '问题C', senderId: 'U_C', receivedAt: 3_000, timestamp: new Date(5_000).toISOString(),
+  });
+
+  // 触发消息：空闲 → 直发并挂起（turn 在途 ⇒ 群 busy）
+  const pa = fire(scenario, makeGroupMsgAndCtx({ content: '触发', senderId: 'U_T', mentioned: true }));
+  await sleep(30);
+  assert.equal(scenario.captured.length, 1, '触发消息应已 dispatch');
+
+  // 入队顺序 = **倒序**（中间件链并发：先到的可能后完成）⇒ 与本地到达序不同
+  await fire(scenario, c);
+  await fire(scenario, b);
+  await fire(scenario, a);
+  await sleep(20);
+  assert.equal(scenario.captured.length, 1, '攒批期间不应 dispatch');
+
+  release();
+  await keepAlive(pa);
+  await keepAlive(sleep(120));
+
+  assert.equal(scenario.captured.length, 2, `expected 2 dispatches, got ${scenario.captured.length}`);
+  const body = scenario.captured[1]!.ingest.textForAgent;
+  // 排序权威 = 本地到达序 A → B → C（按平台 timestamp 会排成 B → C → A）
+  const idxA = body.indexOf('问题A');
+  const idxB = body.indexOf('问题B');
+  const idxC = body.indexOf('问题C');
+  assert.ok(idxA >= 0 && idxB >= 0 && idxC >= 0, `批次缺成员: ${body}`);
+  assert.ok(idxA < idxB && idxB < idxC, `批次顺序应按本地到达序（A→B→C），实际: ${body}`);
+  // 载体 = 本地最新到达的那条
+  assert.equal(scenario.captured[1]!.params.raw.messageId, c.msg.messageId, '载体应为本地最新到达的消息');
+});
+
+// ── 9. 合批窗口来源：框架旋钮（issue #144）──
+
+group('合批窗口来源：框架 resolveInboundDebounceMs(cfg,\'qqbot\')（issue #144）');
+
+await test('框架未配窗口 → 窗口 0 → busy 期间也不攒批（不再硬编码 3000）', async () => {
+  let release!: () => void;
+  const hang = new Promise<void>((r) => { release = r; });
+  // 框架配置里没有 messages.inbound ⇒ resolveInboundDebounceMs 返回 0
+  const scenario = setupScenario({ hang, frameworkCfg: {} });
+
+  const pa = fire(scenario, makeGroupMsgAndCtx({ content: '问题一', senderId: 'U_A', mentioned: true }));
+  await sleep(30);
+  assert.equal(scenario.captured.length, 1, '触发消息应已 dispatch');
+
+  // busy 期间到达：窗口 0 ⇒ 不缓冲，逐条直发（与持久化路径同口径）
+  const pb = fire(scenario, makeGroupMsgAndCtx({ content: '问题二', senderId: 'U_B' }));
+  const pc = fire(scenario, makeGroupMsgAndCtx({ content: '问题三', senderId: 'U_C' }));
+  await sleep(50);
+
+  release();
+  await keepAlive(pa);
+  await keepAlive(pb);
+  await keepAlive(pc);
+  await keepAlive(sleep(80));
+
+  // 窗口 0 ⇒ 三条各自成轮（不合并）；窗口 > 0 时这里只会是 2 次 dispatch
+  assert.equal(scenario.captured.length, 3, `expected 3 dispatches, got ${scenario.captured.length}`);
+  const bodies = scenario.captured.map((c) => c.ingest.textForAgent);
+  assert.ok(bodies.some((b) => b.includes('问题二')), '缺问题二');
+  assert.ok(bodies.some((b) => b.includes('问题三')), '缺问题三');
+  assert.ok(
+    !bodies.some((b) => b.includes('[消息 1/')),
+    '窗口 0 ⇒ 不应出现合批分节头（说明仍在按硬编码窗口攒批）',
+  );
+});
+
+await test('框架配了窗口 → busy 期间攒批合并（窗口来自框架旋钮）', async () => {
+  let release!: () => void;
+  const hang = new Promise<void>((r) => { release = r; });
+  const scenario = setupScenario({
+    hang,
+    frameworkCfg: makeFrameworkCfg(50),
+  });
+
+  const pa = fire(scenario, makeGroupMsgAndCtx({ content: '问题一', senderId: 'U_A', mentioned: true }));
+  await sleep(30);
+  assert.equal(scenario.captured.length, 1, '触发消息应已 dispatch');
+
+  await fire(scenario, makeGroupMsgAndCtx({ content: '问题二', senderId: 'U_B' }));
+  await fire(scenario, makeGroupMsgAndCtx({ content: '问题三', senderId: 'U_C' }));
+  await sleep(30);
+  assert.equal(scenario.captured.length, 1, '窗口 > 0 ⇒ busy 期间应攒批');
+
+  release();
+  await keepAlive(pa);
+  await keepAlive(sleep(120));
+
+  assert.equal(scenario.captured.length, 2, `expected 2 dispatches, got ${scenario.captured.length}`);
+  const merged = scenario.captured[1]!.ingest.textForAgent;
+  assert.ok(merged.includes('[消息 1/2]'), '应出现合批分节头');
+  assert.ok(merged.includes('问题二'), '缺问题二');
+  assert.ok(merged.includes('问题三'), '缺问题三');
 });
 
 // ── 汇总 ──
