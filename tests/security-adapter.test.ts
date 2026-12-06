@@ -263,7 +263,11 @@ async function main() {
     // open ⇒ 通配随行：core 的 dm open 仍要求名单带通配符（与 custody 面同一折叠）
     assert.deepStrictEqual(policy?.allowFrom, ['*']);
     assert.strictEqual(policy?.policyPath, 'channels.qqbot.dmPolicy');
-    assert.strictEqual(policy?.allowFromPath, 'channels.qqbot.allowFrom');
+    // S1 修复：适配器不再传 allowFromPathSuffix——core 审计的 open 分支自己追加
+    // 字段名（`${allowFromPath}allowFrom`），插件再传一次会把 remediation 拼成
+    // "channels.qqbot.allowFromallowFrom" 双重后缀 ⇒ allowFromPath 是裸 base 路径。
+    // 这里锁最终拼接结果（审计文案里的路径），不是放宽。
+    assert.strictEqual(`${policy?.allowFromPath}allowFrom`, 'channels.qqbot.allowFrom');
   });
 
   await test('M1 回归锁：未配置策略（默认安装）经巡检产物上报 open + ["*"]——空白名单按 custody 面同源折叠', async () => {
@@ -337,7 +341,9 @@ async function main() {
     const cfg = makeCfg({ appId: '1', clientSecret: 's', dmPolicy: 'allowlist', allowFrom: ['X'] });
     const { policy } = await resolveDmPolicyViaFramework(cfg);
     assert.strictEqual(policy?.policyPath, 'channels.qqbot.dmPolicy');
-    assert.strictEqual(policy?.allowFromPath, 'channels.qqbot.allowFrom');
+    // S1 修复：allowFromPath 是裸 base 路径（core 审计自己追加 allowFrom 字段名，
+    // 见 B1 处注释）；锁最终拼接结果。
+    assert.strictEqual(`${policy?.allowFromPath}allowFrom`, 'channels.qqbot.allowFrom');
   });
 
   await test('命名账户：policy/allowFrom 取 accounts.<id>（不继承顶层 open），路径指向 accounts.<id>.*', async () => {
@@ -355,7 +361,9 @@ async function main() {
     assert.strictEqual(policy?.policy, 'allowlist', '命名账户自包含：不得被顶层 open 带偏');
     assert.deepStrictEqual(policy?.allowFrom, ['W1']);
     assert.strictEqual(policy?.policyPath, 'channels.qqbot.accounts.work.dmPolicy');
-    assert.strictEqual(policy?.allowFromPath, 'channels.qqbot.accounts.work.allowFrom');
+    // S1 修复：allowFromPath 是裸 base 路径（core 审计自己追加 allowFrom 字段名，
+    // 见 B1 处注释）；锁最终拼接结果。
+    assert.strictEqual(`${policy?.allowFromPath}allowFrom`, 'channels.qqbot.accounts.work.allowFrom');
     // 同一份 cfg 的顶层 default 账户自身是 open
     const top = await resolveDmPolicyViaFramework(cfg);
     assert.strictEqual(top.inspected?.accountId, 'default');
