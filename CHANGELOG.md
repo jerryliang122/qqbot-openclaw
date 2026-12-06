@@ -50,6 +50,7 @@
 
 ### 变更
 
+- **声明 `security` 适配器，core 面可读到本通道 DM 准入策略**（issue #135）：`openclaw doctor` / `status` / 审批 / 命令鉴权现在能读到与插件中间件**同源**的 DM 策略结论（policy / allowFrom / 配置路径 / 审批提示），策略计算收敛为单一纯函数 `resolveQqbotAccessPolicy`（`src/middleware/access-policy.ts`），中间件与适配器共用——不存在第二份策略解析。`resolveDirectToolPolicy` 与 `dmRouting` 刻意**不声明**（QQ 无 c2c 维度的工具策略配置面；通道返回 `dmScope` 会覆盖用户显式 `session.dmScope`）。**入站准入行为不变，无需改配置。**
 - **不再用插件 `defaults.queue.debounceMs` 覆盖 core 队列防抖默认值**（issue #137）：删除 `src/plugin-base.ts` 里的 `defaults.queue.debounceMs: 1000`，qqbot 的**会话队列防抖**回到 core 默认 **500ms**。
   - **行为变化**：此前未显式配置的用户，防抖窗口由 1000ms 变为 500ms（消息更快进入同一轮，但连续消息的合并窗口变短）。
   - **如何调优**：显式配置 `messages.queue.debounceMsByChannel.qqbot`（优先级高于插件 defaults 与 core 默认）。⚠️ **全局 `messages.queue.debounceMs` 不在框架这条链里**（`resolveQueueSettingsCore` 只读 `byChannel`）⇒ 设全局值对 qqbot 无效，必须用 `byChannel`。
