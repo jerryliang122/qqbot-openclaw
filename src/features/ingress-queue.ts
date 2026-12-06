@@ -20,8 +20,9 @@
  *   租约与 stale claim 回收由 core 负责；
  * - drain 负责 lane 串行、deferred 持有、stall watchdog、失败重试。
  *
- * ⚠️ 这些 API 在部分 loader 路径下是 `unavailable(...)` stub——**必须探测**，
- * 不可用时回落内存合批路径（见 `isIngressDurableAvailable`）。
+ * ⚠️ 这些 API 在部分 loader 路径下是 `unavailable(...)` stub（typeof 是
+ * function、调用才抛）⇒ 在 `getIngressAccount` 里按抛错形态归类为**永久**
+ * 能力缺失并回落内存合批路径（见 `isUnavailableStubError`，#151 review）。
  *
  * ## 降级与恢复（issue #144）
  *
@@ -148,6 +149,32 @@ const INIT_RETRY_FACTOR = 3;
 /** 单次退避上限（毫秒）——最坏情况下 5 分钟探测一次，不会热循环 */
 const INIT_RETRY_MAX_DELAY_MS = 5 * 60_000;
 
+/**
+ * 框架 loader 的 `unavailable(...)` stub 抛错判据（#151 review）。
+ *
+ * 证据（openclaw/dist/loader-runtime-load-*.mjs，runtime-base）：
+ * ```
+ * function unavailable(e){return()=>{throw new Error(`${e} is only available through the plugin runtime proxy.`)}}
+ * state:{ ..., openChannelIngressQueue:unavailable(`openChannelIngressQueue`),
+ *             openChannelIngressDrain:unavailable(`openChannelIngressDrain`) }
+ * ```
+ * ⇒ stub 抛的是**普通 Error、无 code**，message 恰为
+ * `openChannelIngressQueue is only available through the plugin runtime proxy.`
+ * （或 `openChannelIngressDrain ...`）。它 `typeof === 'function'`，只有真正
+ * 调用时才抛 ⇒ 静态 typeof 探测挡不住，必须按抛错形态归类。
+ *
+ * 判定刻意收窄到「两个入口名 + 固定措辞」：真正的瞬时初始化失败
+ * （SQLite busy / 文件锁 / 临时 IO）措辞完全不同、且常带 `code`
+ * （SQLITE_BUSY / EBUSY / EACCES / EIO …）⇒ 不会命中，仍走指数退避重试
+ * （issue #144 的修复不被废掉）。
+ */
+const UNAVAILABLE_STUB_MESSAGE =
+  /open(?:ChannelIngressQueue|ChannelIngressDrain) is only available through the plugin runtime proxy\./;
+
+function isUnavailableStubError(err: unknown): boolean {
+  return err instanceof Error && UNAVAILABLE_STUB_MESSAGE.test(err.message);
+}
+
 /** 入队与派发的回调（由 ingress-batcher 注入，避免模块循环依赖） */
 export interface IngressDispatchHandlers {
   /** drain 的 dispatchClaimedEvent 实现 */
@@ -206,10 +233,13 @@ export function buildIngressQueueId(accountId: string, messageId: string): strin
 }
 
 /**
- * 探测持久化入站能力是否可用。
+ * 探测持久化入站能力是否可用（静态 typeof 检查，无副作用）。
  *
- * core 的 loader 在部分路径下把 `openChannelIngressQueue` 打成
- * `unavailable(...)` stub——调用会抛。**必须探测**，不可用时回落内存合批。
+ * ⚠️ core 的 loader 在部分路径下把 `openChannelIngressQueue` 打成
+ * `unavailable(...)` stub——它 `typeof === 'function'`，**只有调用时才抛**，
+ * 本函数无法在不产生副作用的前提下区分它 ⇒ stub 会在这里返回 true。
+ * 由 `getIngressAccount` 在 `openQueue(...)` 真正调用时按抛错形态归类为
+ * 永久能力缺失（见 `isUnavailableStubError`，#151 review）。
  */
 export function isIngressDurableAvailable(runtime: PluginRuntime): boolean {
   const state = (runtime as { state?: { openChannelIngressQueue?: unknown } }).state;
@@ -281,6 +311,18 @@ export function getIngressAccount(
       onLog: (message: string) => log?.debug(`[ingress] ${redactIngressLog(message)}`),
     });
   } catch (err) {
+    // 框架 `unavailable(...)` stub：typeof 是 function、调用才抛（见
+    // isUnavailableStubError 的证据）。这是**能力缺失**（该 runtime 没走
+    // plugin runtime proxy），与「未提供该函数」同级 ⇒ 永久回落、不排重试
+    // （#151 review）；否则会被下面的退避逻辑当成瞬时错误每 ≤5 分钟无限重试。
+    if (isUnavailableStubError(err)) {
+      permanentlyUnavailableAccounts.add(accountId);
+      initRetryStates.delete(accountId);
+      log?.warn(
+        '[ingress] 持久化入站不可用（openclaw unavailable stub，非 proxy runtime）——永久回落内存合批路径',
+      );
+      return null;
+    }
     // 初始化失败可能是**瞬时**的（SQLite busy / 文件锁 / 临时 IO 错误）
     // ⇒ 不永久拉黑：记一次失败、按指数退避安排下次重试（issue #144）。
     // 退避窗口内后续消息直接走内存回落（不探测 ⇒ 不刷屏、不热循环）。

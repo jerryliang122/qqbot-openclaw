@@ -124,8 +124,13 @@ let loadPromise: Promise<void> | null = null;
  * **在途的旧加载结果作废**（否则它会用旧文件内容覆盖掉新记录）。
  */
 let loadGeneration = 0;
-/** 加载完成前到达的记录（先攒着，加载完再合并进内存表） */
-const pendingRecords = new Map<string, Omit<KnownUser, "firstInteractionAt">>();
+/**
+ * 加载完成前到达的记录（先攒着，加载完再合并进内存表）。
+ * 存的是**已合并的完整 KnownUser**（带 firstInteractionAt）：同一用户在首次
+ * 加载完成前可能连发多条消息，必须按 key 合并而非替换，才能把「最早交互时刻」
+ * 带进 installLoaded（#151 review）。
+ */
+const pendingRecords = new Map<string, KnownUser>();
 /** 是否有未落盘的变更 */
 let dirty = false;
 /** 落盘连续失败次数（成功清零；达到 FLUSH_MAX_ATTEMPTS 暂停自动重试） */
@@ -143,19 +148,31 @@ function getUserKey(type: string, openid: string, accountId: string): string {
 }
 
 /**
- * 把一条记录并进内存表（保持「首次交互时刻 + 最近昵称」的既有语义）
+ * 一条入站增量：热路径原始记录不带 firstInteractionAt；pending 合并后的
+ * 记录会带上（保留最早交互时刻），applyRecord 据此对齐首次交互语义。
+ */
+type KnownUserDelta = Omit<KnownUser, "firstInteractionAt"> & { firstInteractionAt?: number };
+
+/**
+ * 把一条记录并进内存表（保持「首次交互时刻 + 最近昵称」的既有语义）。
+ *
+ * 同款口径也用于 pendingRecords 的按 key 合并（#151 review）：
+ * - `firstInteractionAt`：目标表已有则沿用，否则用记录自带的（pending 合并后
+ *   保留的最早时刻），再否则用本次时刻 ⇒ **最早**；
+ * - `nickname`：本次非空值优先，否则沿用已有非空昵称 ⇒ **任一非空**；
+ * - `lastInteractionAt`：取已有 / 本次的较大值 ⇒ **最新**（TTL 与淘汰依据）。
  */
 function applyRecord(
   users: Map<string, KnownUser>,
   key: string,
-  user: Omit<KnownUser, "firstInteractionAt">,
+  user: KnownUserDelta,
 ): void {
   const existing = users.get(key);
   const now = user.lastInteractionAt || Date.now();
   users.set(key, {
     ...user,
-    lastInteractionAt: now,
-    firstInteractionAt: existing?.firstInteractionAt ?? now,
+    lastInteractionAt: Math.max(existing?.lastInteractionAt ?? 0, now),
+    firstInteractionAt: existing?.firstInteractionAt ?? user.firstInteractionAt ?? now,
     // 更新昵称（如果有新的）
     nickname: user.nickname || existing?.nickname,
   });
@@ -206,6 +223,10 @@ function parseKnownUsers(raw: string, now = Date.now()): Map<string, KnownUser> 
 function installLoaded(users: Map<string, KnownUser>): Map<string, KnownUser> {
   for (const [key, user] of pendingRecords) applyRecord(users, key, user);
   pendingRecords.clear();
+  // 安装即裁剪（TTL + 条数上限）：parseKnownUsers 只过滤文件内容的 TTL，
+  // 内存缓存的老化与条数上限此前只在 flushKnownUsers 里做 ⇒ 过期/超量用户
+  // 在只读查询与广播里仍可见（#151 review）。纯内存操作，不涉及同步 IO。
+  pruneUsers(users);
   knownUsersCache = users;
   knownUsersLoaded = true;
   return users;
@@ -270,12 +291,19 @@ function readKnownUsersSyncBestEffort(): Map<string, KnownUser> | null {
  * 入站热路径不经过这里 ⇒ 记账不会同步读盘。
  */
 function ensureLoadedSync(): Map<string, KnownUser> {
-  if (knownUsersLoaded && knownUsersCache) return knownUsersCache;
+  // 只读查询面在把 users 交给调用方前一律裁剪（TTL + 条数上限，#151 review）：
+  // 缓存可能在 installLoaded 之后被 recordKnownUser 追加到超上限，或长时间运行后
+  // 条目老化；只读路径不是入站热路径，裁剪是纯内存操作、不引入同步 IO。
+  if (knownUsersLoaded && knownUsersCache) {
+    pruneUsers(knownUsersCache);
+    return knownUsersCache;
+  }
   // 异步加载正在进行 ⇒ 不抢共享状态（避免把刚并入的增量覆盖掉）
   if (loadPromise) {
     // 只读出尽力而为的临时视图（不装表）：无论读成功与否都不动共享状态
     const users = readKnownUsersSyncBestEffort() ?? new Map<string, KnownUser>();
     for (const [key, user] of pendingRecords) applyRecord(users, key, user);
+    pruneUsers(users);
     return users;
   }
   const loaded = readKnownUsersSyncBestEffort();
@@ -284,9 +312,10 @@ function ensureLoadedSync(): Map<string, KnownUser> {
     // 退化为只看 pending 增量的临时视图，不标记已加载 ⇒ flush 保持阻塞，下次查询重试。
     const view = new Map<string, KnownUser>();
     for (const [key, user] of pendingRecords) applyRecord(view, key, user);
+    pruneUsers(view);
     return view;
   }
-  return installLoaded(loaded);
+  return installLoaded(loaded); // installLoaded 内部已裁剪
 }
 
 /**
@@ -368,8 +397,11 @@ export function recordKnownUser(user: Omit<KnownUser, "firstInteractionAt">): vo
   flushFailures = 0;
 
   if (!knownUsersLoaded) {
-    // 首次加载未完成 ⇒ 先攒着，等加载完再合并（否则会覆盖掉文件里的旧记录）
-    pendingRecords.set(key, user);
+    // 首次加载未完成 ⇒ 按 key **合并**（不能 set 替换，#151 review）：同一用户
+    // 在加载完成前连发多条消息时，替换只会留下最后一条 ⇒ 首次交互时刻变成较晚
+    // 时刻、早期的非空昵称丢失。复用 applyRecord 的同款口径：firstInteractionAt
+    // 取最早、nickname 沿用任一非空值、lastInteractionAt 取最新。
+    applyRecord(pendingRecords, key, user);
     void ensureLoadedAsync();
     scheduleFlush();
     log.info(`Recorded user: ${user.accountId}:${user.type}:${shortId(user.openid)}`);
