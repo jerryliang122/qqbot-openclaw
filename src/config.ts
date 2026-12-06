@@ -817,8 +817,9 @@ export function resolveQQBotInlineButtonsScope(
  * **与目标 scope 一致**的前缀，避免跨 scope 误配。
  *
  * 注：这是**功能开关**的白名单，不是准入闸门——准入白名单
- * （access-control 里的 `allowFrom` / `groupAllowFrom` 精确匹配）口径
- * 故意不同，且不在本次改动范围。
+ * （access-control 里的 `allowFrom` / `groupAllowFrom`）走 `utils/allow-from.ts`
+ * 的归一化事实源（与 core `formatAllowFrom` 钩子同向、大写折叠，#134）；
+ * 本函数是**小写向**的功能开关口径，两者刻意不同、且不在本次改动范围。
  */
 function normalizeInlineButtonsAllowKey(raw: string, scope: 'c2c' | 'group'): string {
   const value = raw.trim();
