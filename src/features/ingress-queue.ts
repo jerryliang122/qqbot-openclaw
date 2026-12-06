@@ -23,6 +23,16 @@
  * ⚠️ 这些 API 在部分 loader 路径下是 `unavailable(...)` stub——**必须探测**，
  * 不可用时回落内存合批路径（见 `isIngressDurableAvailable`）。
  *
+ * ## 降级与恢复（issue #144）
+ *
+ * 「不可用」分两类，**语义不同**：
+ * - **能力缺失**（框架未提供队列 API）⇒ 永久不可用，重试无意义；
+ * - **本次初始化失败**（SQLite busy / 文件锁 / 临时 IO 错误）⇒ **可重试**：
+ *   记一次失败并按指数退避（1s → 3s → 9s → …，上限 5 分钟）安排下次探测，
+ *   退避窗口内的消息直接走内存回落（不探测 ⇒ 不热循环、不刷屏），
+ *   探测成功即清零失败计数并打一条「已恢复」INFO。
+ * ⇒ 一次偶发的 SQLite 异常**不再**导致该账号永久降级。
+ *
  * @see features/ingress-payload.ts 载荷编解码与 ctx 重建
  * @see features/ingress-batcher.ts 组批、幂等与派发
  */
@@ -113,8 +123,30 @@ export interface IngressAccountHandle {
 /** accountId → 句柄 */
 const handles = new Map<string, IngressAccountHandle>();
 
-/** 已判定不可用（不再重复探测，避免每次入队都走 stub） */
-const unavailableAccounts = new Set<string>();
+/**
+ * **永久**不可用（框架未提供队列 API）——重试无意义，进程期内不再探测。
+ *
+ * ⚠️ 与「本次初始化失败」严格区分（issue #144）：后者可能只是瞬时的
+ * （SQLite busy / 文件锁 / 临时 IO 错误），**不得**永久拉黑。
+ */
+const permanentlyUnavailableAccounts = new Set<string>();
+
+/** 瞬时初始化失败的退避状态（accountId → 连续失败次数 + 下次可重试时刻） */
+interface InitRetryState {
+  /** 连续失败次数（成功即清零） */
+  failures: number;
+  /** 下次允许探测的时刻（epoch ms）——之前一律短路，不重复探测 */
+  nextAttemptAt: number;
+}
+
+const initRetryStates = new Map<string, InitRetryState>();
+
+/** 退避基数（毫秒）——首次重试的等待 */
+const INIT_RETRY_BASE_MS = 1_000;
+/** 退避倍数（每次失败 ×3） */
+const INIT_RETRY_FACTOR = 3;
+/** 单次退避上限（毫秒）——最坏情况下 5 分钟探测一次，不会热循环 */
+const INIT_RETRY_MAX_DELAY_MS = 5 * 60_000;
 
 /** 入队与派发的回调（由 ingress-batcher 注入，避免模块循环依赖） */
 export interface IngressDispatchHandlers {
@@ -199,7 +231,11 @@ export function getIngressAccount(
 ): IngressAccountHandle | null {
   const existing = handles.get(accountId);
   if (existing) return existing;
-  if (unavailableAccounts.has(accountId)) return null;
+  if (permanentlyUnavailableAccounts.has(accountId)) return null;
+
+  // 退避窗口内：不探测（否则每条入站消息都会重试 ⇒ 热循环 + 刷屏）。
+  const retryState = initRetryStates.get(accountId);
+  if (retryState && Date.now() < retryState.nextAttemptAt) return null;
 
   const state = (runtime as { state?: Record<string, unknown> }).state;
   const openQueue = state?.openChannelIngressQueue as
@@ -209,9 +245,10 @@ export function getIngressAccount(
     | ((options: Record<string, unknown>) => ChannelIngressDrain)
     | undefined;
   if (typeof openQueue !== 'function' || typeof openDrain !== 'function') {
-    unavailableAccounts.add(accountId);
+    // 能力缺失 ⇒ **永久**不可用（重试无意义），只打一次 WARN
+    permanentlyUnavailableAccounts.add(accountId);
     log?.warn(
-      '[ingress] 持久化入站不可用（openclaw 未提供 openChannelIngressQueue/openChannelIngressDrain）——回落内存合批路径',
+      '[ingress] 持久化入站不可用（openclaw 未提供 openChannelIngressQueue/openChannelIngressDrain）——永久回落内存合批路径',
     );
     return null;
   }
@@ -244,12 +281,24 @@ export function getIngressAccount(
       onLog: (message: string) => log?.debug(`[ingress] ${redactIngressLog(message)}`),
     });
   } catch (err) {
-    unavailableAccounts.add(accountId);
+    // 初始化失败可能是**瞬时**的（SQLite busy / 文件锁 / 临时 IO 错误）
+    // ⇒ 不永久拉黑：记一次失败、按指数退避安排下次重试（issue #144）。
+    // 退避窗口内后续消息直接走内存回落（不探测 ⇒ 不刷屏、不热循环）。
+    const failures = (retryState?.failures ?? 0) + 1;
+    const delay = Math.min(
+      INIT_RETRY_BASE_MS * INIT_RETRY_FACTOR ** (failures - 1),
+      INIT_RETRY_MAX_DELAY_MS,
+    );
+    initRetryStates.set(accountId, { failures, nextAttemptAt: Date.now() + delay });
     log?.warn(
-      `[ingress] 持久化入站初始化失败，已回落内存合批路径：${err instanceof Error ? err.message : String(err)}`,
+      `[ingress] 持久化入站初始化失败（可重试，${delay}ms 后重试，本次回落内存合批路径）：${err instanceof Error ? err.message : String(err)}`,
     );
     return null;
   }
+
+  // 初始化成功 ⇒ 清零失败计数（恢复信号）
+  const recovered = (retryState?.failures ?? 0) > 0;
+  initRetryStates.delete(accountId);
 
   let wakeResolve: (() => void) | null = null;
   let stopped = false;
@@ -322,6 +371,10 @@ export function getIngressAccount(
   })();
 
   log?.info(`[ingress] 持久化入站已就绪 account=${accountId}`);
+  if (recovered) {
+    // 恢复信号：此前初始化失败过（已回落内存合批），此刻重新探测成功
+    log?.info(`[ingress] 持久化入站已恢复（此前初始化失败，已回到持久化路径）account=${accountId}`);
+  }
   return handle;
 }
 
@@ -452,13 +505,15 @@ export async function disposeIngressQueues(): Promise<void> {
     }
   }
   handles.clear();
-  unavailableAccounts.clear();
+  permanentlyUnavailableAccounts.clear();
+  initRetryStates.clear();
 }
 
 /** 测试用：清空句柄注册表 */
 export function resetIngressStateForTest(): void {
   for (const handle of handles.values()) handle.stop();
   handles.clear();
-  unavailableAccounts.clear();
+  permanentlyUnavailableAccounts.clear();
+  initRetryStates.clear();
   handlers = null;
 }
