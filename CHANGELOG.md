@@ -32,6 +32,7 @@
 
 ### 修复
 
+- **c2c 私聊防抖合并改用本地到达戳排序**（issue #156）：QQ 平台 `timestamp` 是**客户端发送时间**，设备时钟不一致 ⇒ 窗口内合并正文的 `[消息 i/N]` 分节顺序可能错乱、被动回复锚点（载体 `messageId`）可能挂到并非最后到达的消息上（与 #144 群路径同款缺陷）。排序权威改为**本地到达时刻**——优先 SDK `ctx.receivedAt`、缺失回落构造时刻、平台 timestamp 仅最后回落；到达戳在构造 item 时**同步捕获**（任何 await 之前），与群路径共用同一实现（新增无环共享模块 `src/features/arrival-stamp.ts`，`group-merge.ts` 保留 `groupMergeArrivalMs` 导出名）。单条 flush、防抖窗口解析、旁路判定、admission/completion 解耦零行为变化；`inbound-debounce` 的合并 INFO 日志按 `shortId()` 脱敏。**无需改配置。**
 - **账号解析热路径不再同步读盘**（issue #140）：`resolveQQBotAccount` / `resolveDefaultQQBotAccountId` / `inspectQQBotAccount` 全部改为纯内存判定，新增 `tests/hotpath-no-disk-io.test.ts` 锁定「零同步 FS 调用」。
 - **proactive 已知用户记账不再每条消息同步全量写盘**（issue #133）：`recordKnownUser` 只更新内存表并攒增量，落盘改为 5s 去抖（leading-edge，不重排）+ 异步原子写（tmp + rename）；新增条数上限 5000（按 `lastInteractionAt` 淘汰最旧）与 30 天 TTL；修复「在途加载覆盖新记录」的竞态（加载代次守卫）；该文件的 `Recorded user:` 等 INFO 日志改走 `shortId()`（issue #131 的站点）。运维脚本契约（文件路径与 `KnownUser[]` 形状）不变，仅 JSON 改为紧凑格式。
 - **持久化入站队列不再「一次初始化失败即永久降级」**（issue #144）：区分「框架未提供队列 API」（永久不可用）与「本次初始化失败」（瞬时）——后者按指数退避（1s → 3s → 9s …，上限 5 分钟）重试，退避窗口内不探测（不热循环、不刷屏），探测成功即清零并打「已恢复」日志。**内存回落路径的排序与合批窗口来源由另一 PR 修正**（`group-merge.ts`）。
