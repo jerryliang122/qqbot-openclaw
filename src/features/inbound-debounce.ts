@@ -420,8 +420,10 @@ function getOrCreateDebouncer(item: C2CInboundDebounceItem, initialDebounceMs: n
             return;
           }
           const last = items[items.length - 1]!;
+          // anchorMsgId 刻意不截短：messageId 是被动回复锚点、非 openid 语境
+          // 标识符，排障时要与平台侧 msg_id 完整关联（与 group-merge 同口径）
           dlog?.info(
-            `[inbound-debounce] merged ${items.length} c2c messages sender=${shortId(last.msg.senderId)} anchorMsgId=${shortId(last.msg.messageId)}`,
+            `[inbound-debounce] merged ${items.length} c2c messages sender=${shortId(last.msg.senderId)} anchorMsgId=${last.msg.messageId}`,
           );
           await dispatchItem({ ...last, ctx: buildMergedCarrier(items) }, { onTurnSubmitted: admit });
         } finally {

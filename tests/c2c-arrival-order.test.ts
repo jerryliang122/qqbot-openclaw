@@ -13,8 +13,11 @@
  * 覆盖：
  * 1. 核心场景（改前失败 / 改后通过）：平台 timestamp 与本地到达序相反 ⇒
  *    合并顺序与载体锚点按本地到达序；
- * 2. 捕获时机：捕获在同步段——入队顺序与到达序相反时仍按 `ctx.receivedAt`
- *    排序（晚捕获会让稳定排序退回「恢复顺序」）；
+ * 2. 按 `ctx.receivedAt` 排序：入队顺序与到达序相反时仍按 `ctx.receivedAt`
+ *    排（集成层）；**捕获时机**（同步段、任何 await 之前）集成层测不出
+ *    ——ctx 上是固定值，捕获早晚不影响结果——由源码级切片断言锁定
+ *    （文本拦截分支之后 → `receivedAtMs: captureLocalArrivalMs(ctx)` 之间
+ *    不得出现 `await `；PR #155 群路径「注册前 await」的同款回归）；
  * 3. 回落：本地戳缺失/非法 ⇒ 平台 timestamp（单元）；`ctx.receivedAt` 缺失
  *    ⇒ 构造时刻兜底（集成，平台 timestamp 不参与排序）；
  * 4. 单条 flush 行为零变化（无分节头、锚点 = 自身、非法 timestamp 不炸）；
@@ -153,9 +156,6 @@ function makeAccount(): any {
   };
 }
 
-/** 短窗口控制用例时长（滑动窗口，框架硬上限 debounceMs × 5 不受影响） */
-const W = 150;
-
 /** 每个集成用例独立 runtime / 防抖器 */
 function setupScenario() {
   resetC2CInboundDebouncersForTest();
@@ -237,11 +237,13 @@ await test('平台 timestamp 乱序 → 合并顺序与载体锚点按本地到�
   assert.equal(params.raw.messageId, b.msg.messageId, '载体锚点应为本地最新到达的消息');
 });
 
-await test('到达戳捕获在同步段：入队顺序与到达序相反时仍按 ctx.receivedAt 排序', async () => {
+await test('排序键取 ctx.receivedAt：入队顺序与到达序相反时仍按 receivedAt 排（与入队序无关）', async () => {
   const scenario = setupScenario();
-  // X 先入队但本地后到达；Y 后入队但本地先到达。
-  // 若捕获晚于任何 await（enqueue resolve = flush 时），两条戳几乎相等 ⇒
-  // 稳定排序保持 X 在前 ⇒ 本断言失败。正确实现捕获在构造时 ⇒ Y 在前。
+  // X 先入队但 receivedAt 晚；Y 后入队但 receivedAt 早。
+  // 本用例验证的是**排序键 = item 上的 receivedAtMs（源自 ctx.receivedAt）**
+  // 而非入队序。⚠️ 它**测不出捕获时机**——ctx 上的 receivedAt 是固定值，
+  // 捕获挪到 await 之后结果不变；捕获必须在同步段一事由下方源码级
+  // 切片断言锁定。
   const x = makeMsg({ content: '晚到达', receivedAt: Date.now() + 2000 });
   const y = makeMsg({ content: '先到达', receivedAt: Date.now() + 1000 });
 
@@ -254,7 +256,7 @@ await test('到达戳捕获在同步段：入队顺序与到达序相反时仍�
   const body = scenario.captured[0]!.ingest.textForAgent as string;
   assert.ok(
     body.indexOf('[消息 1/2]\n先到达') < body.indexOf('[消息 2/2]\n晚到达'),
-    `应按捕获到的本地到达序（先到达在前），实际: ${body}`,
+    `应按 receivedAt 序（先到达在前），实际: ${body}`,
   );
   assert.equal(scenario.captured[0]!.params.raw.messageId, x.msg.messageId, '载体 = 本地最新到达（x）');
 });
@@ -366,6 +368,51 @@ await test('源码级：两条路径都委托共享模块，不再各持一份�
   assert.ok(
     !/from\s+['"].*ingress-(queue|batcher|payload)['"]/.test(debounceSrc),
     'inbound-debounce 不得引用 ingress 模块',
+  );
+});
+
+/**
+ * 取「文本作答拦截分支之后」→ `receivedAtMs: captureLocalArrivalMs(ctx)` 之间的
+ * 源码片段，即**会走到防抖注册的同步段里、到达戳捕获之前**的全部代码。
+ *
+ * 切片手法同 `tests/ingress-boundary.test.ts` 的 `sliceC2CBranch`：起点 /
+ * 终点各取 indexOf 并断言起止顺序——不依赖行号，行号漂移不失效；任一锚点
+ * 找不到时立即红（而不是切出空片段后静默通过）。
+ *
+ * ⚠️ 起点刻意**不是**函数签名：函数开头有多题 ask_user 的文本作答拦截分支
+ * （`await textCapture(); return true;`），它在构造 item 之前就 return，那条
+ * 消息根本不进防抖器，不构成「注册前 await」的排序回归——把它圈进切片会
+ * 让断言在正确实现上误红。真正要锁的是「走到注册的路径上零 await」。
+ */
+function sliceSyncSegmentBeforeCapture(src: string): string {
+  const fnStart = src.indexOf('export async function enqueueC2CInboundMessage');
+  assert.ok(fnStart > 0, '未找到 enqueueC2CInboundMessage 函数起点');
+  const start = src.indexOf('const cfg = (getAdapters(runtime)', fnStart);
+  assert.ok(start > fnStart, '未找到同步段起点（getAdapters 取 cfg 处，或它出现在函数之前）');
+  const end = src.indexOf('receivedAtMs: captureLocalArrivalMs(ctx)', start);
+  assert.ok(end > start, '未找到到达戳捕获行（或它出现在同步段起点之前）');
+  return src.slice(start, end);
+}
+
+await test('源码级：到达戳捕获在同步段——构造 item 前的同步路径零 await', () => {
+  const segment = sliceSyncSegmentBeforeCapture(readSrc('src/features/inbound-debounce.ts'));
+  // PR #155 群路径的同款教训：注册前多一个 await，并发入队就按「恢复顺序」
+  // 而非「到达时刻」打戳 ⇒ 排序错。集成层测不出（ctx.receivedAt 是固定值，
+  // 捕获早晚结果相同），只能源码级锁定。
+  //
+  // 只审代码、不审注释：该段恰好有解释「任何 await 之前」的行注释，字面
+  // 检测会对正确实现误红。切片是纯语句区（无块注释/字符串含 await），
+  // 剥掉 `//` 行注释即可。
+  const code = segment
+    .split('\n')
+    .map((line) => line.replace(/\/\/.*$/, ''))
+    .join('\n');
+  const awaitIdx = code.indexOf('await ');
+  assert.equal(
+    awaitIdx,
+    -1,
+    '到达戳捕获之前不得出现 await（捕获必须同步完成）：\n'
+      + `  偏移 ${awaitIdx} 处：${JSON.stringify(code.slice(Math.max(0, awaitIdx - 40), awaitIdx + 60))}`,
   );
 });
 
