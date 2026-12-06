@@ -77,9 +77,9 @@ export async function handleMessage(
       );
       const current = getGroupModeFacts(account.accountId, msg.replyTarget.targetId);
       if (modeChange) {
-        hlog.info(`[group-mode] push mode changed to ${modeChange} for group=${msg.replyTarget.targetId}`);
+        hlog.info(`[group-mode] push mode changed to ${modeChange} for group=${shortId(msg.replyTarget.targetId)}`);
       } else if (!seenBefore && current) {
-        hlog.info(`[group-mode] first observation mode=${current.mode} group=${msg.replyTarget.targetId}`);
+        hlog.info(`[group-mode] first observation mode=${current.mode} group=${shortId(msg.replyTarget.targetId)}`);
       }
     }
 
@@ -329,7 +329,7 @@ async function handleConfigQuery(
       : undefined;
     const mentionPatterns = resolveMentionPatterns(cfg, agentId);
     const clawCfg = buildClawCfg(requireMention, mentionPatterns, resolveGroupPolicy(cfg, account.accountId));
-    log.info(`interaction query: group=${groupOpenid} requireMention=${requireMention}`);
+    log.info(`interaction query: group=${shortId(groupOpenid)} requireMention=${requireMention}`);
     await ack(event.id, 0, { claw_cfg: clawCfg });
   } catch (err) {
     log.warn(`interaction query failed: ${(err as Error)?.message ?? err}, ack without data`);
@@ -354,7 +354,7 @@ async function handleConfigUpdate(
   if (update?.require_mention !== undefined && groupOpenid) {
     try {
       await setGroupRequireMention(runtime, account.accountId, groupOpenid, update.require_mention === 'mention');
-      log.info(`interaction: group=${groupOpenid} requireMention=${update.require_mention}`);
+      log.info(`interaction: group=${shortId(groupOpenid)} requireMention=${update.require_mention}`);
     } catch (err) {
       log.error(`interaction update failed: ${err}`);
     }

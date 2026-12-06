@@ -8,6 +8,7 @@
  * 不会并发调用 deliver，无需 flushBeforeMedia。
  */
 import type { DeliverDebounceConfig } from '../types.js';
+import { shortTarget } from '../utils/redaction.js';
 
 const DEFAULT_WINDOW_MS = 1500;
 const DEFAULT_MAX_WAIT_MS = 8000;
@@ -90,7 +91,9 @@ export class DeliverDebouncer {
    */
   private scheduledFlush(targetId: string): void {
     void this.doFlush(targetId).catch((err: unknown) => {
-      this.log?.warn?.(`[debounce] timer flush failed target=${targetId}: ${err instanceof Error ? err.message : String(err)}`);
+      // targetId 形如 `qqbot:c2c:<openid>`（复合串，含完整 openid）⇒ 走
+      // shortTarget 保留 scope 段、只截短 id 段（utils/redaction.ts 事实源）。
+      this.log?.warn?.(`[debounce] timer flush failed target=${shortTarget(targetId)}: ${err instanceof Error ? err.message : String(err)}`);
     });
   }
 

@@ -30,6 +30,7 @@ import { dynamicAccessControl } from '../middleware/access-control.js';
 import { inboundGuard } from '../middleware/inbound-guard.js';
 import { c2cTypingIndicator } from '../middleware/typing.js';
 import { stripMentionText, matchesNamePattern } from '../utils/mention.js';
+import { shortId } from '../utils/redaction.js';
 
 export interface MiddlewareSetupOptions {
   /** 获取 runtime */
@@ -151,7 +152,7 @@ export function setupMiddlewares(bot: QQBot, account: ResolvedQQBotAccount, opts
         global: rl.global ?? { max: 300, windowMs: 60_000 },
         onLimit: (ctx, tier) => {
           ctx.log.info?.(
-            `[rate-limit] dropped (${tier}) sender=${(ctx.message as any).senderId ?? '-'} group=${(ctx.message as any).groupOpenid ?? '-'}`,
+            `[rate-limit] dropped (${tier}) sender=${shortId((ctx.message as any).senderId)} group=${shortId((ctx.message as any).groupOpenid)}`,
           );
         },
       }));
