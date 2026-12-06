@@ -102,7 +102,9 @@ jobs:
       - name: Install openclaw latest stable (no-save)
         run: |
           npm install --no-fund --no-audit --no-save "openclaw@$OPENCLAW_LATEST"
-          installed="$(node -p "require('openclaw/package.json').version")"
+          # openclaw 的 exports 不暴露 ./package.json 子路径，禁止 require 读版本；
+          # 与 tests/sdk-surface.test.ts 同法：直接读 node_modules 里的文件。
+          installed="$(node -p "JSON.parse(require('fs').readFileSync('node_modules/openclaw/package.json','utf8')).version")"
           echo "installed openclaw = $installed"
           if [ "$installed" != "$OPENCLAW_LATEST" ]; then
             echo "::error::installed openclaw@$installed != expected latest stable @$OPENCLAW_LATEST"
