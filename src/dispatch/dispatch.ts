@@ -815,9 +815,9 @@ export async function dispatchToOpenClaw(
         // （TTL 过期 / 平台判死）时自动降级为主动发送一次。
         // 登记单问题 pending（**紧贴发送前**，避免用户秒点时查无此单；
         // 放这里而不是更早，是为了让「取消 / flush 异常」两条早退路径
-        // 不留下幽灵 pending）：供 c2c 防抖旁路与 secret-capture 旁路识别
-        // 「本条文本很可能是作答」，避免答案被防抖合并改写、或被当成
-        // 密钥值吞掉。仅 c2c 登记（群合批旁路本 PR 不动）。
+        // 不留下幽灵 pending）：供 c2c 防抖旁路识别
+        // 「本条文本很可能是作答」，避免答案被防抖合并改写。仅 c2c 登记
+        // （群合批旁路本 PR 不动）。
         if (envelope.chatScope !== 'group') {
           registerPendingSingleQuestion(
             account.accountId,

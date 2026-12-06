@@ -8,16 +8,6 @@
   "extensions": [
     "./preload.cjs"
   ],
-  "skills": [
-    "skills/qqbot-channel"
-  ],
-  "contracts": {
-    "tools": [
-      "qqbot_platform_api",
-      "qqbot_remind",
-      "qqbot_secret_input"
-    ]
-  },
   "capabilities": {
     "proactiveMessaging": true,
     "cronJobs": true
@@ -141,7 +131,7 @@
                 },
                 "name": {
                   "type": "string",
-                  "description": "群名称（用于 /bot-group-info 展示）"
+                  "description": "群名称（注入 agent 上下文的「当前群: <name>」提示）"
                 },
                 "prompt": {
                   "type": "string",
@@ -426,17 +416,6 @@
               }
             }
           },
-          "commands": {
-            "type": "object",
-            "additionalProperties": false,
-            "description": "指令面板配置（openclaw 原生指令 → QQ Bot 指令面板自动注册）",
-            "properties": {
-              "native": {
-                "type": "boolean",
-                "description": "是否自动注册原生指令到指令面板（默认 true）"
-              }
-            }
-          },
           "streaming": {
             "type": "object",
             "additionalProperties": false,
@@ -649,7 +628,7 @@
                       },
                       "name": {
                         "type": "string",
-                        "description": "群名称（用于 /bot-group-info 展示）"
+                        "description": "群名称（注入 agent 上下文的「当前群: <name>」提示）"
                       },
                       "prompt": {
                         "type": "string",
@@ -912,17 +891,6 @@
                     }
                   }
                 },
-                "commands": {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "description": "指令面板配置（openclaw 原生指令 → QQ Bot 指令面板自动注册）",
-                  "properties": {
-                    "native": {
-                      "type": "boolean",
-                      "description": "是否自动注册原生指令到指令面板（默认 true）"
-                    }
-                  }
-                },
                 "streaming": {
                   "type": "object",
                   "additionalProperties": false,
@@ -1092,10 +1060,6 @@
         "inboundDebounce": {
           "label": "私聊入站防抖",
           "help": "仅 C2C 生效。QQ 私聊的文件与文字是两条独立消息，防抖把连续消息合并成一次 dispatch。debounceMs 钳制范围 [0, 60000]。"
-        },
-        "commands.native": {
-          "label": "自动同步原生指令到指令面板",
-          "help": "默认 true。把 openclaw 原生指令注册到 QQ Bot 指令面板；点击后指令文本填入输入框，以普通文本走斜杠指令路由。"
         },
         "urlDirectUpload": {
           "label": "公网 URL 直传",

@@ -18,11 +18,9 @@ import {
   quoteRef,
   historyBuffer,
   envelopeFormatter,
-  slashCommand,
   errorHandler,
 } from '@tencent-connect/qqbot-nodejs';
 import type { ResolvedQQBotAccount } from '../types.js';
-import { buildCommandList } from '../commands/index.js';
 import { attachmentProcessor } from '../middleware/attachment.js';
 import { assembleBody } from '../dispatch/body-assembler.js';
 import { getPersistedRefIndexStore, isQuoteOfBotMessage } from '../features/ref-index-store.js';
@@ -30,7 +28,6 @@ import { createPolicyInjector } from '../middleware/policy-injector.js';
 import { getHistoryStore, historyGroupKey } from '../features/history-store.js';
 import { dynamicAccessControl } from '../middleware/access-control.js';
 import { inboundGuard } from '../middleware/inbound-guard.js';
-import { secretCapture } from '../middleware/secret-capture.js';
 import { c2cTypingIndicator } from '../middleware/typing.js';
 import { stripMentionText, matchesNamePattern } from '../utils/mention.js';
 
@@ -161,18 +158,7 @@ export function setupMiddlewares(bot: QQBot, account: ResolvedQQBotAccount, opts
     }
   }
 
-  // 9. 斜杠命令（命令匹配后直接 reply + stop）
-  //    依赖：ctx.state.policy（policyInjector, #3）、ctx.message.*（原始消息）
-  const slash = slashCommand({ commands: buildCommandList(account, { getRuntime: opts.getRuntime }) });
-  bot.use(slash.middleware);
-
-  // 9.5 密钥捕获 — pending 密钥输入时拦截该 c2c 用户的下一条文本消息，
-  //     就地执行 openclaw secrets store set 并直接回执，消息不进框架
-  //     （密钥绝不进入 AI 转录）。放在斜杠命令之后：/bot-* 优先可用；
-  //     拦截后不再触发 typing / envelope；多问题 ask_user 答案消息红线放行
-  bot.use(secretCapture({ accountId: account.accountId }));
-
-  // 10. 群聊消息合并在**插件侧**完成（features/group-merge.ts）：该群 agent
+  // 9. 群聊消息合并在**插件侧**完成（features/group-merge.ts）：该群 agent
   //     正在工作时到达的消息（含不同发言人）攒成一批，turn 结束后一次性
   //     发给框架。框架的 collect 队列按 senderId 分组、遇首个不同键即断，
   //     跨发言人合并不了，故插件侧自建。框架队列仅作兜底（dispatch 侧按
@@ -180,7 +166,7 @@ export function setupMiddlewares(bot: QQBot, account: ResolvedQQBotAccount, opts
   //     忙碌信号由插件自建（features/group-session-busy.ts：dispatch 的
   //     promise 覆盖整个 turn）。中间件链本身不做 busy-buffering。
 
-  // 11. C2C 输入状态指示器（反应式配额：typing 不占回复额度，仅做锚点
+  // 10. C2C 输入状态指示器（反应式配额：typing 不占回复额度，仅做锚点
   //     存活探测——**锚点过期/判死 ⇒ 本轮停发**，绝不降级为不带 msg_id
   //     的主动形态（主动额度留给正文与前置消息）；续期间隔默认 20s 且
   //     不低于 20s，详见 src/middleware/typing.ts）
@@ -192,15 +178,15 @@ export function setupMiddlewares(bot: QQBot, account: ResolvedQQBotAccount, opts
     }));
   }
 
-  // 12. 引用消息解析（默认优先 msg_elements 获取文件名等丰富信息）
+  // 11. 引用消息解析（默认优先 msg_elements 获取文件名等丰富信息）
   bot.use(quoteRef({
     store: getPersistedRefIndexStore(account.accountId),
   }));
 
-  // 13. 附件处理（语音 STT 转录 + 图片/文件下载）
+  // 12. 附件处理（语音 STT 转录 + 图片/文件下载）
   bot.use(attachmentProcessor({ getRuntime: opts.getRuntime }));
 
-  // 14. 上下文组装（构建框架规约的 body）
+  // 13. 上下文组装（构建框架规约的 body）
   bot.use(envelopeFormatter({
     format: (ctx) => {
       const assembled = assembleBody(ctx, ctx.message as never, account, opts.getRuntime);

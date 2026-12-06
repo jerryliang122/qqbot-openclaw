@@ -1,15 +1,15 @@
 /**
  * 审批按钮路径的日志脱敏守卫
  *
- * 背景：`/bot-logs` 会把**本地日志文件原样**导出给 c2c 用户（不限 INFO）⇒
- * 日志里的完整 openid 等于把「他人的标识符」公开给其他用户。
+ * 背景：本地日志文件可能被直接读取/导出 ⇒ 日志里的完整 openid 等于把
+ * 「他人的标识符」公开给其他用户。
  * `src/gateway/event-handlers.ts` 顶部早已写明这条约定：「日志中的标识符
  * 统一截断为前 8 字符……不落完整他人标识符」——但审批路径的三处日志
  * （unauthorized / tap / resolved）此前仍把 `operatorId`（= 点击者 openid）
  * 原样打进日志。
  *
  * 本文件锁定：**审批路径的日志行不得出现完整 openid**，且要保留可定位的
- * 前 8 位（shortId 口径，与 /bot-group-info 的展示惯例一致）。
+ * 前 8 位（shortId 口径）。
  *
  * 运行方式: npx tsx tests/approval-log-redaction.test.ts
  */
@@ -84,7 +84,7 @@ function makeCfg(allowFrom: string[]): unknown {
   };
 }
 
-/** 捕获全部日志行（info / warn / error / debug 一视同仁——/bot-logs 导的是原始文件） */
+/** 捕获全部日志行（info / warn / error / debug 一视同仁——日志文件是原始文件） */
 function makeCapturingLog(): { log: any; lines: string[] } {
   const lines: string[] = [];
   const log: any = {

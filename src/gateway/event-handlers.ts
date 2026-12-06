@@ -259,7 +259,7 @@ export async function handleInteraction(
  * 不产生任何出站动作。
  *
  * 日志中的标识符统一走 `shortId()`（utils/redaction.ts 的唯一事实源）——
- * INFO 日志可被 /bot-logs 导出给 c2c 用户（默认 allowFrom 为空即开放），
+ * INFO 日志在排障时会被原样导出 / 分享，
  * 不落完整他人标识符。
  */
 
@@ -391,8 +391,8 @@ async function handleApproval(
     senderId: operatorId,
   });
   if (!authorization.authorized) {
-    // ⚠️ 日志脱敏：operatorId 就是点击者的完整 openid，而 `/bot-logs` 会把
-    // 本地日志文件原样导出给 c2c 用户 ⇒ 一律走 shortId()（本文件顶部约定：
+    // ⚠️ 日志脱敏：operatorId 就是点击者的完整 openid，而本地日志文件在
+    // 排障时会被原样导出 / 分享 ⇒ 一律走 shortId()（本文件顶部约定：
     // 不落完整他人标识符）。
     log.warn(`[approval] unauthorized operator=${shortId(operatorId)} account=${account.accountId}${authorization.reason ? ` reason=${authorization.reason}` : ''}`);
     return;
@@ -516,7 +516,7 @@ async function handleMultiQuestionTap(
     || owner.targetId !== peerId
   ) {
     // ⚠️ 日志脱敏：targetId / peerId 在 c2c 下就是**完整对端 openid**，
-    // 而 INFO 日志可被 `/bot-logs` 导出给 c2c 用户 ⇒ 一律走 shortId()
+    // 而 INFO 日志在排障时会被原样导出 / 分享 ⇒ 一律走 shortId()
     // （本文件顶部的约定：不落完整他人标识符）。
     log.info(
       `[question] multi tap rejected (owner mismatch) id=${parsed.questionId}`

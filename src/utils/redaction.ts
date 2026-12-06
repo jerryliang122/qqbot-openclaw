@@ -3,8 +3,8 @@
  *
  * ## 为什么必须有
  *
- * 本地日志文件会被 `/bot-logs` **原样导出**给 c2c 用户（默认 allowFrom
- * 为空即开放）⇒ INFO 及以上级别的日志里**不得出现完整 openid / sessionKey**。
+ * 本地日志文件可能被运维直接读取/导出 ⇒ INFO 及以上级别的日志里**不得出现
+ * 完整 openid / sessionKey**。
  *
  * 根 [`AGENTS.md`](../../AGENTS.md) § Security：
  * - openid 一律走 `shortId()`；
@@ -21,8 +21,7 @@ import { createHash } from 'node:crypto';
 /**
  * 标识符截断（openid / group openid / messageId 等）。
  *
- * 统一取前 8 字符 + 省略号（openid 是 32 位 hex，前缀已足够定位排障；
- * 对齐 `/bot-group-info` 的展示惯例）。
+ * 统一取前 8 字符 + 省略号（openid 是 32 位 hex，前缀已足够定位排障）。
  */
 export function shortId(id: string | undefined | null): string {
   if (!id) return '?';

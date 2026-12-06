@@ -162,7 +162,7 @@ export function buildIngressLaneKey(accountId: string, groupOpenid: string): str
  *
  * lane key 形如 `qqbot:{accountId}:group:{groupOpenid}` ⇒ core 的日志行
  * （如「…on lane <laneKey> reached retry limit…」）会把**完整群 openid**带出来。
- * `/bot-logs` 原样导出本地日志文件 ⇒ 桥接处必须脱敏（根 AGENTS.md § Security）。
+ * 本地日志文件可能被直接读取导出 ⇒ 桥接处必须脱敏（根 AGENTS.md § Security）。
  */
 export function redactIngressLog(message: string): string {
   return message.replace(/group:([A-Za-z0-9_-]{8,})/g, (_m, id: string) => `group:${shortId(id)}`);

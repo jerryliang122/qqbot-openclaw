@@ -9,7 +9,7 @@ QQ Bot 跟 Telegram / Discord / Slack 等其他通道在平台 API 形态上差�
 ### 底层依赖
 
 - 完全依赖官方 Node.js SDK `@tencent-connect/qqbot-nodejs` (v1.0.4)。`@tencent-connect/qqbot-connector` (1.2.0, 精确钉版) 仅用于扫码登录 setup 流程。
-- **SDK 版本滞后于平台文档**（2026-09 核查）: npm 上 SDK latest 仍是 1.0.4 (2026-07-14 发布)，未覆盖平台 2026-08-10 / 08-12 更新 —— 接口域名统一为 `api.bot.qq.com`、群禁言管理（查询/设置用户禁言）、入群申请审批（拉列表/审批）与自动审批策略、自定义菜单、指令面板、Markdown 新参数 `force_verify_image_resource`、入群申请事件。其中 REST 新接口**今天就可经 `qqbot_platform_api` 工具调用**（SDK `bot.api` 是任意 path 的通用网关，自动鉴权/重试），类型化封装等 SDK 发版；入群申请**事件**与 `force_verify_image_resource` 参数则依赖 SDK 更新。
+- **SDK 版本滞后于平台文档**（2026-09 核查）: npm 上 SDK latest 仍是 1.0.4 (2026-07-14 发布)，未覆盖平台 2026-08-10 / 08-12 更新 —— 接口域名统一为 `api.bot.qq.com`、群禁言管理（查询/设置用户禁言）、入群申请审批（拉列表/审批）与自动审批策略、自定义菜单、指令面板、Markdown 新参数 `force_verify_image_resource`、入群申请事件。其中 REST 新接口**经 SDK `bot.api` 通用网关即可调用**（任意 path、自动鉴权/重试；原 `qqbot_platform_api` 工具已于 2026-12 随内置工具整体移除，插件不再向框架注册 API 调用类工具），类型化封装等 SDK 发版；入群申请**事件**与 `force_verify_image_resource` 参数则依赖 SDK 更新。
 - **媒体 source 的 SSRF 守卫已按「protocol + DNS」加固；剩余风险在调用方的「是否远程」前缀判定（2026-11-02 实测的绕过面仍在，但绕过不再落到插件主机）**: `validateRemoteUrl`（`src/utils/ssrf-guard.ts`）**现在**用 `new URL(raw)` 解析 → 按 `url.protocol` 白名单（只放行 `http:` / `https:`）→ QQ 官方域名白名单免 DNS → 否则解析 DNS 并逐条拒绝内网/保留地址（`isReservedAddr`）。**所以「只按小写 `http(s)://` 前缀判定、非 http(s) scheme 一律透传」是旧描述，已不成立**。
   - ⚠️ **剩余风险确实在调用方**：`src/outbound/media-send.ts` 的 `resolveMediaPath`、`src/gateway/qqbot-gateway.ts` 的 `resolveMediaSource`、`src/outbound/local-file-router.ts` 的 `isLocalFilePath` 仍用 `source.startsWith('http://'|'https://')` 这类**大小写敏感的字面量前缀**决定「算不算远程」。于是同一内网目标 `http://169.254.169.254/x.png` 会被拦，但 `HTTP://…`（大写）、`http:/…`（单斜杠）、` http://…`（前导空格）三种拼写**不进入 `validateRemoteUrl`**，被当成本地路径 / 直接透传给平台——平台侧 URL 解析器（WHATWG 规范）会把它们**归一化成同一个 `http://` 绝对 URL**。**本地文件读取不受影响**（`file://` / `/` / `~` / `./` / `C:\` 全走 `resolveAllowedLocalPath` 的 realpath + 根目录白名单），**SDK 不本地 fetch**（`node_modules/@tencent-connect/qqbot-nodejs/dist/protocol/api/media.js` 只做 `body.url = opts.url`，真正抓取的是 QQ 平台）⇒ 这三个变体当前**不是插件主机侧可利用的 SSRF**，只是「没走到加固守卫」。
   - **加固触发条件（仍然成立）**：① 插件侧出现任何「先下载再上传」媒体路径（按平台软限制预检大小、算 `file_size`、取时长/缩略图都是自然演进方向）——那时变体拼写会变成插件主机侧完整可利用的 SSRF + 响应回传；② 媒体 source 的可信度假设从「agent 输出可信」改为「不可信」；③ 出现提示注入可触达外部内容的部署形态。**出站方向目前仍无「先下载再上传」路径**，故 ① 未触发。
@@ -93,7 +93,7 @@ QQ 跟 Telegram 的最大差异在**回复机制**:
 | 私聊 | DM (`chat.type === 'private'`) | C2C (`scope === 'c2c'`) |
 | 群 | group / supergroup / forum | group (`scope === 'group'`) |
 | DM topic / forum / thread | `message_thread_id` | **不存在** |
-| 频道/Guild | channel | 独立 QQ 频道产品(走 `qqbot-channel` skill) |
+| 频道/Guild | channel | 独立 QQ 频道产品（插件不再提供对应 skill 与工具；`skills/qqbot-channel` 已于 2026-12 移除） |
 | Markdown 渲染 | 服务端 `parse_mode: HTML` | 客户端原生 `msg_type: markdown` |
 | 引用回复 | `reply_to_message_id` / `reply_parameters` | `msg_id` 被动回复（锚点必须来自**显式回复意图**——挂 msg_id = 对该消息的回复，池化挑锚=挂错引用，2026-11-03 已移除） |
 | 编辑消息 | `editMessageText` 自由改 | `openStream` 多次 `session.update` 替换,prefix 不可修改 |

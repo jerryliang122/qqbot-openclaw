@@ -278,9 +278,9 @@ await test('room_event 群 + 引用唤醒（quote implicit）→ user_request', 
 });
 
 await test('room_event 群 + 斜杠命令 → user_request', async () => {
-  const { msg, ctx } = makeGroupMsgAndCtx({ content: '/bot-ping' });
-  // 注：真实链路 slashCommand 中间件会拦截并直答；此处模拟"命令到达 dispatch"
-  // 的分类兜底——rawBody 以 / 开头时不降级为 room_event
+  const { msg, ctx } = makeGroupMsgAndCtx({ content: '/some-command' });
+  // 注：真实链路里斜杠文本走框架的文本斜杠指令路由；此处模拟"命令文本到达
+  // dispatch"的分类兜底——rawBody 以 / 开头时不降级为 room_event
   const account = makeAccount({ GROUP_ROOM: { unmentionedInbound: 'room_event' } });
   const captured = await runDispatch({ account, msg, ctx });
   assert.equal(captured.ctxPayload?.InboundEventKind, 'user_request');

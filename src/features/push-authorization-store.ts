@@ -7,7 +7,7 @@
  *
  * 事件只携带操作场景（opt_scene=setting|dialog）与授权范围（scope=c2c_push|group_push），
  * 不携带授权结果（开/关）——本存储只做「最近一次授权操作」的可观测记录，
- * 供 /bot-group-info 展示，与主动消息用量（proactive-budget）排障关联：
+ * 供排障使用，与主动消息用量（proactive-budget）排障关联：
  * 群主动推送平台侧默认关闭，群主不开开关则主动消息送不达；用量为 0 或
  * 突增时先看这里有没有授权事件。
  *
@@ -16,8 +16,8 @@
  * 替换最新字段；缺时间戳时退化为按到达顺序（无法判定乱序），但保留已存
  * 时间基准继续参与后续比较。
  *
- * 展示入口：/bot-group-info 仅展示群维度（group_openid）事实；c2c 维度
- * （user_openid）事实目前仅日志排障可见，c2c 命令展示入口待后续补充。
+ * 展示入口：仅群维度（group_openid）事实有查询入口；c2c 维度
+ * （user_openid）事实目前仅日志排障可见。
  */
 
 /** 授权类互动事件类型（INTERACTION_CREATE 外层 type） */

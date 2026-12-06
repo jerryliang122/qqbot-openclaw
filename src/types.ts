@@ -39,8 +39,6 @@ export interface ResolvedQQBotAccount {
   systemPrompt?: string;
   /** 是否支持 markdown 消息（默认 true） */
   markdownSupport: boolean;
-  /** 是否自动同步 openclaw essential 原生指令到 QQ Bot 指令面板（默认 true） */
-  commandPanelNative: boolean;
   /** User-Agent 尾部追加内容 */
   userAgentSuffix: string;
   config: QQBotAccountConfig;
@@ -91,15 +89,6 @@ export interface GroupCoalesceConfig {
    * 重启丢失。0 = 永不强制冲刷（只在 turn 结束时发）。
    */
   maxHoldMs?: number;
-}
-
-/** 指令面板配置 */
-export interface CommandsConfig {
-  /**
-   * 是否把 openclaw essential 原生指令自动注册到 QQ Bot 指令面板（默认 true）。
-   * 面板项点击后指令文本填入输入框，以普通文本进入框架，走文本斜杠指令路由执行。
-   */
-  native?: boolean;
 }
 
 /** 单个群的配置 */
@@ -256,10 +245,6 @@ export interface QQBotAccountConfig {
    * 文件与伴随文字组成一个 turn。
    */
   inboundDebounce?: InboundDebounceConfig;
-  /**
-   * 指令面板配置（openclaw 原生指令 → QQ Bot 指令面板自动注册）
-   */
-  commands?: CommandsConfig;
   /**
    * 是否启用流式消息（默认 false）
    * 启用后，AI 的回复会以流式形式逐步显示在 QQ 聊天中，
@@ -721,7 +706,7 @@ export interface KeyboardPermission {
 /**
  * `action.permission.type` = 所有人（官方定义）。
  *
- * 本插件所有内置按钮（审批 / ask_user / secret-input）当前统一使用该值。
+ * 本插件所有内置按钮（审批 / ask_user）当前统一使用该值。
  * 语义上是「群内所有成员可见可点」——**不是**「仅发起者可见」。
  *
  * 为什么不改成 `type: 0`（指定用户）：框架的 approval request 只带

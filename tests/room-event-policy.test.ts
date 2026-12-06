@@ -397,7 +397,7 @@ await test('入站分类：被叫醒 / 斜杠命令 / 非群 → user_request', 
   const wake = resolveWakeDecision({ mentionState: { wasMentioned: true }, nameMentioned: false });
   assert.equal(classifyInboundEventKind({ isGroup: true, rawBody: 'hi', wake, unmentionedInbound: 'room_event' }), 'user_request');
   assert.equal(
-    classifyInboundEventKind({ isGroup: true, rawBody: '/bot-ping', wake: resolveWakeDecision({ mentionState: {}, nameMentioned: false }), unmentionedInbound: 'room_event' }),
+    classifyInboundEventKind({ isGroup: true, rawBody: '/some-command', wake: resolveWakeDecision({ mentionState: {}, nameMentioned: false }), unmentionedInbound: 'room_event' }),
     'user_request',
   );
   assert.equal(
@@ -414,46 +414,6 @@ await test('入站分类：未被叫醒且群为 room_event → room_event', () 
 await test('入站分类：群为 user_request → 恒 user_request', () => {
   const wake = resolveWakeDecision({ mentionState: {}, nameMentioned: false });
   assert.equal(classifyInboundEventKind({ isGroup: true, rawBody: '闲聊', wake, unmentionedInbound: 'user_request' }), 'user_request');
-});
-
-// ── 6. /bot-group-info 排障面 ──────────────────────────────────
-
-group('/bot-group-info 展示裁决后的入站策略');
-
-await test('群级配 room_event → 展示 room_event 与来源', async () => {
-  const { botGroupInfo } = await import('../src/commands/bot-group-info.ts');
-  const account = makeAccount({ G1: { unmentionedInbound: 'room_event' } });
-  const cmd = botGroupInfo(account);
-  const out = String(await (cmd.handler as any)({ message: { groupOpenid: 'G1' } }));
-  assert.ok(out.includes('room_event'), '应展示 room_event');
-  assert.ok(out.includes('入站策略来源：群级配置'), '应展示策略来源');
-});
-
-await test('工具不可用导致降级 → 展示降级原因', async () => {
-  const { botGroupInfo } = await import('../src/commands/bot-group-info.ts');
-  const account = makeAccount({ G1: { unmentionedInbound: 'room_event' } });
-  const cfg: any = {
-    channels: { qqbot: { groups: { G1: { tools: { allow: ['web_search'] } } } } },
-  };
-  const runtime = () => ({
-    config: { current: () => cfg },
-    channel: { routing: { resolveAgentRoute: () => ({ agentId: 'default' }) } },
-  });
-  const cmd = botGroupInfo(account, runtime as any);
-  const out = String(await (cmd.handler as any)({ message: { groupOpenid: 'G1' } }));
-  assert.ok(out.includes('已降级'), '应展示降级');
-  assert.ok(out.includes('message 工具'), '应指出 message 工具问题');
-});
-
-await test('输出保留分组空行（filter 不得吃掉刻意留的分隔行）', async () => {
-  const { botGroupInfo } = await import('../src/commands/bot-group-info.ts');
-  const account = makeAccount({ G1: { unmentionedInbound: 'room_event' } });
-  const cmd = botGroupInfo(account);
-  const out = String(await (cmd.handler as any)({ message: { groupOpenid: 'G1' } }));
-  assert.ok(out.includes('\n\n'), '应保留空行分隔');
-  assert.ok(out.startsWith('🤖 群信息'), '首行应是标题');
-  const lines = out.split('\n');
-  assert.ok(lines.some((l) => l === ''), '不得出现被过滤掉的空行结构');
 });
 
 // ── 结果 ───────────────────────────────────────────────────────

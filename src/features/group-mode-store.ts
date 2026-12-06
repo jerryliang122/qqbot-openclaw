@@ -6,7 +6,7 @@
  * - GROUP_AT_MESSAGE_CREATE → AT 系（纯 AT 或 AT+最近N，两者无法区分）
  * - GROUP_MESSAGE_CREATE    → 全量模式（bot 像普通群成员收到所有消息）
  *
- * 推断结果供 /bot-group-info 展示与排障（"这个群为什么没上下文"——群主设的
+ * 推断结果供排障使用（"这个群为什么没上下文"——群主设的
  * 是纯 AT 模式）。模式变化打 INFO 日志留痕。
  */
 

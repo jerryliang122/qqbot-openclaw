@@ -69,9 +69,6 @@ test('应该注册 errorHandler 作为第一个中间件', () => {
   mockBot.use(function mentionGate() {});
   mockBot.use(function contentSanitizer() {});
   mockBot.use(function rateLimiter() {});
-  mockBot.use(function slashCommand() {});
-  mockBot.use(function secretCapture() {});
-  mockBot.use(function groupMessageCoalescer() {});
   mockBot.use(function c2cTypingIndicator() {});
   mockBot.use(function quoteRef() {});
   mockBot.use(function attachmentProcessor() {});
@@ -79,8 +76,8 @@ test('应该注册 errorHandler 作为第一个中间件', () => {
 
   assert.strictEqual(mockMiddlewares[0], 'errorHandler',
     'errorHandler 应该是第一个注册的中间件');
-  assert.strictEqual(mockMiddlewares.length, 16,
-    '应该注册 16 个中间件（errorHandler→envelopeFormatter）');
+  assert.strictEqual(mockMiddlewares.length, 13,
+    '应该注册 13 个中间件（errorHandler→envelopeFormatter）');
 });
 
 test('不应该注册 concurrencyGuard 中间件', () => {
@@ -115,10 +112,16 @@ test('mentionGate 中间件应该存在', () => {
     'mentionGate 中间件应该保留（用于@提及检测）');
 });
 
-test('slashCommand 中间件应该存在', () => {
+test('slashCommand 中间件不应该存在', () => {
   const hasSlashCommand = mockMiddlewares.includes('slashCommand');
-  assert.strictEqual(hasSlashCommand, true, 
-    'slashCommand 中间件应该保留（用于斜杠命令）');
+  assert.strictEqual(hasSlashCommand, false,
+    'slashCommand 中间件应该已随 /bot-* 指令一并移除');
+});
+
+test('secretCapture 中间件不应该存在', () => {
+  const hasSecretCapture = mockMiddlewares.includes('secretCapture');
+  assert.strictEqual(hasSecretCapture, false,
+    'secretCapture 中间件应该已随密钥输入链路一并移除');
 });
 
 test('attachmentProcessor 中间件应该存在', () => {
@@ -135,22 +138,6 @@ test('envelopeFormatter 中间件应该存在', () => {
 
 group('中间件链顺序验证');
 
-test('斜杠命令应该在限流之后', () => {
-  const slashIndex = mockMiddlewares.indexOf('slashCommand');
-  const rateLimiterIndex = mockMiddlewares.indexOf('rateLimiter');
-
-  assert.ok(slashIndex > rateLimiterIndex,
-    `slashCommand (index ${slashIndex}) 应该在 rateLimiter (index ${rateLimiterIndex}) 之后`);
-});
-
-test('密钥捕获应该在斜杠命令之后', () => {
-  const secretIndex = mockMiddlewares.indexOf('secretCapture');
-  const slashIndex = mockMiddlewares.indexOf('slashCommand');
-
-  assert.ok(secretIndex > slashIndex,
-    `secretCapture (index ${secretIndex}) 应该在 slashCommand (index ${slashIndex}) 之后`);
-});
-
 test('入站守卫应该在历史缓冲与门控之前', () => {
   const guardIndex = mockMiddlewares.indexOf('inboundGuard');
   const historyIndex = mockMiddlewares.indexOf('historyBuffer');
@@ -158,14 +145,6 @@ test('入站守卫应该在历史缓冲与门控之前', () => {
 
   assert.ok(guardIndex >= 0 && guardIndex < historyIndex && guardIndex < gateIndex,
     `inboundGuard (index ${guardIndex}) 应先于 historyBuffer (${historyIndex}) 与 mentionGate (${gateIndex})`);
-});
-
-test('群消息排队（coalescer/framework）应该在密钥捕获之后', () => {
-  const coalescerIndex = mockMiddlewares.indexOf('groupMessageCoalescer');
-  const secretIndex = mockMiddlewares.indexOf('secretCapture');
-
-  assert.ok(coalescerIndex > secretIndex,
-    `groupMessageCoalescer (index ${coalescerIndex}) 应该在 secretCapture (index ${secretIndex}) 之后`);
 });
 
 test('引用消息解析应该在输入状态之后', () => {

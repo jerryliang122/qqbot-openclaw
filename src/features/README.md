@@ -2,11 +2,11 @@
 
 > **模块速查**：本文件只写「做什么 / 关键文件 / 相关红线在哪 / 本目录特有的坑」。跨模块概念的完整叙事在 [`docs/agents/`](../../docs/agents/) 对应文件里，**改这个目录前先读那篇**——本文件不复制正文，只做指针。
 >
-> 本目录 30 个文件，按职能分四簇。**先看簇，再看文件。**
+> 本目录文件按职能分四簇。**先看簇，再看文件。**
 
 ## 职责边界
 
-- **做**：进程内会话状态（配额窗口 / 合并缓冲 / 群模式 / 历史 / 引用索引）、用户交互（ask_user 问答卡 / 审批 / 配对 / Secret 输入）、主动发送与预算、webhook 派发跟踪。
+- **做**：进程内会话状态（配额窗口 / 合并缓冲 / 群模式 / 历史 / 引用索引）、用户交互（ask_user 问答卡 / 审批 / 配对）、主动发送与预算、webhook 派发跟踪。
 - **不做**：发送管线（在 [`src/outbound/`](../outbound/)）、中间件链（在 [`src/middleware/`](../middleware/)）、事件入口（在 [`src/gateway/`](../gateway/)）。
 
 ## 关键文件
@@ -45,10 +45,8 @@
 | `display-mentions.ts` | `readQQBotDisplayMentions`——QQ 原生 @提及的**读取期展示投影**（框架契约 `mentions.readDisplayMentions`） |
 | `approval-capability.ts` | SDK-native 审批能力声明（availability / presentation / transport 回调） |
 | `approval-helpers.ts` | 审批目标解析与决策 |
-| `command-panel.ts` | QQ Bot 指令面板自动同步（`/v2/panels`） |
 | `access-notice.ts` | 访问控制拒绝回告（allowlist 命中失败时告诉用户原因） |
-| `secret-input-store.ts` | Secret 输入 pending（TTL 10min，仅 c2c） |
-| `secret-store-cli.ts` | `openclaw secrets store set` 调用与脱敏（`maskSecret` / `scrubSecret`） |
+| `secret-store-cli.ts` | `resolveOpenClawCli`——与运行网关同源的 openclaw CLI 定位（pairing 审批共用；secret-input 写入链路已移除） |
 
 **其它**
 
@@ -69,7 +67,6 @@
 - **多题问答进行中的入站文本本地暂存、不转发框架** → [`docs/agents/interaction.md`](../../docs/agents/interaction.md) §「多题问答进行中」
 - **`customInlineButtonHint` 必须与 `messageToolHints` 成对存在**（按钮指导自供，core 省略通用 callback 示例）→ [`docs/agents/interaction.md`](../../docs/agents/interaction.md) §「`agentPrompt.customInlineButtonHint`」
 - **`readDisplayMentions` 是读取期展示投影，不是入站清洗**——不改路由 / 授权 / 模型文本，不产生提及通知；与 `src/utils/mention.ts` 的 `stripMentions` 职责不同、**不要合并** → [`docs/agents/interaction.md`](../../docs/agents/interaction.md) §「`mentions.readDisplayMentions`」
-- **Secret input 消息绝不进 AI transcript** → [`docs/agents/interaction.md`](../../docs/agents/interaction.md) §「Secret input flow」
 - **群消息合并在插件侧做** → [`docs/agents/group-and-room-event.md`](../../docs/agents/group-and-room-event.md) §「群消息合并在插件侧做」
 - **room_event 完整支持** → [`docs/agents/group-and-room-event.md`](../../docs/agents/group-and-room-event.md)
 - **群历史模式 historyMode** → [`docs/agents/group-and-room-event.md`](../../docs/agents/group-and-room-event.md) §「群历史模式 historyMode」
@@ -80,7 +77,7 @@
 
 ### 群聊与 room_event
 
-- **群聊三模式由平台决定，插件不可控**（AT 纯模式 / AT+最近N / 全量），**插件无需也不应按模式分流**——三事件共用 intent、SDK 映射同形态、走同一条中间件链。模式推断存 `group-mode-store.ts`，`/bot-group-info` 展示。
+- **群聊三模式由平台决定，插件不可控**（AT 纯模式 / AT+最近N / 全量），**插件无需也不应按模式分流**——三事件共用 intent、SDK 映射同形态、走同一条中间件链。模式推断存 `group-mode-store.ts`，模式变化打 `[group-mode]` 日志（原 `/bot-group-info` 展示入口已随命令移除）。
 - **room_event 的三处裁决必须同源**——门控（`middleware/policy-injector.ts`）、入站分类（`dispatch/`）、历史缓冲跳过三处共用 `resolveGroupRoomEventPolicy` 的一份结论，**三处各算各的必然出事**（门控放行 + 分类成 user_request = 刷屏；门控拦掉 + 分类成 room_event = 永远收不到消息）。
 - **回落链必须能区分「未配置」与「显式配置」**——靠 `ResolvedGroupConfig.unmentionedInboundExplicit`，否则框架级配置永远不生效。
 - **可见回复模式按 turn 判定、且按会话类型隔离**——群/频道读 `messages.groupChat.visibleReplies`，非群只读 `messages.visibleReplies`。**群级 `message` 工具守卫的 allow 缺失/为空 + alsoAllow 非空 = 不限制**（core `unionAllow` 会合成 `["*", ...]` 隐式全放行，按排他白名单判会误降级）。确定不可用时该群降级回 user_request + 每群一条 WARN。
@@ -101,7 +98,7 @@
 
 - **c2c 入站防抖合并**——配置优先级 `channels.qqbot.inboundDebounce.debounceMs`（0=关闭）→ 框架 `messages.inbound.byChannel.qqbot` → 默认 3000。**三类旁路必须在 `shouldDebounce` 内返回 false**（而非 enqueue 早退）：控制命令、斜杠命令、ask_user keyed 答案。**旁路不能被运行中的 turn 阻塞**——框架 enqueue 对旁路项会排队等 in-flight 任务链 settle，插嘴语义完全失效。
 - **白名单拒绝必须回告，不能静默丢弃**——c2c 恒回告（带被拒者自己的 OpenID + 配置路径），群仅在被 @ / 引用 bot 时回告（群提示是公开广播）。**`disabled` 是管理员显式拉下的总闸，此时保持静默**。@/引用判定必须与 mentionGate 同源（`isQuoteOfBotMessage` 共用）。发送锚点取自 `ctx.replyTarget.msgId`（被拒消息自身，SDK 直发不占配额记账）——**保持 SDK 直发、不改走网关**（历史上池化时代网关会挑到更早的缓存锚点；池化已移除，但直发语义依旧正确）。
-- **单题作答不得被防抖合并污染**——单题卡发出后登记单问题 pending（**仅 c2c**），c2c 防抖与 secret-capture 在 pending 期间放行该会话文本；pending 清理：按钮 resolve 成功 / 卡片发送失败 / 该会话下一条入站消息 / TTL 兜底。
+- **单题作答不得被防抖合并污染**——单题卡发出后登记单问题 pending（**仅 c2c**），c2c 防抖在 pending 期间放行该会话文本（原一并放行的 secret-capture 中间件已随 secret-input 移除）；pending 清理：按钮 resolve 成功 / 卡片发送失败 / 该会话下一条入站消息 / TTL 兜底。
 
 ### 问答（ask_user）
 
@@ -112,15 +109,13 @@
 - **多题文本拦截层的三形态（`planSequentialTextCapture`）**——**整单**（行数=题数、题号 1..N、每行 `N: 值`，分隔符同框架认 `:`/`=`/`-`）⇒ 覆盖全部答案 ⇒ 答齐即提交；**形态错误**（含题号行但不合整单）⇒ 回执格式错误 + **保持武装**；**本题答案**（不含题号行）⇒ 记当前题 ⇒ 末题则提交、否则续卡。三种都**不转发框架**。**pending 终态后不得再拦截**（文本照旧转发框架）；**提交进行中（resolving）不得放行**（消费文本 + 回执「正在提交，请稍候」——既不能当答案收，也绝不转发框架）；**末题点选在 pending 终态后静默忽略**（平台会重推 interaction 事件，回执会刷屏）。**带附件的消息不捕获**（捕获会让附件凭空消失——附件价值高于「把它当答案」）；**斜杠命令 / 纯附件照旧放行**。
 - **提交失败的语义（pending 保持武装）**——`claimPendingAgentQuestionAnswer` 抛 INVALID_REQUEST ⇒ 答案非法（回执「答案格式不对」）；抛其它异常 ⇒ 传输/运行时失败（回执「提交失败」）；**20s 超时**（认领挂死 ⇒ 锁必须释放，否则该会话既进不了拦截层也重试不了 ⇒ 问卷卡死）⇒ 回执「提交失败」；子路径不可用 ⇒ `unsupported`（回执「提交失败」）。前四种都**保持 pending 武装** ⇒ 用户可再次点选或重新打字重试；`claim` 返回 false ⇒ 框架侧无挂起记录/已终态 ⇒ pending 终态 + 回执「该问题已提交、已过期或已由框架处理」。**SDK 子路径被删 = 插件整体加载失败**（`tests/sdk-surface.test.ts` 的 `mustCover` 已锁 `agent-harness-runtime`）。**日志里不得出现完整 sessionKey**（见根 [`AGENTS.md`](../../AGENTS.md) § Security）。
 - **多题 pending 的归属与生命周期（红线）**——**归属校验**：按钮回调只按 `questionId` 找 pending 会让**转发出去的卡片被点击者作答**（别人的点选记进原用户答案、甚至把原用户的问题 resolve 掉）⇒ 记录/提交前必须核对 **账号 + scope + 对端** 三者与 pending 一致（`handleMultiQuestionTap`）。**旧单退役**：同一会话注册新一单时**上一单必须退役**——提交通道只带 `sessionKey`（框架按 session 查挂起记录）不带 questionId ⇒ 旧卡片若仍可用，点它会用旧答案 resolve **新**问题。**questionId 复用**：同一 id 被注册到别的会话时，旧会话的映射必须清掉 + 查询时校验条目归属（否则答案串会话）。**用户没看到卡片时**（turn 在登记 pending 后、发首卡前被取消 / 首卡发送失败）**必须退役 pending**，否则他后续的普通消息会被当成「没见过的那个问题」的答案。
-- **提交进行中（resolving）的窗口——两处查表都必须是「含 resolving」的**——`findPendingMultiQuestionByConversation` 排除 resolving ⇒ ① secret-capture 的「多题让行红线」失效 ⇒ 用户的普通消息被写进密钥库；② **拦截层失效 ⇒ 文本泄漏回框架**（框架侧挂起记录还在，会拿这条文本去认领 ⇒ `validateAnswers` partial 拒收 + 重问循环——正是本机制要消灭的场景）。⇒ 两处都必须改用**含 resolving** 的查表（`hasPendingMultiQuestionForConversation` / `findMultiQuestionEntryByConversation`）。**拦截层命中 resolving 时的动作**：这一单正在提交（答案已定稿）⇒ 既不能当答案收、也**绝不转发框架** ⇒ **消费该文本 + 回执「正在提交，请稍候」**（用户稍后重发即可；窗口最长 20s = 认领超时上限）。**按钮点选同口径**：`recordSequentialAnswer` / `recordSequentialTextAnswer` 在 resolving 时返回 `resolving`（不记答案、不推进 cursor）⇒ 回执「正在提交，请稍候」，不得静默吞掉。
+- **提交进行中（resolving）的窗口——查表必须是「含 resolving」的**——`findPendingMultiQuestionByConversation` 排除 resolving ⇒ **拦截层失效 ⇒ 文本泄漏回框架**（框架侧挂起记录还在，会拿这条文本去认领 ⇒ `validateAnswers` partial 拒收 + 重问循环——正是本机制要消灭的场景）。历史上还有第二个消费方 secret-capture（多题让行红线，漏判会把普通消息写进密钥库），该中间件已随 secret-input 于 2026-12 移除，但**「含 resolving」的口径必须保持**。**拦截层命中 resolving 时的动作**：这一单正在提交（答案已定稿）⇒ 既不能当答案收、也**绝不转发框架** ⇒ **消费该文本 + 回执「正在提交，请稍候」**（用户稍后重发即可；窗口最长 20s = 认领超时上限）。**按钮点选同口径**：`recordSequentialAnswer` / `recordSequentialTextAnswer` 在 resolving 时返回 `resolving`（不记答案、不推进 cursor）⇒ 回执「正在提交，请稍候」，不得静默吞掉。
 - **ask_user 卡片由插件自渲染（单题 / 多题同构）**——渲染层在 `question-card.ts`：正文走插件自己的中文版式（去掉框架 3 行英文脚手架），按钮统一 `① ②` 前缀 + 截断。**单题文本反解失败 ⇒ 回退到「框架原文 + 旧键盘」**（不得产出半解析的卡片）。单题自由作答靠正文引导，**不加**「✍️ 其他」按钮（预填前缀会污染答案）。
 
 ### 配额与其它
 
 - **`msgid-cache.ts` 不是锚点池**——它只登记「接收时刻」，供诚实重建窗口与死锚点簿记。**禁止重新引入「从缓存挑 msg_id」的池化选取**。
 - **`quota-manager.ts` 的观测计数只升不降**——判死时不得回截 count（证据保全）。
-- **`secret-store-cli.ts` 的 kind 恒为 `env`**——`secret` 存储会让 AI 读不到（2026-08-30 用户反馈）。
 - **`approval-capability.ts` 的日志一律 `shortId()`**——审批路径曾把点击者 openid 原样落盘（PR #102 修）。
 - **`approval-capability.ts` 只用 `*Async` 审批工厂，且适配器必须挂 `nativeRuntimeAsync` 槽位**——两个同步工厂（`createChannelApprovalNativeRuntimeAdapter` / `createLazyChannelApprovalNativeRuntimeAdapter`）上游已弃用（最终兼容日 2026-12-31，移除随首个 2027.1 stable），且弃用期是**静默降级**（doctor 报 `Uses older OpenClaw APIs`，不影响运行），到期后是**加载期**炸（插件整个不加载、审批全灭）。框架侧读的是 `nativeRuntimeAsync ?? nativeRuntime` ⇒ **挂错槽位（挂 `nativeRuntime`）类型上不报错、运行时适配器静默不被使用**。守卫 `tests/sdk-deprecated-approval-api.test.ts`。→ 叙事见 [`docs/agents/sdk-compat.md`](../../docs/agents/sdk-compat.md) §「审批 native runtime 的同步工厂已弃用」
 - **`access-notice.ts` 只在 allowlist 拒绝分支回话**——`dmPolicy/groupPolicy: "disabled"` 是管理员显式拉下的总闸，此时保持静默。
-- **`command-panel.ts` 有平台硬限**——面板项 name ≤14 字符、desc ≤30 字符、每面板 ≤20 项、每 bot ≤20 个面板；`POST /v2/panels` 限 10 QPM。

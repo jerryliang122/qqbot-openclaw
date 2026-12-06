@@ -153,9 +153,8 @@ function describeError(error: unknown): string {
 /**
  * 日志里的会话键**脱敏**。
  *
- * c2c 的 sessionKey 含对端标识（openid），而 `/bot-logs` 会把本地日志文件
- * 原样导出（`checkCommandAuth` 在 allowFrom 为空 / 开放模式下放行任何调用
- * 者）⇒ 日志里出现完整 sessionKey = 别人的标识符被导出。
+ * c2c 的 sessionKey 含对端标识（openid），而本地日志文件可能被直接读取导出
+ * ⇒ 日志里出现完整 sessionKey = 别人的标识符被导出。
  * 只留一个不可逆的短摘要，够用来把同一次提交的多条日志串起来。
  */
 function redactSessionKey(sessionKey: string): string {

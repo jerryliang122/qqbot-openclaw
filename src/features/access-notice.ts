@@ -202,7 +202,7 @@ export function isMessageAddressedToBot(
 
 /**
  * 拒绝提示文案。刻意带出**被拒者自己的 ID**——用户拿到的第一手可粘贴线索，
- * 无需另跑 `/bot-me`；也不回显任何白名单内容（不泄露配置给陌生人）。
+ * 无需另找查询入口；也不回显任何白名单内容（不泄露配置给陌生人）。
  *
  * 两处配置层级约束（改文案时务必保持）：
  * - **命名账号的主路径必须是 `accounts.<id>`**：顶层 `channels.qqbot.allowFrom`
