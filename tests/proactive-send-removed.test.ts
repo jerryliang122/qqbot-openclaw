@@ -14,11 +14,12 @@
  *    必须零出现——防上游 re-sync 或手滑回潮；
  * 3. **写账本半边仍在**：`src/features/proactive.ts` 仍声明
  *    `recordKnownUser`（导出）/ `scheduleFlush`（模块内）/ `flushKnownUsers`
- *    （导出），且 `src/` 内仍有运行时消费者
- *    （`src/gateway/event-handlers.ts` 的入站记账 import、
- *    `src/runtime.ts` 的退出冲刷动态 import）——防守卫空转。
+ *    （导出），且 `src/` 内的运行时消费者**调用点**健在（锁调用而非 import——
+ *    import 残留不算消费者：`src/gateway/event-handlers.ts` 的入站记账调用、
+ *    `src/runtime.ts` 的退出冲刷调用）——防守卫空转。
  *
- * 扫描器自检（反向锁）：合成源码里出现被删名字必红；只在注释里出现必绿。
+ * 扫描器自检（反向锁）：合成源码里出现被删名字必红；只在注释里出现必绿；
+ * 「只有 import、没有调用」的消费者必报缺失。
  *
  * 运行方式: npx tsx tests/proactive-send-removed.test.ts
  */
@@ -147,7 +148,32 @@ await test('src/** + scripts/** + 根 *.ts 里被删符号零出现（防 re-syn
 
 // ── 3. 写账本半边仍在（防守卫空转）────────────────────────
 
-group('写账本半边仍在：声明与运行时消费者都健在');
+group('写账本半边仍在：声明与运行时消费者（锁调用，不只锁 import）都健在');
+
+/**
+ * 写半边的运行时消费者清单：每个消费者必须在剥注释后的源码里有对 fn 的
+ * **真实调用**（`\bfn\s*\(`）。import 行（`import { fn } from ...`）不含
+ * 左括号、不算消费者——只删调用留 import 会被这里抓住（#179 评审 S1）。
+ */
+const WRITE_HALF_CONSUMERS = [
+  { file: 'src/gateway/event-handlers.ts', fn: 'recordKnownUser', why: '入站记账调用' },
+  { file: 'src/runtime.ts', fn: 'flushKnownUsers', why: '退出冲刷调用' },
+] as const;
+
+/** 剥注释后的代码里是否存在对 fn 的真实调用（\b 边界 + 紧随的左括号） */
+function hasConsumerCall(strippedCode: string, fn: string): boolean {
+  return new RegExp(`\\b${fn}\\s*\\(`).test(strippedCode);
+}
+
+/** 找出调用缺失的写半边消费者（import / 动态 import 残留不算数） */
+function findMissingConsumerCalls(): Array<{ file: string; fn: string; why: string }> {
+  const missing: Array<{ file: string; fn: string; why: string }> = [];
+  for (const c of WRITE_HALF_CONSUMERS) {
+    const stripped = stripComments(readFileSync(join(ROOT, c.file), 'utf8'));
+    if (!hasConsumerCall(stripped, c.fn)) missing.push({ ...c });
+  }
+  return missing;
+}
 
 await test('src/features/proactive.ts 仍声明 recordKnownUser（导出）/ scheduleFlush（模块内）/ flushKnownUsers（导出）', () => {
   const code = stripComments(readFileSync(join(ROOT, 'src/features/proactive.ts'), 'utf8'));
@@ -156,20 +182,26 @@ await test('src/features/proactive.ts 仍声明 recordKnownUser（导出）/ sch
   assert.match(code, /export\s+function\s+flushKnownUsers\s*\(/, 'flushKnownUsers（导出）必须仍在');
 });
 
-await test('src/ 内仍有运行时消费者：gateway 入站记账 + runtime 退出冲刷', () => {
-  const handlers = stripComments(readFileSync(join(ROOT, 'src/gateway/event-handlers.ts'), 'utf8'));
+await test('src/ 内仍有写半边运行时消费者：每个消费者的调用点都健在（import 残留不算）', () => {
+  const missing = findMissingConsumerCalls();
+  assert.deepEqual(
+    missing,
+    [],
+    `写半边消费者的调用缺失（入站记账 / 退出冲刷会静默停摆）：\n${missing.map((m) => `  ${m.file}: 期望 ${m.fn}() 的${m.why}`).join('\n')}`,
+  );
+  // 附带断言（非主判据）：import / 动态 import 路径仍在
+  const handlers = stripComments(readFileSync(join(ROOT, WRITE_HALF_CONSUMERS[0].file), 'utf8'));
   assert.match(
     handlers,
     /import\s*\{\s*recordKnownUser\s*\}\s*from\s*'\.\.\/features\/proactive\.js'/,
-    'event-handlers.ts 的 recordKnownUser 入站记账 import 必须仍在',
+    'event-handlers.ts 的 recordKnownUser 入站记账 import 仍应在',
   );
-  const runtime = stripComments(readFileSync(join(ROOT, 'src/runtime.ts'), 'utf8'));
+  const runtime = stripComments(readFileSync(join(ROOT, WRITE_HALF_CONSUMERS[1].file), 'utf8'));
   assert.match(
     runtime,
     /await\s+import\("\.\/features\/proactive\.js"\)/,
-    'runtime.ts 的退出冲刷动态 import 必须仍在',
+    'runtime.ts 的退出冲刷动态 import 仍应在',
   );
-  assert.match(runtime, /flushKnownUsers\(\)/, 'runtime.ts 必须仍调用 flushKnownUsers 做退出冲刷');
 });
 
 // ── 4. 扫描器自检（反向锁）────────────────────────────────
@@ -219,6 +251,27 @@ await test('只在注释里出现被删名字必绿（块注释 / 整行注释�
   const inTrailingComment = 'const ledger3 = 3; // sendProactive 已移除';
   const hits3 = REMOVED_NAMES.filter((n) => new RegExp(`\\b${n}\\b`).test(stripComments(inTrailingComment)));
   assert.deepEqual(hits3, ['sendProactive'], '行尾注释按代码计（安全方向）');
+});
+
+await test('消费者判定自检：只有 import、没有调用 ⇒ 必报缺失；有调用 ⇒ 不报（#179 评审 S1）', () => {
+  // 只有 import 行（无左括号）⇒ hasConsumerCall 必须判 false ⇒ 判定报「缺失」
+  const importOnly = `import { recordKnownUser } from '../features/proactive.js';\nconst x = 1;\nexport { x };\n`;
+  assert.equal(
+    hasConsumerCall(stripComments(importOnly), 'recordKnownUser'),
+    false,
+    '自检失败：import 行不应被当成调用',
+  );
+  // 与主断言同一判定口径：importOnly 形态必须出现在 missing 里
+  const fakeMissing = WRITE_HALF_CONSUMERS.filter(
+    (c) => c.fn === 'recordKnownUser' && !hasConsumerCall(stripComments(importOnly), c.fn),
+  );
+  assert.equal(fakeMissing.length, 1, '「只有 import 没有调用」必须被判定为消费者缺失');
+
+  // 真实调用形态 ⇒ 必须判 true（直调与属性访问两种）
+  const withDirectCall = `import { recordKnownUser } from '../features/proactive.js';\nrecordKnownUser({ type: 'c2c', openid: 'o', accountId: 'a' });\n`;
+  assert.equal(hasConsumerCall(stripComments(withDirectCall), 'recordKnownUser'), true, '直接调用应被检出');
+  const withPropertyCall = `const m = await import("./features/proactive.js");\nawait m.flushKnownUsers();\n`;
+  assert.equal(hasConsumerCall(stripComments(withPropertyCall), 'flushKnownUsers'), true, '属性访问调用应被检出');
 });
 
 // ── 收尾 ──────────────────────────────────────────────────
