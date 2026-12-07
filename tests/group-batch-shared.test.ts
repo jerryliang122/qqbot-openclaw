@@ -13,8 +13,9 @@
  *    拷贝——保留的导出名只能是「适配映射」（函数体引用共享函数，无循环、
  *    无体量公式、无唤醒判定）。
  * 2. 等价性：同一组逻辑消息分别经 durable 适配（真实 `buildIngressPayload`
- *    产载荷 → `ingress-batcher` 导出的适配器）与内存适配（活 ctx/msg 投影 →
- *    共享函数）喂进共享实现，断言 kept / dropped / 唤醒判定**完全一致**；
+ *    产载荷 → `ingress-batcher` 导出的适配器）与内存适配（活 ctx/msg 条目 →
+ *    `group-merge` 导出的生产适配器）喂进共享实现，断言 kept / dropped /
+ *    唤醒判定**完全一致**；
  *    并锁定两条路径的投影等价（rawContent ≡ String(msg.content)、
  *    mention 快照 ≡ ctx.state.mention）——包括「清洗后正文 ≠ 原始正文」
  *    的陷阱消息，证明两条路径的体量口径都取原始正文侧。
@@ -42,10 +43,14 @@ import {
   isGroupBatchExplicitlyWoken,
   trimGroupBatchToCapacity,
 } from '../src/features/group-batch-shared.js';
+import {
+  groupMergeItemBodySize,
+  groupMergeItemIsExplicitlyWoken,
+  type GroupMergeItem,
+} from '../src/features/group-merge.js';
 import { isExplicitlyWoken, trimToCapacity, type BatchMember } from '../src/features/ingress-batcher.js';
 import { buildIngressPayload, type QQBotIngressPayload } from '../src/features/ingress-payload.js';
 import { resolveWakeDecision } from '../src/features/room-event.js';
-import { detectEventMention } from '../src/utils/mention.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -106,13 +111,6 @@ interface LogicalMsg {
   receivedAtMs: number;
 }
 
-/** 内存侧条目（GroupMergeItem 的最小投影面：trim / wake 只读这些） */
-interface MemoryItem {
-  ctx: MiddlewareContext;
-  msg: QQBotInboundMessage;
-  receivedAtMs: number;
-}
-
 function buildLive(m: LogicalMsg): { ctx: MiddlewareContext; msg: QQBotInboundMessage } {
   const platformMsg = {
     kind: 'group',
@@ -161,38 +159,25 @@ function toDurableMembers(logical: LogicalMsg[]): BatchMember[] {
   });
 }
 
-/** 内存侧：活上下文条目（生产适配器在 group-merge.ts，源码级守卫锁定其投影） */
-function toMemoryItems(logical: LogicalMsg[]): MemoryItem[] {
+/**
+ * 内存侧：活上下文条目——直接喂 `group-merge.ts` **导出的生产适配器**
+ * （`groupMergeItemBodySize` / `groupMergeItemIsExplicitlyWoken`），不再用
+ * 测试内投影（投影改坏时生产适配器不受守卫，变异存活）。条目是真实
+ * `GroupMergeItem` 形状：体量 / 唤醒适配只读 `ctx.state` / `msg`；
+ * `account` / `runtime` / `cfg` 是入队路径的其余必填字段，守卫不触达，
+ * 空壳补齐类型面即可。
+ */
+function toMemoryItems(logical: LogicalMsg[]): GroupMergeItem[] {
   return logical.map((m) => {
     const { ctx, msg } = buildLive(m);
-    return { ctx, msg, receivedAtMs: m.receivedAtMs };
-  });
-}
-
-/** 内存投影：正文体量（与 group-merge.ts 的 groupMergeItemBodySize 同形） */
-function memoryBodySize(item: MemoryItem): number {
-  const processed = (item.ctx.state as { processedAttachments?: { voiceText?: string; otherInfo?: string } })
-    .processedAttachments;
-  return groupBatchBodySizeOf({
-    rawContent: (item.msg as { content?: string }).content,
-    voiceText: processed?.voiceText,
-    otherInfo: processed?.otherInfo,
-  });
-}
-
-/** 内存投影：唤醒判定（与 group-merge.ts 的 groupMergeItemIsExplicitlyWoken 同形） */
-function memoryIsWoken(item: MemoryItem): boolean {
-  const state = item.ctx.state as {
-    mention?: { wasMentioned?: boolean; implicit?: boolean };
-    nameMentioned?: boolean;
-  };
-  return isGroupBatchExplicitlyWoken({
-    mentionState: state.mention,
-    nameMentioned: state.nameMentioned,
-    eventMentioned: detectEventMention({
-      eventType: (item.msg as { rawEventType?: string }).rawEventType,
-      mentions: (item.msg as { mentions?: Array<{ is_you?: boolean }> }).mentions,
-    }),
+    return {
+      ctx,
+      msg,
+      account: {} as GroupMergeItem['account'],
+      runtime: {} as GroupMergeItem['runtime'],
+      cfg: {},
+      receivedAtMs: m.receivedAtMs,
+    };
   });
 }
 
@@ -261,6 +246,11 @@ await test('保留的导出名只能是适配映射（函数体引用共享函�
   assert.ok(
     MERGE.includes('mentionState: item.ctx.state.mention'),
     '内存唤醒适配必须读 ctx.state.mention（载荷快照的同值来源）',
+  );
+  assert.match(
+    MERGE,
+    /nameMentioned:\s*\(?\s*item\.ctx\.state[^,\n]*\.nameMentioned/,
+    '内存唤醒适配的 nameMentioned 必须读 ctx.state 的称呼唤醒字段（不得硬编码恒值——行为级等价用例之外的第二道静态锚点）',
   );
   assert.ok(MERGE.includes('trimGroupBatchToCapacity('), '内存路径的裁剪必须走共享循环');
   assert.ok(MERGE.includes('isGroupBatchExplicitlyWoken('), '内存路径的唤醒必须走共享管线');
@@ -462,7 +452,7 @@ await test('裁剪等价：durable 适配与内存适配的 kept / dropped 完�
     items: toMemoryItems(logical),
     maxBatchSize: 10,
     maxBodyChars: 8000,
-    bodySizeOf: memoryBodySize,
+    bodySizeOf: groupMergeItemBodySize,
   });
   assert.equal(durable.dropped, 2, '12 条 / 上限 10 应丢弃最早的 2 条（体量分量在此场景不绑定字数上限）');
   assert.deepEqual(
@@ -485,7 +475,7 @@ await test('裁剪等价：正文字数上限绑定的场景同样一致', () =>
     items: toMemoryItems(logical),
     maxBatchSize: 10,
     maxBodyChars: 300,
-    bodySizeOf: memoryBodySize,
+    bodySizeOf: groupMergeItemBodySize,
   });
   // 最新一条 100 < 300 保留；下一条 6000 使累计超限 ⇒ 停止
   assert.deepEqual(durable.kept.map((mm) => mm.payload.messageId), ['s4']);
@@ -514,7 +504,7 @@ await test('体量投影等价：rawContent ≡ String(msg.content)（≠ 清洗
     if (m.sanitized !== undefined && m.sanitized !== m.rawContent) {
       assert.notEqual(payload.rawContent, payload.content, `陷阱消息的原始/清洗正文必须可区分：${m.messageId}`);
     }
-    // durable 体量（生产适配器的投影）≡ 内存体量（活上下文投影）
+    // durable 体量（生产适配器的投影）≡ 内存体量（同一份生产口径的内存适配）
     const processed = payload.processedAttachments as { voiceText?: string; otherInfo?: string } | undefined;
     const durableSize = groupBatchBodySizeOf({
       rawContent: payload.rawContent,
@@ -522,7 +512,7 @@ await test('体量投影等价：rawContent ≡ String(msg.content)（≠ 清洗
       otherInfo: processed?.otherInfo,
     });
     const item = toMemoryItems([m])[0]!;
-    assert.equal(durableSize, memoryBodySize(item), `体量投影必须逐条一致：${m.messageId}`);
+    assert.equal(durableSize, groupMergeItemBodySize(item), `体量投影必须逐条一致：${m.messageId}`);
     // mention 快照 ≡ 活 ctx.state.mention（严格 true 归一同形）
     const liveMention = (ctx.state as { mention?: { wasMentioned?: boolean; implicit?: boolean } }).mention;
     assert.deepEqual(
@@ -538,14 +528,14 @@ await test('体量投影等价：rawContent ≡ String(msg.content)（≠ 清洗
   }
 });
 
-await test('唤醒等价：durable isExplicitlyWoken(载荷) ≡ 内存投影（逐条、全来源覆盖）', () => {
+await test('唤醒等价：durable isExplicitlyWoken(载荷) ≡ 内存生产适配器（逐条、全来源覆盖）', () => {
   const logical = equivalenceFixture();
   const payloads = toDurableMembers(logical).map((mm) => mm.payload);
   const items = toMemoryItems(logical);
   const expected = [false, true, true, true, true, true, false, false, false, false, false, false];
   for (let i = 0; i < logical.length; i += 1) {
     const durableWake = isExplicitlyWoken(payloads[i]!);
-    const memoryWake = memoryIsWoken(items[i]!);
+    const memoryWake = groupMergeItemIsExplicitlyWoken(items[i]!);
     assert.equal(durableWake, memoryWake, `唤醒判定必须逐条一致：${logical[i]!.messageId}`);
     assert.equal(durableWake, expected[i]!, `唤醒期望值（来源：${logical[i]!.messageId}）`);
   }
@@ -560,7 +550,7 @@ await test('mention 状态缺省：两条路径一致判为不唤醒（载荷 ??
   assert.deepEqual(payload.mention, { wasMentioned: false, implicit: false });
   const item = toMemoryItems([m])[0]!;
   (item.ctx.state as { mention?: unknown }).mention = undefined;
-  assert.equal(isExplicitlyWoken(payload), memoryIsWoken(item));
+  assert.equal(isExplicitlyWoken(payload), groupMergeItemIsExplicitlyWoken(item));
   assert.equal(isExplicitlyWoken(payload), false);
 });
 
