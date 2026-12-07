@@ -7,8 +7,9 @@
  * 2. **无直发快路径**（源码级）：群路径不存在"绕过持久化队列直接 dispatch"
  *    的分支——入队结果只有 handled / not_applicable 两态（#153：持久化
  *    不可用不再回落内存合批，非 handled 统一直发交框架队列）。
- * 3. **配置面零变更**：`openclaw.plugin.json` 的 coalesce 段（顶层 +
- *    accounts.<id> 两处）逐字未变。
+ * 3. **配置面**：`openclaw.plugin.json` 的 coalesce 段（顶层 +
+ *    accounts.<id> 两处）两处逐字一致；`maxHoldMs` 已随 #153 PR-B 删除
+ *    （残留配置会被框架拒收）。
  * 4. **legacy strategy:'framework' 路径不变**：显式交回框架队列 ⇒
  *    不进 durable 路径（not_applicable）。
  * 5. **R-A**：空闲群单条 @ 消息 ⇒ 一条 turn、一次回复、锚点 = 该条 msgId。
@@ -67,6 +68,10 @@ function stripComments(src: string): string {
  * #183 评审补强：群分支的 else 直发块必须是「裸的」`await dispatchNow();`——
  * 与 `tests/group-ingress-degraded-dispatch.test.ts` 共用同一正则口径
  * （两处守卫不漂移）。计数断言可被「包进永假条件」绕过，故需形态断言兜底。
+ *
+ * ⚠️ 形态锁**有意保守**：`else { await dispatchNow(); return; }`、无花括号的
+ * `else await dispatchNow();` 都会被误拒——改 else 块须同步更新两处守卫
+ * （本文件与 `tests/group-ingress-degraded-dispatch.test.ts` 同口径）。
  */
 const BARE_ELSE_DIRECT_DISPATCH_RE = /else\s*\{\s*await\s+dispatchNow\(\)\s*;?\s*\}/;
 
@@ -167,9 +172,9 @@ await test('enqueueDurableGroupInbound 的结果只有两态', async () => {
   assert.equal(typeof mod.enqueueDurableGroupInbound, 'function');
 });
 
-group('配置面零变更');
+group('配置面（#153 PR-B：maxHoldMs 已删除）');
 
-await test('openclaw.plugin.json 的 coalesce 段逐字未变', () => {
+await test('openclaw.plugin.json 的 coalesce 段：maxHoldMs 不存在、两处仍逐字一致', () => {
   const manifest = JSON.parse(readSrc('openclaw.plugin.json'));
   const top = manifest.channelConfigs.qqbot.schema.properties.groups.additionalProperties.properties.coalesce;
   const acc = manifest.channelConfigs.qqbot.schema.properties.accounts.additionalProperties.properties.groups.additionalProperties.properties.coalesce;
@@ -177,7 +182,7 @@ await test('openclaw.plugin.json 的 coalesce 段逐字未变', () => {
     assert.deepEqual(seg.properties.strategy.enum, ['framework', 'plugin']);
     assert.deepEqual(seg.properties.enabled.type, 'boolean');
     assert.ok(seg.properties.maxBatchSize);
-    assert.ok(seg.properties.maxHoldMs);
+    assert.ok(!('maxHoldMs' in seg.properties), 'maxHoldMs 已随 #153 PR-B 删除（残留配置会被框架拒收）');
   }
   // 两处必须逐字一致
   assert.deepEqual(top, acc);

@@ -195,17 +195,12 @@
                     "strategy": {
                       "type": "string",
                       "enum": ["framework", "plugin"],
-                      "description": "合并执行位置：plugin=插件侧合批（该群 agent 忙时到达的消息攒成一批，turn 结束后一次性发出，可跨发言人合并）；framework=交回框架 followup 队列的 collect 模式（默认 plugin）"
+                      "description": "合并执行位置：plugin=插件侧合批（持久化入站队列按群攒批，agent 忙时可跨发言人合并）；framework=交回框架 followup 队列（默认 plugin）"
                     },
                     "maxBatchSize": {
                       "type": "integer",
                       "minimum": 1,
                       "description": "单批最多合并多少条群消息（默认 10）。超出时丢弃较早的消息，并在正文留一行丢弃说明"
-                    },
-                    "maxHoldMs": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "description": "单批最长持有时长（毫秒，默认 300000=5 分钟）。turn 永久挂起时的兜底强制冲刷；0=只在 turn 结束时发"
                     }
                   },
                   "description": "群消息合并配置（覆盖账号级）"
@@ -339,17 +334,12 @@
               "strategy": {
                 "type": "string",
                 "enum": ["framework", "plugin"],
-                "description": "合并执行位置：plugin=插件侧合批（该群 agent 忙时到达的消息攒成一批，turn 结束后一次性发出，可跨发言人合并）；framework=交回框架 followup 队列的 collect 模式（默认 plugin）"
+                "description": "合并执行位置：plugin=插件侧合批（持久化入站队列按群攒批，agent 忙时可跨发言人合并）；framework=交回框架 followup 队列（默认 plugin）"
               },
               "maxBatchSize": {
                 "type": "integer",
                 "minimum": 1,
                 "description": "单批最多合并多少条群消息（默认 10）。超出时丢弃较早的消息，并在正文留一行丢弃说明"
-              },
-              "maxHoldMs": {
-                "type": "integer",
-                "minimum": 0,
-                "description": "单批最长持有时长（毫秒，默认 300000=5 分钟）。turn 永久挂起时的兜底强制冲刷；0=只在 turn 结束时发"
               }
             }
           },
@@ -687,17 +677,12 @@
                           "strategy": {
                             "type": "string",
                             "enum": ["framework", "plugin"],
-                            "description": "合并执行位置：plugin=插件侧合批（该群 agent 忙时到达的消息攒成一批，turn 结束后一次性发出，可跨发言人合并）；framework=交回框架 followup 队列的 collect 模式（默认 plugin）"
+                            "description": "合并执行位置：plugin=插件侧合批（持久化入站队列按群攒批，agent 忙时可跨发言人合并）；framework=交回框架 followup 队列（默认 plugin）"
                           },
                           "maxBatchSize": {
                             "type": "integer",
                             "minimum": 1,
                             "description": "单批最多合并多少条群消息（默认 10）。超出时丢弃较早的消息，并在正文留一行丢弃说明"
-                          },
-                          "maxHoldMs": {
-                            "type": "integer",
-                            "minimum": 0,
-                            "description": "单批最长持有时长（毫秒，默认 300000=5 分钟）。turn 永久挂起时的兜底强制冲刷；0=只在 turn 结束时发"
                           }
                         },
                         "description": "群消息合并配置（覆盖账号级）"
@@ -810,17 +795,12 @@
                     "strategy": {
                       "type": "string",
                       "enum": ["framework", "plugin"],
-                      "description": "合并执行位置：plugin=插件侧合批（该群 agent 忙时到达的消息攒成一批，turn 结束后一次性发出，可跨发言人合并）；framework=交回框架 followup 队列的 collect 模式（默认 plugin）"
+                      "description": "合并执行位置：plugin=插件侧合批（持久化入站队列按群攒批，agent 忙时可跨发言人合并）；framework=交回框架 followup 队列（默认 plugin）"
                     },
                     "maxBatchSize": {
                       "type": "integer",
                       "minimum": 1,
                       "description": "单批最多合并多少条群消息（默认 10）。超出时丢弃较早的消息，并在正文留一行丢弃说明"
-                    },
-                    "maxHoldMs": {
-                      "type": "integer",
-                      "minimum": 0,
-                      "description": "单批最长持有时长（毫秒，默认 300000=5 分钟）。turn 永久挂起时的兜底强制冲刷；0=只在 turn 结束时发"
                     }
                   }
                 },

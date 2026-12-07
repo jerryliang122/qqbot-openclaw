@@ -239,10 +239,10 @@ function resolveTargetHandler(path: string, accountId: string): WebhookRequestHa
  * webhook 派发的 detached 准入根持有上限（ms）——**总预算**：delegate race
  * 与登记表 settle 共享同一 deadline，不是两段各计一份。
  *
- * detached 根需要覆盖到框架 enqueue；入站链 settle 的最长正常路径是群合批
- * （maxHoldMs 默认 300s 兜底 + 批次 dispatch），360s 留出余量。超限即放弃
- * 持有——未入队的工作将以无根身份继续（群合批的批次派发另有 detached
- * 包裹兜底，见 src/features/group-merge.ts 的 onFlush completion）。
+ * detached 根需要覆盖到框架 enqueue；入站链 settle 的最长正常路径是持久化
+ * 入站的批次派发（合批窗口上限 60s + 批次 dispatch），360s 留出余量。超限
+ * 即放弃持有——未入队的工作将以无根身份继续（群合批路径曾有自己的 detached
+ * 包裹兜底，见 src/features/detached-webhook-work.ts；该路径已按 #153 删除）。
  */
 const WEBHOOK_DISPATCH_HOLD_MS_DEFAULT = 360_000;
 

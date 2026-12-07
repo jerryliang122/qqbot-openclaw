@@ -2,8 +2,8 @@
  * 群聊/私聊差异化处理测试
  *
  * 验证：
- * 1. 群消息合并配置解析（enabled / strategy / maxBatchSize / maxHoldMs）
- * 2. 插件侧群合批存在且 strategy 双档可切换（plugin / framework）
+ * 1. 群消息合并配置解析（enabled / strategy / maxBatchSize；maxHoldMs 已随 #153 PR-B 删除）
+ * 2. 插件侧群合批由持久化入站队列承载且 strategy 双档可切换（plugin / framework）
  * 3. 私聊消息使用 exclusive admission，用户可以"插嘴"
  * 4. sessionKey 根据群聊/私聊生成不同格式
  *
@@ -57,7 +57,7 @@ async function main(): Promise<void> {
     assert.equal(defaultConfig.enabled, true);
     assert.equal(defaultConfig.strategy, 'plugin');
     assert.equal(defaultConfig.maxBatchSize, 10);
-    assert.equal(defaultConfig.maxHoldMs, 300_000);
+    assert.equal('maxHoldMs' in defaultConfig, false, 'maxHoldMs 已随 #153 PR-B 删除');
 
     // 群级配置覆盖
     const groupConfig = resolveGroupCoalesceConfig(cfg, 'GROUP_123', 'default');
@@ -68,9 +68,10 @@ async function main(): Promise<void> {
     assert.equal(resolveGroupCoalesceEnabled(cfg, 'GROUP_123', 'default'), false);
   });
 
-  // 测试 1b: 插件侧群合批存在（2026-10-23 起，群合并在插件侧完成）
+  // 测试 1b: 插件侧群合批由持久化入站队列承载（2026-10-23 起，群合并在插件侧完成；
+  // 内存合批回落路径已按 #153 PR-B 删除）
   await test('插件侧群合批模块存在且 strategy 双档可切换', async () => {
-    // 旧的 message-coalescer 仍不存在（职责已迁移到 features/group-merge.ts）
+    // 旧的 message-coalescer 仍不存在（职责已迁移到持久化入站队列）
     let legacyImportFailed = false;
     try {
       await import('../src/features/message-coalescer.js');
@@ -79,9 +80,8 @@ async function main(): Promise<void> {
     }
     assert.ok(legacyImportFailed, 'message-coalescer 模块应已不存在');
 
-    const mod = await import('../src/features/group-merge.js');
-    assert.equal(typeof mod.enqueueGroupInboundMessage, 'function', '群合批入口应存在');
-    assert.equal(typeof mod.flushGroupMergeQueue, 'function', '群合批冲刷入口应存在');
+    const { enqueueDurableGroupInbound } = await import('../src/features/ingress-queue.js');
+    assert.equal(typeof enqueueDurableGroupInbound, 'function', 'durable 入队入口应存在（群合批的唯一插件侧承载）');
 
     const { resolveGroupConfigFromAccount } = await import('../src/config.js');
     const account = {

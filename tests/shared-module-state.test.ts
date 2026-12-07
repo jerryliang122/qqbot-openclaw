@@ -692,8 +692,6 @@ const REQUIRED_SHARED_KEYS: Array<[string, string]> = [
   ['src/features/access-notice.ts', 'accessNotice.lastSentAt'],
   ['src/features/access-notice.ts', 'accessNotice.dailyCounters'],
   ['src/features/access-notice.ts', 'accessNotice.tokenSeq'],
-  ['src/features/group-merge.ts', 'groupMerge.debouncers'],
-  ['src/features/group-merge.ts', 'groupMerge.activeCompletions'],
   ['src/features/group-mode-store.ts', 'groupModeStore.store'],
   ['src/features/group-session-busy.ts', 'groupSessionBusy.inflight'],
   ['src/features/group-session-busy.ts', 'groupSessionBusy.idleListeners'],

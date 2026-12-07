@@ -31,7 +31,7 @@ import type { HistoryEntry, QQBotInboundMessage, ResolvedQuote } from '@tencent-
 import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import type { AssembledBody } from '../dispatch/body-assembler.js';
 import type { ProcessedAttachments } from '../middleware/attachment.js';
-import { isBypassGroupItem } from './group-merge.js';
+import { isBypassGroupItem } from './group-inbound-shared.js';
 import type { RoomEventPolicy } from './room-event.js';
 
 /** 载荷版本。**不认识的版本一律判为不可重试**（避免无限重投打转） */
@@ -145,7 +145,7 @@ export function buildIngressPayload(params: {
     mentionPatterns: state.mentionPatterns as string[] | undefined,
     history: state.history as HistoryEntry[] | undefined,
     roomEventPolicy: state.roomEventPolicy as RoomEventPolicy | undefined,
-    bypass: isBypassGroupInbound({
+    bypass: isBypassGroupItem({
       ctx,
       msg,
       accountId: params.accountId,
@@ -156,23 +156,12 @@ export function buildIngressPayload(params: {
 }
 
 /**
- * 该条群消息是否**旁路**（不参与合批，必须单独成轮）。
- *
- * 判定口径**共用**内存合批路径的实现（features/group-merge.ts 的
- * isBypassGroupItem）——两处各写一份必然漂移。
+ * 旁路判定直接调共享模块 `group-inbound-shared.ts` 的 `isBypassGroupItem`
+ * （单一事实源——历史上曾与内存合批路径共用，该路径已按 #153 删除）。
  *
  * ⚠️ 判定必须在**入队时**做：合批发生在 claim 之后，那时读不到活状态
  * （pending question store 是进程内的、附件是活对象）。
  */
-function isBypassGroupInbound(params: {
-  ctx: MiddlewareContext;
-  msg: QQBotInboundMessage;
-  accountId: string;
-  groupOpenid: string;
-  cfg?: Record<string, unknown>;
-}): boolean {
-  return isBypassGroupItem({ ...params, cfg: params.cfg });
-}
 
 /**
  * 解码载荷。

@@ -83,12 +83,6 @@ export interface GroupCoalesceConfig {
    * 并在合并正文里留一行丢弃说明（避免模型静默缺内容）。
    */
   maxBatchSize?: number;
-  /**
-   * 单批最长持有时长（毫秒，默认 300000 = 5 分钟）。这是对"直到 turn
-   * 结束才一次性全发"的兜底：turn 永久挂起时批次会滞留内存且随进程
-   * 重启丢失。0 = 永不强制冲刷（只在 turn 结束时发）。
-   */
-  maxHoldMs?: number;
 }
 
 /** 单个群的配置 */

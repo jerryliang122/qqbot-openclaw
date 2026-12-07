@@ -32,7 +32,8 @@
  *  F. money test（子进程加载真实 openclaw dist 的准入状态机）：
  *     fire-and-forget 链在根释放后 enqueue 判 closed=true（复现 bug）；
  *     runDetachedWebhookWork + 回调内 await 工作期间判 closed=false（修法）；
- *  G. withDetachedWebhookWork（group-merge 冲刷的包裹原语，评审意见 1）：
+ *  G. withDetachedWebhookWork（detached 包裹原语，评审意见 1；历史消费方
+ *     group-merge 冲刷已随内存合批路径按 #153 PR-B 删除）：
  *     包裹 / 直跑降级 / 真实默认 loader。
  *
  * 运行方式: npx tsx tests/webhook-detached-dispatch.test.ts
@@ -752,7 +753,7 @@ await test('runDetachedWebhookWork 回调内 await 工作期间判 closed=false�
   assert.equal(result.duringWork, false, 'detached 回调内 await 工作期间准入必须开放（修法依据）');
 });
 
-group('G. withDetachedWebhookWork（群合批冲刷的包裹原语，评审意见 1）');
+group('G. withDetachedWebhookWork（detached 包裹原语，评审意见 1）');
 
 await test('包裹：run 在 guards 回调内执行并 await 完成', async () => {
   const logger = fakeLogger();

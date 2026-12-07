@@ -1,20 +1,18 @@
 /**
- * 群合批的**容量裁剪与唤醒判定**——durable 持久化路径与内存回落路径共用的
- * 单一事实源（issue #147 B1）。
+ * 群合批的**容量裁剪与唤醒判定**——durable 持久化路径的单一事实源
+ * （issue #147 B1）。
  *
  * ## 为什么单独成模块（无环共享）
  *
- * 群消息合批有两条路径：
- * - **durable 持久化路径**（`ingress-batcher.ts`）：条目是入队时冻结的载荷
- *   快照（`QQBotIngressPayload`，见 `ingress-payload.ts`）；
- * - **内存回落路径**（`group-merge.ts`）：条目是活上下文（`GroupMergeItem`，
- *   `ctx.state` / `msg` 仍在手）。
- *
- * 两条路径此前各持一份 `trimToCapacity` 与 `isExplicitlyWoken`——同义、但
- * 引用面不等价（payload 快照字段 vs 活 ctx/msg 字段），两份实现必然漂移。
- * 本模块把**判定管线**收成一份；各路径保留自己的**适配映射**（快照/活字段
- * → 本模块的窄入参），与 `arrival-stamp.ts`（本地到达戳）、
- * `group-merge-window.ts`（合批窗口）的无环下沉同款。
+ * 群消息合批的 durable 路径（`ingress-batcher.ts`）：条目是入队时冻结的
+ * 载荷快照（`QQBotIngressPayload`，见 `ingress-payload.ts`）。
+ * 历史上内存合批回落路径（`group-merge.ts`，活上下文条目）与 durable 路径
+ * 各持一份 `trimToCapacity` 与 `isExplicitlyWoken`——同义、但引用面不等价
+ * （payload 快照字段 vs 活 ctx/msg 字段），两份实现必然漂移。#147 B1 把
+ * **判定管线**收成本模块、各路径保留自己的**适配映射**（快照/活字段 →
+ * 本模块的窄入参），与 `arrival-stamp.ts`（本地到达戳）、
+ * `group-merge-window.ts`（合批窗口）的无环下沉同款。内存合批路径已按
+ * issue #153 删除——本模块现为 durable 单消费者，适配映射只留快照侧。
  *
  * ## canonical 语义 = durable 快照侧
  *
@@ -23,16 +21,14 @@
  *   冻结）+ 语音转写全文（`voiceText`）+ 其他附件描述（`otherInfo`）。
  *   **不是清洗后正文**（`ctx.message.content` / 载荷 `content`——那是
  *   mention 清洗后的投影，体量口径不取它）。
- * - **唤醒判定的 mention 状态读快照口径**（`ctx.state.mention` 的
- *   wasMentioned / implicit；durable 是入队时冻结的 `payload.mention`，
- *   内存路径 flush 时读的活 `ctx.state.mention` 与快照同值——缓冲期间
- *   无人改写）。
+ * - **唤醒判定的 mention 状态读快照口径**（durable 是入队时冻结的
+ *   `payload.mention` / `payload.nameMentioned`）。
  *
  * ## 零依赖（无环的前提）
  *
  * 本模块**不得 import 任何相对路径模块**——包括 `ingress-*`、
- * `group-merge.ts`（那是环的来向）、`room-event.ts`（`resolveWakeDecision`）
- * 与 `utils/mention.ts`（`detectEventMention`）。由此：
+ * `room-event.ts`（`resolveWakeDecision`）与 `utils/mention.ts`
+ * （`detectEventMention`）。由此：
  * - 事件级 @ 判定（`eventMentioned`）由调用点经 `utils/mention.ts` 的
  *   `detectEventMention` 计算后传入（该工具保持单一实现）；
  * - 唤醒布尔管线在本模块内联，其布尔结论与 `room-event.ts`
@@ -40,7 +36,7 @@
  *   `tests/group-batch-shared.test.ts` 的全组合矩阵锁定：改
  *   `resolveWakeDecision` 的布尔语义时矩阵必红，不会静默漂移。
  *   `resolveWakeDecision` 本体仍是门控 / 入站分类 / body 组装的唯一口径
- *   来源，本模块不替代它，只收**两条合批路径**的成员级判定。
+ *   来源，本模块不替代它，只收合批路径的成员级判定。
  */
 
 /** 正文体量的窄入参（canonical = durable 快照侧：平台原始正文） */
@@ -78,9 +74,9 @@ export function groupBatchBodySizeOf(input: GroupBatchBodySizeInput): number {
  * **单条超限的消息仍会保留**（不因超上限而整批丢弃）。
  * `maxBodyChars <= 0` ⇒ 字数上限不生效（只按条数裁）。
  *
- * 条目类型泛型——durable（`BatchMember`）与内存（`GroupMergeItem`）各自
- * 传入 `bodySizeOf` 适配映射（内部用 `groupBatchBodySizeOf` 投影各自的
- * 数据面）。
+ * 条目类型泛型——调用方传入 `bodySizeOf` 适配映射（durable 用
+ * `BatchMember` 投影载荷快照数据面；内存条目适配已随内存合批路径按
+ * #153 删除）。
  */
 export function trimGroupBatchToCapacity<T>(params: {
   items: readonly T[];

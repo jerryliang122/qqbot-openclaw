@@ -610,8 +610,8 @@ export async function dispatchToOpenClaw(
   const routeAccountId = route.accountId ?? account.accountId;
 
   // 跨发言人合批：载体 ctx.state 携带去重 sender 清单（载体排最后，由
-  // features/group-merge.ts / ingress-batcher.ts 写入）；单条/未合批回退为
-  // 载体 sender 本身。参与者证据走 core 原生数组语义（评审 #3）。
+  // ingress-batcher.ts 写入）；单条/未合批回退为载体 sender 本身。参与者
+  // 证据走 core 原生数组语义（评审 #3）。
   const stashedParticipants = (ctx.state as Record<string, unknown>).ingressParticipants;
   const ingressParticipants = Array.isArray(stashedParticipants)
     ? (stashedParticipants as unknown[]).filter((s): s is string => typeof s === 'string' && s.length > 0)
@@ -1247,17 +1247,19 @@ export async function dispatchToOpenClaw(
   // ── 群 turn 在途标记（"正在工作"信号，2026-10-23）──
   // 框架没有向通道插件暴露"某会话是否正在工作"的查询 API，但插件自己知道：
   // 下面的 `await adapters.inboundRun!(...)` 在**该 turn 被采纳并跑完**时
-  // resolve。计数供 features/group-merge.ts 判定"该攒批还是直发"，并在归零
-  // 时触发合批冲刷（turn 结束 → 攒下的消息一次性发出）。
+  // resolve。该信号在群合批仍走插件侧的年代供内存合批路径判定"该攒批还是
+  // 直发"并在归零时触发冲刷——内存合批已按 #153 删除，本模块现为
+  // **只写不读**（调用点贴着 custody「dispatch 入口 → markGroupTurnStarted
+  // 零 await」红线，清理见 issue #178）。
   // ⚠️ 被框架**排队**（defer）的 turn 会在仅入队时就 resolve ⇒ busy 提前
   //    归零（口径失真，详见 features/group-session-busy.ts 头注释）。
   //
   // **标记点必须紧贴 try/finally**（评审修复）：早前放在函数入口，与
   // 归零点之间隔着数百行同步代码——其中任一处同步抛错都会让异常直接
-  // 传播出本函数、finally 根本不执行 ⇒ 该群 busy 永久为 1 ⇒ 之后所有
-  // 群消息全部进批、且只能靠 maxHoldMs 兜底放出（系统性延迟 5 分钟，
-  // 静默无感）。挪到 try 前无行为差异：此处到 try 之间全是同步代码
-  // （无顶层 await），单线程下不会有别的入站消息在此窗口被处理。
+  // 传播出本函数、finally 根本不执行 ⇒ 该群 busy 永久为 1（内存合批
+  // 年代会借此兜底放出批次；路径已删，历史见 #153）。挪到 try 前无行为
+  // 差异：此处到 try 之间全是同步代码（无顶层 await），单线程下不会有
+  // 别的入站消息在此窗口被处理。
   // ⚠️ 「dispatch 入口 → 本标记之间零 await」是不变量（评审 #4）：上游的
   // channelIngress evidence resolve 只启动 promise、不在此窗口 await（结果
   // 在 try 内取用）；新增逻辑若需 await，必须放到 markGroupTurnStarted 之后。

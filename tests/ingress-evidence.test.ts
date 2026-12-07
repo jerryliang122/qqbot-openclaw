@@ -22,7 +22,7 @@
  *      probe 缺失 / participants 为空 / resolver 空返回（与超时分日志），全部
  *      返回 undefined 且不抛；
  *    - 16 上限裁剪；共享截止时间；错误脱敏（不落完整 openid/sessionKey）。
- * 4. buildIngressParticipants（group-merge）：去重 / 载体末位 / 载体重复折叠。
+ * 4. buildIngressParticipants（group-inbound-shared）：去重 / 载体末位 / 载体重复折叠。
  *
  * 运行方式: npx tsx tests/ingress-evidence.test.ts
  */
@@ -57,7 +57,7 @@ const {
   resolveAccessPolicyInput,
   resolveIngressEvidence,
 } = await import('../src/dispatch/ingress-evidence.ts');
-const { buildIngressParticipants } = await import('../src/features/group-merge.ts');
+const { buildIngressParticipants } = await import('../src/features/group-inbound-shared.ts');
 
 // ── 基础桩 ──
 
@@ -497,7 +497,7 @@ await test('全部失败（单参与者=载体）→ undefined', async () => {
   assert.equal(result, undefined);
 });
 
-// ── 6. buildIngressParticipants（合批写入侧）──
+// ── 6. buildIngressParticipants（群合批的参与者清单写入侧）──
 
 group('buildIngressParticipants: 去重与载体末位');
 

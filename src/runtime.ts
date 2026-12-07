@@ -36,8 +36,8 @@ function installExitHooksOnce(): void {
   // plugin-logger → runtime → inbound-debounce → dispatch → plugin-logger
   // （静态边会让 dispatch 图内的模块顶层求值撞上未初始化的 plugin-logger，
   // tsx/esbuild 下表现为 `__name is not a function`，见 CI 事故）。
-  // 群合批缓冲同理（features/group-merge.ts 依赖 dispatch）——一并冲刷，
-  // 否则退出时攒批的群消息会随进程消失。
+  // （群内存合批缓冲曾在此一并冲刷——features/group-merge.ts 依赖 dispatch；
+  //  该路径已按 #153 删除，持久化不可用时群消息直发交框架会话队列。）
   // 已知用户记账只补一次：flushKnownUsers 每次都做文件 IO，而 beforeExit
   // 处理器里安排的 IO 会让 beforeExit 再次触发 ⇒ 不加幂等守卫会无限循环。
   let knownUsersFlushAttempted = false;
@@ -45,10 +45,6 @@ function installExitHooksOnce(): void {
     try {
       const m = await import("./features/inbound-debounce.js");
       await m.flushAllC2CInboundDebouncers();
-    } catch {}
-    try {
-      const m = await import("./features/group-merge.js");
-      await m.flushAllGroupMergeQueues();
     } catch {}
     // 群聊持久化入站：先把队列里 pending 的行派发出去，再停 drain。
     // （不冲刷的话，退出时已落盘但未派发的群消息会一直留在队列里，

@@ -94,9 +94,10 @@
  * per-message 记账（msgid-cache 被动锚点登记、recordKnownUser、群模式
  * 推断）在 enqueue 之前由 handleMessage 照常逐条立即执行，不受防抖影响。
  *
- * 群聊不经过本模块（群走 features/group-merge.ts 的插件侧合批：忙时攒批、
- * turn 结束一次性发出，可跨发言人合并——框架的 collect 队列按 senderId
- * 分组、遇首个不同键即断，跨发言人合并不了）。
+ * 群聊不经过本模块（群走持久化入站队列：features/ingress-queue.ts +
+ * ingress-batcher.ts，按群攒批、可跨发言人合并——框架的 collect 队列按
+ * senderId 分组、遇首个不同键即断，跨发言人合并不了；插件内存合批已按
+ * #153 删除，持久化不可用时群消息直发交框架会话队列）。
  */
 import type { MiddlewareContext, QQBotInboundMessage } from '@tencent-connect/qqbot-nodejs';
 import type { PluginRuntime } from 'openclaw/plugin-sdk';
@@ -142,8 +143,8 @@ export interface C2CInboundDebounceItem {
   cfg: Record<string, unknown>;
   /**
    * 本地到达时刻（**排序权威**，issue #156）——构造 item 时同步捕获（任何
-   * await 之前），语义与 `GroupMergeItem.receivedAtMs` 同源（`arrival-stamp.ts`
-   * 单一实现；平台 timestamp 仅在戳缺失/非法时最后回落）。
+   * await 之前），语义与 durable 载荷的 `receivedAtMs` 同源
+   * （`arrival-stamp.ts` 单一实现；平台 timestamp 仅在戳缺失/非法时最后回落）。
    */
   receivedAtMs: number;
   /** 完成信号（enqueueC2CInboundMessage 内部创建，onFlush/onError/onCancel resolve） */
@@ -424,7 +425,7 @@ function getOrCreateDebouncer(item: C2CInboundDebounceItem, initialDebounceMs: n
           }
           const last = items[items.length - 1]!;
           // anchorMsgId 刻意不截短：messageId 是被动回复锚点、非 openid 语境
-          // 标识符，排障时要与平台侧 msg_id 完整关联（与 group-merge 同口径）
+          // 标识符，排障时要与平台侧 msg_id 完整关联（与群入站路径同口径）
           dlog?.info(
             `[inbound-debounce] merged ${items.length} c2c messages sender=${shortId(last.msg.senderId)} anchorMsgId=${last.msg.messageId}`,
           );

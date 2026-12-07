@@ -25,8 +25,10 @@
  * 3. 回落：本地戳缺失/非法 ⇒ 平台 timestamp（单元）；`ctx.receivedAt` 缺失
  *    ⇒ 构造时刻兜底（集成，平台 timestamp 不参与排序）；
  * 4. 单条 flush 行为零变化（无分节头、锚点 = 自身、非法 timestamp 不炸）；
- * 5. 单一事实源：群路径与 c2c 共用同一实现（函数同一性 + 源码级委托断言 +
- *    `arrival-stamp.ts` 零依赖无环 + ingress 边界守卫同款正则）。
+ * 5. 单一事实源：群 durable 路径（ingress-queue）与 c2c 共用同一实现
+ *    （源码级委托断言 + `arrival-stamp.ts` 零依赖无环 + ingress 边界守卫
+ *    同款正则；群内存合批 `group-merge.ts` 曾是第三个消费方，已按
+ *    #153 PR-B 删除）。
  *
  * 运行方式: npx tsx tests/c2c-arrival-order.test.ts
  */
@@ -81,7 +83,6 @@ const {
   resetC2CInboundDebouncersForTest,
 } = await import('../src/features/inbound-debounce.ts');
 const { captureLocalArrivalMs, localArrivalMs } = await import('../src/features/arrival-stamp.ts');
-const { groupMergeArrivalMs } = await import('../src/features/group-merge.ts');
 const { _resetAdaptersCache } = await import('../src/adapter/resolve.ts');
 const { registerGateway } = await import('../src/outbound/outbound-service.ts');
 
@@ -330,26 +331,33 @@ await test('单条消息原样直发：无分节头、锚点 = 自身、非法 t
   assert.equal(params.raw.messageId, one.msg.messageId, '锚点 = 自身 messageId');
 });
 
-// ── 4. 单一事实源（群路径与 c2c 同源）──
+// ── 4. 单一事实源（群 durable 路径与 c2c 同源）──
 
 group('单一事实源：arrival-stamp.ts（无环共享模块）');
 
-await test('群路径与 c2c 用同一实现：groupMergeArrivalMs === localArrivalMs（函数同一性）', () => {
-  assert.equal(groupMergeArrivalMs, localArrivalMs, 'group-merge 的导出必须是共享模块的同一函数');
+await test('群 durable 路径与 c2c 用同一实现：到达戳捕获同源（arrival-stamp.ts）', () => {
   assert.equal(typeof captureLocalArrivalMs, 'function');
+  assert.equal(typeof localArrivalMs, 'function');
+  // 群 durable 路径：enqueueDurableGroupInbound 在构建载荷前同步捕获
+  // captureLocalArrivalMs(ctx)（行为级断言见 tests/durable-arrival-capture.test.ts；
+  // 载荷排序键 ingressPayloadOrderKey = 载荷冻结的 receivedAtMs）。
+  // c2c 路径：本文件 1-3 组的集成用例已断言 localArrivalMs 排序权威。
 });
 
-await test('源码级：两条路径都委托共享模块，不再各持一份实现', () => {
-  const groupSrc = readSrc('src/features/group-merge.ts');
+await test('源码级：c2c 与群 durable 两条路径都委托共享模块，不再各持一份实现', () => {
+  const queueSrc = readSrc('src/features/ingress-queue.ts');
   const debounceSrc = readSrc('src/features/inbound-debounce.ts');
   const stampSrc = readSrc('src/features/arrival-stamp.ts');
 
-  // group-merge：静态 import + 不保留自己的实现拷贝
-  assert.ok(groupSrc.includes("from './arrival-stamp.js'"), 'group-merge 必须静态 import 共享模块');
-  assert.ok(!/function\s+groupMergeArrivalMs/.test(groupSrc), 'group-merge 不得保留排序键实现拷贝');
-  assert.ok(!/function\s+captureLocalArrivalMs/.test(groupSrc), 'group-merge 不得保留捕获实现拷贝');
+  // 群 durable 路径（ingress-queue）：静态 import + 到达戳必须捕获自共享模块，
+  // 不得保留链尾打戳 / 平台 timestamp 排序拷贝（内存合批 group-merge.ts 已按
+  // #153 PR-B 删除，此前它也是本共享模块的消费方）
+  assert.ok(queueSrc.includes("from './arrival-stamp.js'"), 'ingress-queue 必须静态 import 共享模块');
+  assert.ok(queueSrc.includes('captureLocalArrivalMs'), '群 durable 入队路径必须同步捕获本地到达戳');
+  assert.ok(!/function\s+captureLocalArrivalMs/.test(queueSrc), 'ingress-queue 不得保留捕获实现拷贝');
+  assert.ok(!/Date\.parse\s*\(\s*\w*\.?timestamp/.test(queueSrc), 'ingress-queue 不得按平台 timestamp 排序');
 
-  // inbound-debounce：静态 import + 平台 timestamp 解析逻辑不得回潮
+  // c2c：静态 import + 平台 timestamp 解析逻辑不得回潮
   assert.ok(debounceSrc.includes("from './arrival-stamp.js'"), 'inbound-debounce 必须静态 import 共享模块');
   assert.ok(debounceSrc.includes('captureLocalArrivalMs'), '入队路径必须同步捕获本地到达戳');
   assert.ok(!/function\s+arrivalMs\s*\(/.test(debounceSrc), 'inbound-debounce 不得自持排序键实现');

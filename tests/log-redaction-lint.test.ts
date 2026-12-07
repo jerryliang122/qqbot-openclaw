@@ -10,8 +10,10 @@
  * 形态守卫：扫描我方管辖文件里 `info(`/`warn(`/`error(` 调用的模板字符串
  * 插值，裸插值 openid 语境标识符即红；显式包裹
  * `shortId(...)` / `sessionKeyDigest(...)` / `shortTarget(...)` 的白名单
- * 形态放行。扫描面是本分支管辖的 6 个文件——proactive.ts /
- * group-merge.ts 归其他 worker，不在此列（避免跨分支误报）。
+ * 形态放行。扫描面是本分支管辖的 6 个文件——proactive.ts 归其他 worker，
+ * 不在此列（避免跨分支误报）；群内存合批 group-merge.ts 曾同因跨分支
+ * 不扫描，该文件已随 #153 PR-B 删除，其 durable 侧等价脱敏守卫在
+ * `tests/ingress-queue.test.ts` 的「日志脱敏」组。
  *
  * 守卫有效性：下方「扫描器自检」组用合成违规片段验证其**能红**，
  * 不能只看它绿。
