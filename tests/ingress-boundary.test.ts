@@ -5,7 +5,8 @@
  * 1. **C2C 私聊零改动**（源码级）：`src/features/inbound-debounce.ts` 与
  *    `src/gateway/event-handlers.ts` 的 c2c 分支**不得**引用任何 ingress 模块。
  * 2. **无直发快路径**（源码级）：群路径不存在"绕过持久化队列直接 dispatch"
- *    的分支——入队结果只有 handled / not_applicable / unavailable 三态。
+ *    的分支——入队结果只有 handled / not_applicable 两态（#153：持久化
+ *    不可用不再回落内存合批，非 handled 统一直发交框架队列）。
  * 3. **配置面零变更**：`openclaw.plugin.json` 的 coalesce 段（顶层 +
  *    accounts.<id> 两处）逐字未变。
  * 4. **legacy strategy:'framework' 路径不变**：显式交回框架队列 ⇒
@@ -109,32 +110,35 @@ group('无直发快路径（源码级）');
 
 await test('群路径没有"绕过队列直接 dispatch"的分支', () => {
   const groupBranch = sliceGroupBranch(readSrc('src/gateway/event-handlers.ts'));
-  // 群分支里出现的 dispatchNow 只允许出现在两个受控位置：
-  // ① not_applicable（交回框架队列）② unavailable 且内存合批也没接住
+  // 群分支里出现的 dispatchNow 只允许出现在受控位置：
+  // 非 handled（not_applicable——不进 durable 路径或持久化不可用）⇒ 直发交
+  // 框架队列（#153 决策：不再回落内存合批，直发是唯一降级路径）
   const dispatchNowCalls = groupBranch.match(/await dispatchNow\(\)/g) ?? [];
-  assert.equal(dispatchNowCalls.length, 2, '群路径的直发点必须恰好两处且都受控');
-  assert.ok(groupBranch.includes("outcome === 'unavailable'"));
-  assert.ok(groupBranch.includes('not_applicable'));
+  assert.equal(dispatchNowCalls.length, 1, '群路径的直发点必须恰好一处（非 handled 统一直发）');
+  assert.ok(groupBranch.includes("outcome === 'handled'"));
+  assert.ok(!groupBranch.includes("'unavailable'"), '不得再按 unavailable 分流（#153）');
+  assert.ok(!groupBranch.includes('enqueueGroupInboundMessage'), '不得回落内存合批（#153）');
 });
 
 await test('"已持久化"分支绝不直发（handled ⇒ 只由 drain 派发）', () => {
   const groupBranch = sliceGroupBranch(readSrc('src/gateway/event-handlers.ts'));
   const handledIdx = groupBranch.indexOf("outcome === 'handled'");
-  const unavailableIdx = groupBranch.indexOf("outcome === 'unavailable'");
-  assert.ok(handledIdx > 0 && unavailableIdx > handledIdx, '未找到 handled / unavailable 分支');
-  const handledSegment = groupBranch.slice(handledIdx, unavailableIdx);
+  assert.ok(handledIdx > 0, '未找到 handled 分支');
+  const dispatchIdx = groupBranch.indexOf('await dispatchNow()');
+  assert.ok(dispatchIdx > handledIdx, '直发点必须位于 handled 判定之后（else 分支）');
+  const handledSegment = groupBranch.slice(handledIdx, dispatchIdx);
   assert.ok(
     !/dispatchNow/.test(handledSegment),
     'handled 分支不得直发：\n' + handledSegment,
   );
 });
 
-await test('enqueueDurableGroupInbound 的结果只有三态', async () => {
+await test('enqueueDurableGroupInbound 的结果只有两态', async () => {
   const mod = await import('../src/features/ingress-queue.js');
   const src = readSrc('src/features/ingress-queue.ts');
   assert.ok(src.includes("'handled'"));
   assert.ok(src.includes("'not_applicable'"));
-  assert.ok(src.includes("'unavailable'"));
+  assert.ok(!src.includes("'unavailable'"), '不得再有三态（#153：不可用统一直发）');
   assert.equal(typeof mod.enqueueDurableGroupInbound, 'function');
 });
 

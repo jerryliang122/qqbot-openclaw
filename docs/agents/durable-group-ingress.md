@@ -2,7 +2,7 @@
 
 > 深度参考文档。改群聊入站缓冲 / 合批 / 排序 / 幂等前必读。
 >
-> 状态：**已落地**（本 PR）。取代 `docs/agents/group-and-room-event.md` §「群消息合并在插件侧做」里描述的**纯内存**合批模型；内存合批保留为**降级路径**。
+> 状态：**已落地**（本 PR）。取代 `docs/agents/group-and-room-event.md` §「群消息合并在插件侧做」里描述的**纯内存**合批模型；内存合批曾保留为**降级路径**（**已按 issue #153 移除该回落，见 §6——不可用统一直发**）。
 
 ## 1. 为什么改（三个真缺陷）
 
@@ -37,7 +37,7 @@
 改造前的 busy 信号（`group-session-busy.ts`，per-群 in-flight 计数）**不再是群路径的忙闲判据**——durable 路径改用 **lane 是否有在途 claim**（`drain.activeLaneKeys()`）。⚠️ **但 busy 机制本身仍在生产运行**，只是退居二线：
 
 - `src/dispatch/dispatch.ts` 仍**无条件**调用 `markGroupTurnStarted` / `markGroupTurnFinished`（群 turn 进入/退出时打点）；
-- `src/features/group-merge.ts` 的内存回落路径仍用 `isGroupBusy(...)` 决定是否攒批；
+- `src/features/group-merge.ts` 的内存回落路径仍用 `isGroupBusy(...)` 决定是否攒批（**已按 #153 移除该回落路径**，`group-merge.ts` 代码随 PR-B 删除）；
 - `isIngressLaneBusy`（`src/features/ingress-queue.ts`，**唯一** `activeLaneKeys()` 调用点）**生产零调用**——只有 `tests/ingress-queue.test.ts` 在用。
 
 ⇒ 准确表述是「**退役的是 durable 路径的判据，不是 busy 机制本身**」；两条路径的 busy 口径不同，改动时别把「durable 用 lane claim」误读成「`group-session-busy.ts` 已成死代码」。
@@ -63,7 +63,7 @@ drain 领到队首行后：
 窗口时长 = **框架 `resolveInboundDebounceMs(cfg,'qqbot')`**（`src/features/ingress-batcher.ts` 的 `resolveGroupMergeWindowMs`）：
 
 - **不新增群专属配置键** ⇒ `openclaw.plugin.json` 的 `coalesce` 段（顶层 + `accounts.<id>` 两处）逐字不动 ⇒ `tests/manifest-config-schema.test.ts` 无需改动；
-- 用户已有的 `messages.inbound.byChannel.qqbot.debounceMs`（或 `messages.inbound.debounceMs`）旋钮**对两条路径都直接生效**——内存回落路径（`src/features/group-merge.ts`）此前用插件内硬编码的 `DEFAULT_GROUP_MERGE_WINDOW_MS`（3000），该常量已删除（issue #144），**降级期间旋钮同样生效**；
+- 用户已有的 `messages.inbound.byChannel.qqbot.debounceMs`（或 `messages.inbound.debounceMs`）旋钮**对两条路径都直接生效**——内存回落路径（`src/features/group-merge.ts`）此前用插件内硬编码的 `DEFAULT_GROUP_MERGE_WINDOW_MS`（3000），该常量已删除（issue #144），**降级期间旋钮同样生效**（⚠️ 内存回落路径已按 #153 移除——降级即直发交框架队列，不再有插件侧收集窗口）；
 - ⚠️ 框架该原语**默认返回 0**（不读插件默认、不套 c2c 的 3000）⇒ 未配框架 `messages.inbound.*` 时窗口为 0 ⇒ 领到队首行**即刻派发**（零延迟，与改造前的「空闲时零延迟直发」一致）；
 - 窗口上限 60s（框架 c2c 侧同款上限）——窗口过长会让「一条消息等窗口」变成用户可感知的延迟。
 
@@ -95,21 +95,20 @@ drain 领到队首行后：
 
 ## 6. 降级路径（不可用时的行为）
 
-core 的 loader 在部分路径下把 `openChannelIngressQueue` 打成 `unavailable(...)` stub（调用会抛）⇒ **必须探测**，不可用时回落：
+core 的 loader 在部分路径下把 `openChannelIngressQueue` 打成 `unavailable(...)` stub（调用会抛）⇒ **必须探测**，不可用时直发：
 
 ```
-enqueueDurableGroupInbound() → 'handled' | 'not_applicable' | 'unavailable'
+enqueueDurableGroupInbound() → 'handled' | 'not_applicable'
 ```
 
 | 结果 | 含义 | 调用方行为 |
 |---|---|---|
 | `handled` | 已持久化 | 后续由 drain 派发，**绝不直发** |
-| `not_applicable` | 非群消息 / `coalesce.strategy !== 'plugin'`（用户显式交回框架队列） | 直发（legacy 语义不变） |
-| `unavailable` | 队列 API 不可用或入队失败 | 回落内存合批（`enqueueGroupInboundMessage`），接不住再直发 |
+| `not_applicable` | 非群消息 / `coalesce.strategy !== 'plugin'`（用户显式交回框架队列）/ **持久化不可用（能力缺失 / 初始化失败 / 退避窗口）或入队失败** | 直发交框架会话队列 |
 
-**宁可失去耐久性，不可丢消息**——入队失败时必须回落而不是静默丢弃。⚠️ 但**「不可丢」是就"入队那一刻"而言**：回落路径保证消息**在本次进程内照常被派发**，不等于「重启也不丢」——内存合批的待发批次挂在进程内存上（`src/features/group-merge.ts` 的 `debouncers` map），**进程重启会丢掉尚未 flush 的批次**。这正是持久化路径要修的三个缺陷之一（§1 表里的「重启即蒸发」），降级期间该缺陷**原样回来**；到达序与幂等保证同理消失。
+**不可用 ⇒ 直发（issue #153 决策：统一到单一路径）**。曾经的第三态 `unavailable` 会回落内存合批（PR #71 第一代方案，#107 落地持久化时留下的兜底），#153 起移除该回落：持久化不可用时与 `coalesce.strategy:'framework'` 同款**直发交框架会话队列**——降级窗口内**无跨发言人合批**、每条消息各自成轮、串行与溢出按框架会话队列策略。**宁可失去耐久性，不可丢消息**——入队失败时必须直发而不是静默丢弃：直发把消息交进框架会话队列正常派发，只是放弃 durable 路径的到达序与批次保证。退避重试（#144）与 stub 分类（#151）保留，退避窗口内每条消息落一行 debug 日志。
 
-**降级期间与主路径保持同口径的三项**（前两项为 issue #144 criteria 3/4；第三项为 #147 B1）：
+**降级期间与主路径保持同口径的三项**（前两项为 issue #144 criteria 3/4；第三项为 #147 B1）——⚠️ 这三项描述的是**已按 #153 移除**的内存回落路径与主路径的对齐历史，保留作历史叙事（代码与键随 PR-B 删除）：
 
 - **排序权威 = 本地到达时刻**（`GroupMergeItem.receivedAtMs`，入队构造时捕获，优先取 SDK `ctx.receivedAt`）——平台 `timestamp` 是 RFC3339、官方示例精度只到秒且不保证投递顺序，同秒多条无法定序；且附件下载在中间件链内（单次 `timeoutMs: 120_000`），链尾时刻被下载耗时污染。平台 timestamp 只作**最后回落**（本地戳缺失/非法时），不可解析则沉到最旧。改造前内存路径按平台 timestamp 排序、durable 路径漏传到达戳取链尾时刻（#159），是同一类缺陷。
 - **合批窗口 = 框架旋钮**（`resolveGroupMergeWindowMs`，单一实现下沉在无环模块 `src/features/group-merge-window.ts`，两条组批路径静态共用；`ingress-batcher` 保留同名 re-export）⇒ 硬编码的 3000 已删除。⚠️ **行为变化**：框架该原语默认返回 **0** ⇒ 未配 `messages.inbound.*` 的部署在**降级期间不再合批**（逐条直发），与持久化路径一致；配了旋钮则两条路径都按旋钮收集。解析失败一律回落 0（宁可失去合批，不可丢消息），**入队路径零 await、零动态 import**——早期版本用「注册前 await 动态 import」实现，曾引出三条缺陷（import reject 被永久缓存 ⇒ 消息停止派发；等待期间群变闲 ⇒ 消息绕过合批；到达戳晚捕获 ⇒ 排序错），下沉到无环模块后同源消除。
@@ -129,12 +128,12 @@ drain 循环每小时调一次 `queue.prune`，保留策略**取框架默认** `
 
 ## 9. 配置键的实际生效面（易误解项）
 
-| 配置键 | durable 路径 | 内存回落路径 |
+| 配置键 | durable 路径 | 内存回落路径（已按 #153 移除——降级即直发交框架队列） |
 |---|---|---|
 | `coalesce.strategy` | `'plugin'` 走 durable；`'framework'` ⇒ `not_applicable` 直发（legacy） | `'framework'` 不接管 |
 | `coalesce.enabled` | `false` ⇒ **走 durable 但不合批**（每条一个 turn，严格保序不丢） | `false` ⇒ 不接管（直发） |
 | `coalesce.maxBatchSize` | 生效（批次条数上限 / **窗口收满即发**的判据） | 生效 |
-| `coalesce.maxHoldMs` | **不再被读取**——durable 路径的「持有期」由 **durable lane claim** 决定（lane 释放即派发，claim 租约 5 分钟 + stall 5 分钟兜底）；该键**仅对内存回落路径有效** | 生效 |
+| `coalesce.maxHoldMs` | **不再被读取**——durable 路径的「持有期」由 **durable lane claim** 决定（lane 释放即派发，claim 租约 5 分钟 + stall 5 分钟兜底）；该键曾仅对内存回落路径有效（该路径已按 #153 移除，键的删除随 PR-B） | 生效 |
 
 ⚠️ 用户若在 `groups.<id>.coalesce.maxHoldMs` 上配了值，**默认（durable）路径下它静默失效**——这是持久化模型的有意取舍（lane 串行 + 租约续期替代了「攒着等 turn 结束」的时间窗），但配置面零变更 ⇒ 不能改键名/加新键来暴露，只能在文档里讲清。
 
