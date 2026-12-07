@@ -554,9 +554,9 @@ The plugin implements different message handling strategies for group and privat
 
 - **All messages are processed** — nothing is dropped
 - **Immediate dispatch when idle** — a group with no active turn dispatches straight away (no added latency)
-- **Batched while the agent is busy** — while a turn is active, incoming group messages accumulate in a plugin-side batch and are sent as **one** turn when the active turn finishes. The batch may mix **different senders** (each message keeps its own `[sender (openid)]` attribution)
+- **Batched while the agent is busy** — while a turn is active, incoming group messages are persisted in the plugin-side ingress queue and merged into **one** turn (per-group batching; the batch may mix **different senders**, each message keeps its own `[sender (openid)]` attribution)
 - **Never interrupts** — an active turn always completes; new messages wait their turn
-- **Framework queue as a fallback** — the OpenClaw followup queue still backs the plugin (same-sender `collect` merging) when the plugin's busy signal misses a case
+- **Framework session queue as a fallback** — if the durable ingress queue is unavailable (or `strategy: "framework"`), messages dispatch directly into the framework session queue (serialized, one turn each, no cross-sender merge for that window)
 - **SessionKey format**: `qqbot:{accountId}:group:{groupId}:coalescing` (legacy naming, kept for session continuity)
 - **Admission strategy**: `exclusive` (framework durable-ingress convention) with **no abort signal** — interruption is structurally impossible
 
@@ -570,9 +570,9 @@ User C: "Question 3"  → Batched (agent is busy)
 Question 1 completes → [Q2, Q3] flush as ONE turn → AI sees combined context, single reply
 ```
 
-> See [Group Message Queueing Configuration](#group-message-queueing-configuration-coalesce--groupcoalesce) for `strategy` / `maxBatchSize` / `maxHoldMs`.
+> See [Group Message Queueing Configuration](#group-message-queueing-configuration-coalesce--groupcoalesce) for `strategy` / `maxBatchSize`.
 >
-> **Known limitation**: when a turn is *deferred* by the framework (queued behind an active turn), the plugin's dispatch promise resolves at enqueue time rather than at turn completion, so the busy signal drops early for that window. Messages are still delivered in order — they just aren't merged into one turn in that window.
+> **Batching window**: the collect window comes from the framework knob `messages.inbound.byChannel.qqbot.debounceMs` (default `0` = dispatch as soon as the lane head is claimed, i.e. idle groups see zero added latency; a hung turn cannot trap a batch — holding is bounded by the durable lane claim, not a time-based force-flush).
 
 **What a merged batch looks like in the Web UI**:
 
@@ -656,8 +656,7 @@ Control how group messages are queued and merged when they arrive in quick succe
       "groupCoalesce": {
         "enabled": true,
         "strategy": "plugin",
-        "maxBatchSize": 10,
-        "maxHoldMs": 300000
+        "maxBatchSize": 10
       },
       "accounts": {
         "default": {
@@ -678,15 +677,14 @@ Control how group messages are queued and merged when they arrive in quick succe
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | `boolean` | `true` | `true` → merge per `strategy`; `false` → `followup` mode (queue without merging — preserves the "disable merging" intent while never interrupting active turns) |
-| `strategy` | `"plugin"` \| `"framework"` | `"plugin"` | Where merging happens. `plugin` → the plugin batches messages that arrive while the group agent is busy and sends them as **one** turn when the turn ends (merges **across senders**). `framework` → delegate to the OpenClaw followup queue's `collect` mode (merges only consecutive messages from the **same** sender) |
+| `strategy` | `"plugin"` \| `"framework"` | `"plugin"` | Where merging happens. `plugin` → the plugin persists messages that arrive while the group agent is busy and merges them into **one** turn (per-group batching, merges **across senders**). `framework` → delegate to the OpenClaw followup queue's `collect` mode (merges only consecutive messages from the **same** sender) |
 | `maxBatchSize` | `integer` | `10` | Max messages per plugin-side batch. Older messages are dropped when exceeded, and the merged body carries a `[已丢弃 N 条…]` note so the model isn't silently missing content |
-| `maxHoldMs` | `integer` | `300000` | Max time a batch is held (ms). Safety valve for the "flush only when the turn ends" rule — a hung turn would otherwise keep the batch in memory until restart. `0` = never force-flush |
 
 **Priority chain**: `groups.{groupId}.coalesce` > `groupCoalesce` (account-level) > defaults
 
 **When `strategy: "plugin"` (default)**:
 
-- Messages that arrive **while the group agent is busy** are batched and sent as one turn when the turn ends
+- Messages that arrive **while the group agent is busy** are merged into one turn by the plugin's persistent ingress queue
 - Batches may mix **different senders** — each message keeps its own `[sender (openid)]` attribution, and the merged body carries a **single** history block
 - An idle group dispatches immediately (no added latency)
 - Bypass (never batched, dispatched immediately): control commands (`stop`/`esc`/`abort`/`exit`), slash commands, multi-question `ask_user` keyed answers, and voice turns
