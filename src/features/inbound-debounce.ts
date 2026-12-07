@@ -108,6 +108,7 @@ import {
 import type { ResolvedQQBotAccount } from '../types.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
 import { shortId } from '../utils/redaction.js';
+import { sharedState } from '../utils/shared-state.js';
 import { captureLocalArrivalMs, localArrivalMs } from './arrival-stamp.js';
 import type { AssembledBody } from '../dispatch/body-assembler.js';
 import type { ProcessedAttachments } from '../middleware/attachment.js';
@@ -151,16 +152,16 @@ export interface C2CInboundDebounceItem {
 
 type Debouncer = ReturnType<typeof createInboundDebouncer<C2CInboundDebounceItem>>;
 
-/** accountId → { debouncer, 活跃 key 集 }（key 含 senderId 隔离不同用户） */
-const debouncers = new Map<string, { debouncer: Debouncer; keys: Set<string> }>(); // shared-state:todo(#147-B2-C3)
+/** accountId → { debouncer, 活跃 key 集 }（key 含 senderId 隔离不同用户；进程级共享，issue #147 B2 C3） */
+const debouncers = sharedState('inboundDebounce.debouncers', () => new Map<string, { debouncer: Debouncer; keys: Set<string> }>());
 /** 每账号只打一次「防抖已接管」INFO（对齐 [queue] 接管留痕惯例） */
-const announced = new Set<string>(); // shared-state:todo(#147-B2-C3)
+const announced = sharedState('inboundDebounce.announced', () => new Set<string>());
 /**
  * 在途 flush 的 completion（已 catch，永不 reject）。退出冲刷第二段等待
  * 用（见 flushAllC2CInboundDebouncers）：pending buffer 冲到「lane 已决策」
  * 只是第一段，turn 本身还要跑完——宽限期内能完成的 turn 应把回复发完。
  */
-const activeCompletions = new Set<Promise<void>>(); // shared-state:todo(#147-B2-C3)
+const activeCompletions = sharedState('inboundDebounce.activeCompletions', () => new Set<Promise<void>>());
 
 /** 防抖 key：账号 + 发送者（与 buildKey 回调同一实现，退出冲刷时复用） */
 function buildC2CDebounceKey(item: C2CInboundDebounceItem): string {
@@ -784,4 +785,25 @@ export function resetC2CInboundDebouncersForTest(): void {
   debouncers.clear();
   announced.clear();
   activeCompletions.clear();
+}
+
+/**
+ * 仅测试观察入口（纯透传，照 ingress-batcher 的 `_getEffectGuardForTest`
+ * 先例）：取（或建）账号的 c2c 防抖器对象本身。供双实例守卫测试
+ * （tests/inbound-group-state-shared.test.ts）断言两个模块实例拿到的是
+ * 同一防抖器（sharedState 共享注册表）。构造期不启动任何定时器
+ * （框架 debouncer 的计时在 enqueue 时才开始），测试进程可正常退出。
+ */
+export function _getC2CDebouncerForTest(accountId: string, initialDebounceMs = 3000): Debouncer {
+  return getOrCreateDebouncer(
+    {
+      ctx: {} as MiddlewareContext,
+      msg: { senderId: 'test-sender' } as QQBotInboundMessage,
+      account: { accountId } as ResolvedQQBotAccount,
+      runtime: {} as PluginRuntime,
+      cfg: {},
+      receivedAtMs: 0,
+    },
+    initialDebounceMs,
+  );
 }

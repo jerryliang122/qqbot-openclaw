@@ -49,6 +49,7 @@ import type { PluginRuntime } from 'openclaw/plugin-sdk';
 import type { MiddlewareContext, QQBotInboundMessage } from '@tencent-connect/qqbot-nodejs';
 import { createPluginLogger } from '../utils/plugin-logger.js';
 import { shortId } from '../utils/redaction.js';
+import { sharedState } from '../utils/shared-state.js';
 import type { ResolvedQQBotAccount } from '../types.js';
 import { getAdapters } from '../adapter/resolve.js';
 import { resolveGroupConfigFromAccount } from '../config.js';
@@ -122,8 +123,8 @@ export interface IngressAccountHandle {
   stop: () => void;
 }
 
-/** accountId → 句柄 */
-const handles = new Map<string, IngressAccountHandle>(); // shared-state:todo(#147-B2-C3)
+/** accountId → 句柄（进程级共享：双模块实例同账号同一 handle，issue #147 B2 C3） */
+const handles = sharedState('ingressQueue.handles', () => new Map<string, IngressAccountHandle>());
 
 /**
  * **永久**不可用（框架未提供队列 API）——重试无意义，进程期内不再探测。
@@ -131,7 +132,10 @@ const handles = new Map<string, IngressAccountHandle>(); // shared-state:todo(#1
  * ⚠️ 与「本次初始化失败」严格区分（issue #144）：后者可能只是瞬时的
  * （SQLite busy / 文件锁 / 临时 IO 错误），**不得**永久拉黑。
  */
-const permanentlyUnavailableAccounts = new Set<string>(); // shared-state:todo(#147-B2-C3)
+const permanentlyUnavailableAccounts = sharedState(
+  'ingressQueue.permanentlyUnavailableAccounts',
+  () => new Set<string>(),
+);
 
 /** 瞬时初始化失败的退避状态（accountId → 连续失败次数 + 下次可重试时刻） */
 interface InitRetryState {
@@ -141,7 +145,7 @@ interface InitRetryState {
   nextAttemptAt: number;
 }
 
-const initRetryStates = new Map<string, InitRetryState>(); // shared-state:todo(#147-B2-C3)
+const initRetryStates = sharedState('ingressQueue.initRetryStates', () => new Map<string, InitRetryState>());
 
 /** 退避基数（毫秒）——首次重试的等待 */
 const INIT_RETRY_BASE_MS = 1_000;
@@ -188,11 +192,17 @@ export interface IngressDispatchHandlers {
   resolveNonRetryableFailure?: (err: unknown) => { reason: string; message: string } | null;
 }
 
-let handlers: IngressDispatchHandlers | null = null; // shared-state:todo(#147-B2-C3)
+/**
+ * 派发回调槽位（进程级共享：双模块实例注册/读取同一份，issue #147 B2 C3）。
+ * 可被 resetIngressStateForTest 置回 null——语义逐字保持（非 set-once）。
+ */
+const handlers = sharedState('ingressQueue.handlers', () => ({
+  current: null as IngressDispatchHandlers | null,
+}));
 
 /** 注册派发回调（由 ingress-batcher 在初始化时调用） */
 export function setIngressDispatchHandlers(next: IngressDispatchHandlers): void {
-  handlers = next;
+  handlers.current = next;
 }
 
 /**
@@ -203,11 +213,11 @@ export function setIngressDispatchHandlers(next: IngressDispatchHandlers): void 
  * 顺带解决了「首条消息早于注册」的竞态——drain 的第一次派发会等它就绪。
  */
 async function resolveDispatchHandler(): Promise<IngressDispatchHandlers['dispatchClaimedEvent']> {
-  const registered: IngressDispatchHandlers | null = handlers;
+  const registered: IngressDispatchHandlers | null = handlers.current;
   if (registered) return registered.dispatchClaimedEvent;
   const m = await import('./ingress-batcher.js');
   m.registerIngressDispatch();
-  const next = handlers as IngressDispatchHandlers | null;
+  const next = handlers.current;
   if (!next) throw new Error('[ingress] 派发回调注册失败');
   return next.dispatchClaimedEvent;
 }
@@ -308,7 +318,7 @@ export function getIngressAccount(
         return dispatch(claim, lifecycle, active);
       },
       resolveNonRetryableFailure: (err: unknown) =>
-        handlers?.resolveNonRetryableFailure?.(err) ?? null,
+        handlers.current?.resolveNonRetryableFailure?.(err) ?? null,
       onLog: (message: string) => log?.debug(`[ingress] ${redactIngressLog(message)}`),
     });
   } catch (err) {
@@ -563,5 +573,5 @@ export function resetIngressStateForTest(): void {
   handles.clear();
   permanentlyUnavailableAccounts.clear();
   initRetryStates.clear();
-  handlers = null;
+  handlers.current = null;
 }

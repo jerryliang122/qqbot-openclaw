@@ -10,10 +10,13 @@
  * miss —— 由 inbound-guard 的空内容/去重检查兜底。
  */
 
+import { sharedState } from '../utils/shared-state.js';
+
 const TTL_MS = 30 * 60 * 1000; // 与 msgid-cache 的 c2c TTL 对齐
 const MAX_ENTRIES = 2000;
 
-const seen = new Map<string, number>(); // `${accountId}:${messageId}` -> 记录时间 // shared-state:todo(#147-B2-C3)
+/** 出站消息 id 登记表（进程级共享：双模块实例回声过滤不分裂，issue #147 B2 C3） */
+const seen = sharedState('outboundEchoStore.seen', () => new Map<string, number>()); // `${accountId}:${messageId}` -> 记录时间
 
 function prune(now: number): void {
   for (const [key, ts] of seen) {

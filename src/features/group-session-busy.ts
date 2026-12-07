@@ -29,14 +29,16 @@
  * 若本模块再 import dispatch 会形成循环引用。
  */
 
+import { sharedState } from '../utils/shared-state.js';
+
 /** 归零回调（该群从忙变闲时触发） */
 export type GroupIdleListener = () => void;
 
-/** key: `${accountId}:${groupOpenid}` → in-flight turn 计数 */
-const inflight = new Map<string, number>(); // shared-state:todo(#147-B2-C3)
+/** key: `${accountId}:${groupOpenid}` → in-flight turn 计数（进程级共享，issue #147 B2 C3） */
+const inflight = sharedState('groupSessionBusy.inflight', () => new Map<string, number>());
 
 /** key → 归零回调集合 */
-const idleListeners = new Map<string, Set<GroupIdleListener>>(); // shared-state:todo(#147-B2-C3)
+const idleListeners = sharedState('groupSessionBusy.idleListeners', () => new Map<string, Set<GroupIdleListener>>());
 
 function buildKey(accountId: string, groupOpenid: string): string {
   return `${accountId}:${groupOpenid}`;

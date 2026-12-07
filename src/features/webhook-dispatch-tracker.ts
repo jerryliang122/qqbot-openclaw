@@ -60,17 +60,27 @@ export interface WebhookDispatchScope {
   readonly entries: readonly TrackedWebhookDispatch[];
 }
 
+import { sharedState } from '../utils/shared-state.js';
+
 /** 已 settle 条目的每账号保留上限（FIFO 淘汰最旧） */
 const MAX_SETTLED_ENTRIES_PER_ACCOUNT = 64;
 /** 未 settle（卡死）条目的每账号保留上限（FIFO 淘汰最旧——settle 时照常标记） */
 const MAX_UNSETTLED_ENTRIES_PER_ACCOUNT = 64;
 
-/** 全局单调 id——排障日志用 */
-let nextDispatchId = 1; // shared-state:todo(#147-B2-C3)
-const byAccount = new Map<string, Set<TrackedWebhookDispatch>>(); // shared-state:todo(#147-B2-C3)
+/**
+ * 全局单调 id——排障日志用（进程级共享：双模块实例不重号，issue #147 B2 C3；
+ * 计数器口径不变，从 1 起单调递增）。
+ */
+const nextDispatchId = sharedState('webhookDispatchTracker.nextDispatchId', () => ({ value: 1 }));
+const byAccount = sharedState('webhookDispatchTracker.byAccount', () => new Map<string, Set<TrackedWebhookDispatch>>());
 
-/** 当前活跃的委托 scope（同步级联窗口内非 null） */
-let currentDispatchScope: WebhookDispatchScopeInternal | null = null; // shared-state:todo(#147-B2-C3)
+/**
+ * 当前活跃的委托 scope（同步级联窗口内非 null；进程级共享：
+ * 登记侧与 scope 端同实例可见，issue #147 B2 C3）。
+ */
+const currentDispatchScope = sharedState('webhookDispatchTracker.currentDispatchScope', () => ({
+  current: null as WebhookDispatchScopeInternal | null,
+}));
 
 /**
  * 开一个委托 scope：此后**同步**执行委托调用，其同步级联里的登记
@@ -79,7 +89,7 @@ let currentDispatchScope: WebhookDispatchScopeInternal | null = null; // shared-
  */
 export function beginWebhookDispatchScope(): WebhookDispatchScope {
   const scope: WebhookDispatchScopeInternal = { entries: [], ended: false };
-  currentDispatchScope = scope;
+  currentDispatchScope.current = scope;
   return {
     get count() {
       return scope.entries.length;
@@ -90,7 +100,7 @@ export function beginWebhookDispatchScope(): WebhookDispatchScope {
     end: () => {
       if (scope.ended) return;
       scope.ended = true;
-      if (currentDispatchScope === scope) currentDispatchScope = null;
+      if (currentDispatchScope.current === scope) currentDispatchScope.current = null;
     },
   };
 }
@@ -111,14 +121,21 @@ function pruneEntries(accountId: string, entries: Set<TrackedWebhookDispatch>, s
 
 /** 登记一条在途派发（settle 后留作计数凭证；超上限 FIFO 淘汰） */
 export function trackWebhookDispatch(accountId: string, promise: Promise<unknown>): void {
-  const entry: TrackedWebhookDispatch = { id: nextDispatchId++, settled: false, promise, scope: currentDispatchScope };
+  const entry: TrackedWebhookDispatch = {
+    id: nextDispatchId.value++,
+    settled: false,
+    promise,
+    scope: currentDispatchScope.current,
+  };
   let entries = byAccount.get(accountId);
   if (!entries) {
     entries = new Set();
     byAccount.set(accountId, entries);
   }
   entries.add(entry);
-  if (currentDispatchScope && !currentDispatchScope.ended) currentDispatchScope.entries.push(entry);
+  if (currentDispatchScope.current && !currentDispatchScope.current.ended) {
+    currentDispatchScope.current.entries.push(entry);
+  }
 
   void Promise.resolve(promise).then(
     () => {
@@ -233,7 +250,7 @@ export function installWebhookDispatchTracking(
 /** 测试辅助：清空全部登记 */
 export function resetWebhookDispatchTrackerForTest(): void {
   byAccount.clear();
-  currentDispatchScope = null;
+  currentDispatchScope.current = null;
 }
 
 /** 测试辅助：每账号登记表规模（settled / unsettled）——容量上限断言用 */
