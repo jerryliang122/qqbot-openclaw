@@ -5,11 +5,12 @@
  *
  * ⚠️ 该子路径在钉版 2026.11.12 的 `docs/plugins/sdk-subpaths.md` 里标为
  * **Deprecated broad barrel**（"prefer focused binding subpaths"）——**仍导出、
- * 仍可用、无公告移除日**，但**不是「稳定 subpath」**。聚焦子路径
- * `plugin-sdk/channel-pairing` 目前只 re-export `readChannelAllowFromStore` /
- * `readChannelAllowFromStoreSync`，**没有** `upsertChannelPairingRequest` /
- * `buildPairingReply` 的等价直接导出（它走 `createChannelPairingController` +
- * `PluginRuntime` 注入形态）⇒ 迁移需重新设计，跟踪 issue #98。
+ * 仍可用**（钉版包内文档未载移除日期），但**不是「稳定 subpath」**。聚焦子路径
+ * `plugin-sdk/channel-pairing` 仅 re-export read 系两个函数
+ * （`readChannelAllowFromStore` / `readChannelAllowFromStoreSync`，其余导出是
+ * controller 形态 helper），**就 `upsertChannelPairingRequest` /
+ * `buildPairingReply` 而言没有等价直接导出**（要走 `createChannelPairingController`
+ * + `PluginRuntime` 注入形态）⇒ 迁移需重新设计，跟踪 issue #98。
  *
  * approveCode 例外：`approveChannelPairingCode` 至今未从任何 plugin-sdk
  * 子路径导出（逐版核对 9.1 / 9.2 / 10.5 均无；只存在于内部 pairing-store
