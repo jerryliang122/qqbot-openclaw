@@ -41,7 +41,11 @@ import { withDetachedWebhookWork } from './detached-webhook-work.js';
 import { mergeProcessedAttachments } from './inbound-debounce.js';
 import { buildIngressParticipants } from './group-merge.js';
 import { resolveGroupMergeWindowMs } from './group-merge-window.js';
-import { resolveWakeDecision } from './room-event.js';
+import {
+  groupBatchBodySizeOf,
+  isGroupBatchExplicitlyWoken,
+  trimGroupBatchToCapacity,
+} from './group-batch-shared.js';
 import {
   decodeIngressPayload,
   ingressPayloadOrderKey,
@@ -111,55 +115,51 @@ export interface BatchMember {
 /**
  * 该条消息是否"明确在叫 bot"（@ / 引用 bot / 称呼唤醒）。
  *
- * 口径与 `features/room-event.ts` 的 `resolveWakeDecision` 一致：
- * 门控与分类共用同一份判定，避免"门控放行 + 分类成 room_event"的分裂。
+ * 判定管线收进共享模块 [`group-batch-shared.ts`](./group-batch-shared.ts)
+ * （durable / 内存回落两条路径同一份，canonical 口径 = durable 快照侧，
+ * issue #147 B1）；本函数保留既有导出名（`tests/ingress-batch.test.ts`
+ * 消费），只做**载荷快照 → 窄入参**的适配映射。事件级 @ 判定仍走
+ * `utils/mention.ts` 的 `detectEventMention`（单一实现）。
  */
 export function isExplicitlyWoken(payload: QQBotIngressPayload): boolean {
-  const eventMentioned = detectEventMention({
-    eventType: payload.rawEventType,
-    mentions: payload.mentions as Array<{ is_you?: boolean }> | undefined,
-  });
-  const wake = resolveWakeDecision({
-    mentionState: {
-      wasMentioned: payload.mention.wasMentioned === true || eventMentioned,
-      implicit: payload.mention.implicit === true,
-    },
+  return isGroupBatchExplicitlyWoken({
+    mentionState: payload.mention,
     nameMentioned: payload.nameMentioned,
+    eventMentioned: detectEventMention({
+      eventType: payload.rawEventType,
+      mentions: payload.mentions as Array<{ is_you?: boolean }> | undefined,
+    }),
   });
-  return wake.wasMentioned;
 }
 
-/** 正文体量（与内存路径同款口径：原文 + 语音转写全文 + 附件描述） */
-function bodySizeOf(payload: QQBotIngressPayload): number {
-  const processed = payload.processedAttachments as ProcessedAttachments | undefined;
-  return (
-    (payload.rawContent ?? '').length +
-    (processed?.voiceText?.length ?? 0) +
-    (processed?.otherInfo?.length ?? 0)
-  );
+/** 批次成员 → 正文体量窄入参（canonical：平台原始正文 `rawContent`） */
+function batchMemberBodySizeOf(member: BatchMember): number {
+  const processed = member.payload.processedAttachments as ProcessedAttachments | undefined;
+  return groupBatchBodySizeOf({
+    rawContent: member.payload.rawContent,
+    voiceText: processed?.voiceText,
+    otherInfo: processed?.otherInfo,
+  });
 }
 
 /**
  * 按容量上限裁剪批次：保留**最新**的消息，超限的较早消息被丢弃。
  *
- * 与内存路径 `trimToCapacity` 同款语义（单条超限仍保留）。
+ * 裁剪循环收进共享模块（与内存回落路径同一份实现，单条超限仍保留）；
+ * 本函数保留既有导出名（`tests/ingress-batch.test.ts` 消费），只做
+ * 成员适配。
  */
 export function trimToCapacity(
   members: BatchMember[],
   maxBatchSize: number,
   maxBodyChars: number,
 ): { kept: BatchMember[]; dropped: number } {
-  const keptReversed: BatchMember[] = [];
-  let total = 0;
-  for (let i = members.length - 1; i >= 0; i -= 1) {
-    if (keptReversed.length >= maxBatchSize) break;
-    const size = bodySizeOf(members[i]!.payload);
-    if (maxBodyChars > 0 && keptReversed.length > 0 && total + size > maxBodyChars) break;
-    keptReversed.push(members[i]!);
-    total += size;
-  }
-  const kept = keptReversed.reverse();
-  return { kept, dropped: members.length - kept.length };
+  return trimGroupBatchToCapacity({
+    items: members,
+    maxBatchSize,
+    maxBodyChars,
+    bodySizeOf: batchMemberBodySizeOf,
+  });
 }
 
 /**

@@ -67,8 +67,12 @@ const SILENT_GROUP_MERGE_LOG: PluginLogger = {
   child: () => SILENT_GROUP_MERGE_LOG,
 };
 import { detectEventMention } from '../utils/mention.js';
-import { resolveWakeDecision } from './room-event.js';
 import { mergeProcessedAttachments } from './inbound-debounce.js';
+import {
+  groupBatchBodySizeOf,
+  isGroupBatchExplicitlyWoken,
+  trimGroupBatchToCapacity,
+} from './group-batch-shared.js';
 
 /**
  * ⚠️ 这里**没有**合批窗口常量——窗口来自框架旋钮
@@ -127,28 +131,25 @@ function groupOpenidOf(item: GroupMergeItem): string {
 }
 
 /**
- * 该条消息是否"明确在叫 bot"（@ / 引用 bot / 称呼唤醒 / 斜杠命令）。
+ * 内存条目 → 唤醒判定窄入参（判定管线在共享模块
+ * [`group-batch-shared.ts`](./group-batch-shared.ts)，durable / 内存回落
+ * 两条路径同一份，canonical 口径 = durable 快照侧，issue #147 B1）。
  *
- * 口径与 dispatch 侧一致（resolveWakeDecision + detectEventMention），
- * 但**不**依赖 agentId 解析 mentionPatterns——中间件已把门控结论写进
- * ctx.state.nameMentioned（middleware-setup 的 buildMentionGateResolveConfig），
- * 门控与分类共用同一份判定。
+ * mention 状态读活 `ctx.state.mention`——门控在中间件链内已把结论写进去
+ * （middleware-setup 的 buildMentionGateResolveConfig），flush 时与 durable
+ * 载荷快照同值（缓冲期间无人改写）；称呼唤醒 `ctx.state.nameMentioned`
+ * 同理。事件级 @ 判定走 `utils/mention.ts` 的 `detectEventMention`
+ * （单一实现）。
  */
-function isExplicitlyWoken(item: GroupMergeItem): boolean {
-  const mentionState = item.ctx.state.mention as { wasMentioned?: boolean; implicit?: boolean } | undefined;
-  const eventMentioned = detectEventMention({
-    eventType: (item.msg as { rawEventType?: string }).rawEventType,
-    mentions: (item.msg as { mentions?: Array<{ is_you?: boolean }> }).mentions,
+function groupMergeItemIsExplicitlyWoken(item: GroupMergeItem): boolean {
+  return isGroupBatchExplicitlyWoken({
+    mentionState: item.ctx.state.mention as { wasMentioned?: boolean; implicit?: boolean } | undefined,
+    nameMentioned: (item.ctx.state as { nameMentioned?: boolean }).nameMentioned,
+    eventMentioned: detectEventMention({
+      eventType: (item.msg as { rawEventType?: string }).rawEventType,
+      mentions: (item.msg as { mentions?: Array<{ is_you?: boolean }> }).mentions,
+    }),
   });
-  const nameMentioned = (item.ctx.state as { nameMentioned?: boolean }).nameMentioned === true;
-  const wake = resolveWakeDecision({
-    mentionState: {
-      wasMentioned: mentionState?.wasMentioned === true || eventMentioned,
-      implicit: mentionState?.implicit === true,
-    },
-    nameMentioned,
-  });
-  return wake.wasMentioned;
 }
 
 /**
@@ -353,45 +354,24 @@ async function dispatchItem(
 }
 
 /**
- * 按容量上限裁剪批次：保留**最新**的消息，超限的较早消息被丢弃。
+ * 内存条目 → 正文体量窄入参（公式在共享模块 `group-batch-shared.ts` 的
+ * `groupBatchBodySizeOf`，与 durable 路径同一份）。
  *
- * 两个上限同时生效：
- * - 条数上限 `maxBatchSize`（默认 10）
- * - 正文字符上限 `maxBodyChars`（默认 8000）——一批 10 条各接近 QQ 单条
- *   5000 字上限时，agentBody 可膨胀到数万字（上下文爆炸）。以消息正文
- *   长度作代价度量（正文的支配项），从最新往最旧累加。
- *
- * 单条超限的消息**仍会保留**（不因超上限而整批丢弃），只在加入下一条
- * 会超限时停止。
+ * canonical 口径（= durable 快照侧）：平台原始正文 `msg.content`——与
+ * durable 载荷的 `rawContent`（`buildIngressPayload` 以
+ * `String(msg.content ?? '')` 冻结）同源；**不是**清洗后正文
+ * `ctx.message.content`。语音转写全文与附件描述随 buildUserContent 进
+ * 合并正文，必须计入上限——ASR 语音参与合批后（2026-11-01）转写可达
+ * 数百上千字，漏计会让批次超过 maxBodyChars 上限。（Images 等
+ * dynamicCtx 元数据行沿现状不计。）
  */
-function trimToCapacity(
-  items: GroupMergeItem[],
-  maxBatchSize: number,
-  maxBodyChars: number,
-): { kept: GroupMergeItem[]; dropped: number } {
-  // 正文体量 = 原文 + userContent 层的附加文本：语音转写全文（voiceText）与
-  // 其他附件描述（otherInfo）都随 buildUserContent 进合并正文，必须计入
-  // 上限——ASR 语音参与合批后（2026-11-01）转写可达数百上千字，漏计会让
-  // 批次超过 maxBodyChars 上限。（- Images 等 dynamicCtx 元数据行沿现状不计。）
-  const sizeOf = (i: GroupMergeItem) => {
-    const processed = i.ctx.state.processedAttachments as ProcessedAttachments | undefined;
-    return (
-      (i.msg.content ?? '').length +
-      (processed?.voiceText?.length ?? 0) +
-      (processed?.otherInfo?.length ?? 0)
-    );
-  };
-  const keptReversed: GroupMergeItem[] = [];
-  let total = 0;
-  for (let i = items.length - 1; i >= 0; i -= 1) {
-    if (keptReversed.length >= maxBatchSize) break;
-    const size = sizeOf(items[i]!);
-    if (maxBodyChars > 0 && keptReversed.length > 0 && total + size > maxBodyChars) break;
-    keptReversed.push(items[i]!);
-    total += size;
-  }
-  const kept = keptReversed.reverse();
-  return { kept, dropped: items.length - kept.length };
+function groupMergeItemBodySize(item: GroupMergeItem): number {
+  const processed = item.ctx.state.processedAttachments as ProcessedAttachments | undefined;
+  return groupBatchBodySizeOf({
+    rawContent: item.msg.content,
+    voiceText: processed?.voiceText,
+    otherInfo: processed?.otherInfo,
+  });
 }
 
 function getOrCreateDebouncer(item: GroupMergeItem, mergeWindowMs: number): Debouncer {
@@ -437,11 +417,17 @@ function getOrCreateDebouncer(item: GroupMergeItem, mergeWindowMs: number): Debo
         ? [...rawItems].sort((a, b) => groupMergeArrivalMs(a) - groupMergeArrivalMs(b))
         : rawItems;
 
-      // 容量裁剪：超出上限（条数 / 正文字数）丢弃较早的消息
+      // 容量裁剪：超出上限（条数 / 正文字数）丢弃较早的消息——裁剪循环与
+      // 体量公式在共享模块 group-batch-shared.ts（与 durable 路径同一份）
       const last = sorted[sorted.length - 1]!;
       const groupCfg = resolveGroupConfigFromAccount(last.account, groupOpenidOf(last));
       const maxBatchSize = groupCfg.coalesce.maxBatchSize ?? DEFAULT_GROUP_MERGE_MAX_BATCH_SIZE;
-      const { kept, dropped } = trimToCapacity(sorted, Math.max(1, maxBatchSize), GROUP_MERGE_MAX_BODY_CHARS);
+      const { kept, dropped } = trimGroupBatchToCapacity({
+        items: sorted,
+        maxBatchSize: Math.max(1, maxBatchSize),
+        maxBodyChars: GROUP_MERGE_MAX_BODY_CHARS,
+        bodySizeOf: groupMergeItemBodySize,
+      });
       const droppedNote = dropped > 0
         ? `[已丢弃 ${dropped} 条较早的群消息（批次上限 ${maxBatchSize} 条 / ${GROUP_MERGE_MAX_BODY_CHARS} 字）]`
         : undefined;
@@ -478,7 +464,7 @@ function getOrCreateDebouncer(item: GroupMergeItem, mergeWindowMs: number): Debo
             // `(@you)`，先置位会把载体（最后一条）虚标成"叫了 bot"（实际叫 bot
             // 的是批内更早的成员）——对模型是归因误导。装配后再置位，载体
             // 的正文已定，置位只影响 dispatch 侧的入站分类。
-            const anyWoken = kept.some((i) => isExplicitlyWoken(i));
+            const anyWoken = kept.some((i) => groupMergeItemIsExplicitlyWoken(i));
             const ctx = buildMergedCarrier(kept, dropped, droppedNote);
             if (anyWoken) forceUserRequestOnCarrier(carrier);
             await dispatchItem({ ...carrier, ctx }, { onTurnSubmitted: admit });
