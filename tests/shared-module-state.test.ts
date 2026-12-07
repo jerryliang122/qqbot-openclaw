@@ -11,11 +11,13 @@
  *
  * 本文件锁定（issue #147 B2 C3 验收标准）：
  * 1. 全量标记：`src/` 全部 `.ts`（排除 `*.d.ts`）每个列 0 的顶层
- *    `const/let … new Map|new Set` 与可变 `let` 声明，其**原始声明行**必须带
- *    `// shared-state:todo(<id>)` 或 `// shared-state:exempt(<reason>)` 行尾
- *    标记（迁移完成的 `sharedState(...)` 调用形态不要求标记）；
- * 2. todo 白名单：`shared-state:todo(` 的编号只允许 ALLOWED_TODO_IDS（后续
- *    收紧时只改测试顶部这一处数组）；
+ *    `const|let|var … new Map|Set|WeakMap|WeakSet` 与可变 `let|var` 声明，
+ *    其**原始声明行**必须带 `// shared-state:todo(<id>)` 或
+ *    `// shared-state:exempt(<reason>)` 行尾标记（迁移完成的
+ *    `sharedState(...)` 调用形态不要求标记）；
+ * 2. 双白名单：`shared-state:todo(` 的编号只允许 ALLOWED_TODO_IDS、
+ *    `shared-state:exempt(` 的理由只允许 ALLOWED_EXEMPT_REASONS（后续收紧
+ *    时只改测试顶部这两处数组）；
  * 3. 单一实现家：`Symbol.for('openclaw-qqbot…')` 与
  *    `globalThis as unknown as Record<symbol` 在 `src/` 内只允许出现在
  *    `src/utils/shared-state.ts`（其余模块一律走 `sharedState`）；
@@ -25,7 +27,7 @@
  *    `exempt`/`todo` 标记必绿、函数体内缩进的 `new Map` 不误报、
  *    非白名单编号必红、`sharedState(...)` 迁移形态不误报；
  * 6. 既有键稳定：6 处已迁桥的 `sharedState('<key>'` 调用必须存在
- *    （防止后续迁移时 Symbol key 被改掉——改 key 等于换一份新状态）。
+ *    （**剥注释后**扫描——注释里提及 key 不算数，防止迁移时 key 被改掉）。
  *
  * 运行方式: npx tsx tests/shared-module-state.test.ts
  */
@@ -62,15 +64,19 @@ async function test(name: string, fn: () => Promise<void> | void) {
 
 const ALLOWED_TODO_IDS = ['#147-B2-C3', '#172'] as const;
 
+/** exempt 理由白名单（#173 评审 S1）：`exempt(<reason>)` 的 reason 必须取约定关键词 */
+const ALLOWED_EXEMPT_REASONS = ['constant', 'lazy-cache', 'test-hook', 'read-only-cache'] as const;
+
 // ── 扫描器 ────────────────────────────────────────────────
 
-/** 列 0 顶层 `const NAME = new Map|new Set`（含类型注解；`sharedState(...)` 调用形态不匹配） */
-const DECL_CONSTRUCTOR_RE = /^(?:export\s+)?const\s+\w+.*?=\s*new\s+(?:Map|Set)\b/;
-/** 列 0 顶层可变 `let NAME` 声明（含 export let） */
-const DECL_LET_RE = /^(?:export\s+)?let\s+\w+/;
+/** 列 0 顶层 `const|let|var NAME = new Map|Set|WeakMap|WeakSet`（含类型注解；`sharedState(...)` 调用形态不匹配） */
+const DECL_CONSTRUCTOR_RE = /^(?:export\s+)?(?:const|let|var)\s+\w+.*?=\s*new\s+(?:Map|Set|WeakMap|WeakSet)\b/;
+/** 列 0 顶层可变 `let|var NAME` 声明（含 export） */
+const DECL_LET_RE = /^(?:export\s+)?(?:let|var)\s+\w+/;
 /** 行尾标记（也允许出现在声明行已有的尾注释之后） */
 const MARKER_RE = /shared-state:(?:todo|exempt)\(/;
 const TODO_ID_RE = /shared-state:todo\(([^)]+)\)/g;
+const EXEMPT_REASON_RE = /shared-state:exempt\(([^)]*)\)/g;
 
 interface Violation {
   file: string;
@@ -88,7 +94,12 @@ function stripCommentsKeepLines(src: string): string[] {
   return noBlock.split('\n').map((l) => (l.trim().startsWith('//') ? '' : l));
 }
 
-/** 扫描单文件源码：缺标记的裸顶层可变声明 + 非白名单 todo 编号。 */
+/** 剥注释后的纯代码文本（块注释留白、整行 `//` 注释置空），供「只认真实代码」的断言用 */
+function stripComments(src: string): string {
+  return stripCommentsKeepLines(src).join('\n');
+}
+
+/** 扫描单文件源码：缺标记的裸顶层可变声明 + 非白名单 todo 编号 / exempt 理由。 */
 function scanSource(relPath: string, src: string): Violation[] {
   const rawLines = src.split('\n');
   const codeLines = stripCommentsKeepLines(src);
@@ -107,7 +118,7 @@ function scanSource(relPath: string, src: string): Violation[] {
       });
     }
   }
-  // todo 白名单：扫剥注释后的行（整行注释被置空 ⇒ 文档里提及标记语法的
+  // 双白名单：扫剥注释后的行（整行注释被置空 ⇒ 文档里提及标记语法的
   // 行不算；行尾标记是尾注释、保留在 code 行里 ⇒ 真实标记仍可检出）
   codeLines.forEach((code, idx) => {
     for (const m of code.matchAll(TODO_ID_RE)) {
@@ -116,7 +127,17 @@ function scanSource(relPath: string, src: string): Violation[] {
         out.push({
           file: relPath,
           line: idx + 1,
-          reason: `shared-state:todo 编号 "${id}" 不在白名单 [${ALLOWED_TODO_IDS.join(', ')}]`,
+          reason: `shared-state:todo 编号 "${id}" 不在 todo 白名单 [${ALLOWED_TODO_IDS.join(', ')}]`,
+        });
+      }
+    }
+    for (const m of code.matchAll(EXEMPT_REASON_RE)) {
+      const reason = m[1] ?? '';
+      if (!(ALLOWED_EXEMPT_REASONS as readonly string[]).includes(reason)) {
+        out.push({
+          file: relPath,
+          line: idx + 1,
+          reason: `shared-state:exempt 理由 "${reason}" 不在 exempt 白名单 [${ALLOWED_EXEMPT_REASONS.join(', ')}]`,
         });
       }
     }
@@ -145,7 +166,7 @@ await test('每个列 0 的顶层 new Map|new Set / 可变 let 声明的原始�
     const rel = file.slice(ROOT.length + 1);
     violations.push(...scanSource(rel, readFileSync(file, 'utf8')));
   }
-  const missing = violations.filter((v) => !v.reason.includes('不在白名单'));
+  const missing = violations.filter((v) => !v.reason.includes('白名单'));
   assert.equal(
     missing.length,
     0,
@@ -153,7 +174,7 @@ await test('每个列 0 的顶层 new Map|new Set / 可变 let 声明的原始�
   );
 });
 
-// ── 2. todo 白名单 ───────────────────────────────────────
+// ── 2. 双白名单（todo 编号 / exempt 理由）────────────────
 
 await test('全部 shared-state:todo 编号都在白名单内', () => {
   const violations: Violation[] = [];
@@ -161,11 +182,25 @@ await test('全部 shared-state:todo 编号都在白名单内', () => {
     const rel = file.slice(ROOT.length + 1);
     violations.push(...scanSource(rel, readFileSync(file, 'utf8')));
   }
-  const bad = violations.filter((v) => v.reason.includes('不在白名单'));
+  const bad = violations.filter((v) => v.reason.includes('不在 todo 白名单'));
   assert.equal(
     bad.length,
     0,
     `发现越权 todo 编号（收紧白名单请改本测试顶部 ALLOWED_TODO_IDS）：\n${bad.map((v) => `  ${v.file}:${v.line} ${v.reason}`).join('\n')}`,
+  );
+});
+
+await test('全部 shared-state:exempt 理由都在白名单内（#173 评审 S1）', () => {
+  const violations: Violation[] = [];
+  for (const file of collectSrcFiles()) {
+    const rel = file.slice(ROOT.length + 1);
+    violations.push(...scanSource(rel, readFileSync(file, 'utf8')));
+  }
+  const bad = violations.filter((v) => v.reason.includes('不在 exempt 白名单'));
+  assert.equal(
+    bad.length,
+    0,
+    `发现越权 exempt 理由（收紧请改本测试顶部 ALLOWED_EXEMPT_REASONS）：\n${bad.map((v) => `  ${v.file}:${v.line} ${v.reason}`).join('\n')}`,
   );
 });
 
@@ -300,8 +335,31 @@ await test('非白名单 todo 编号（todo(#999)）必红', () => {
     'const ok = new Map<string, number>(); // shared-state:todo(#999)\n',
   );
   assert.ok(
-    v.some((x) => x.reason.includes('#999')),
+    v.some((x) => x.reason.includes('不在 todo 白名单')),
     'todo(#999) 不在白名单，必须报违规',
+  );
+});
+
+await test('var 声明与 WeakMap/WeakSet 也在扫描面内（#173 评审盲区）', () => {
+  assert.equal(scanSource('synthetic.ts', 'var bareVar = new Map<string, number>();\n').length, 1, 'var + new Map 必红');
+  assert.equal(scanSource('synthetic.ts', 'const wm = new WeakMap<object, number>();\n').length, 1, '裸 WeakMap 必红');
+  assert.equal(
+    scanSource('synthetic.ts', 'const ws = new WeakSet<string>(); // shared-state:exempt(constant)\n').length,
+    0,
+    'WeakSet + 合法标记必绿',
+  );
+  assert.match('var x = new Map();', DECL_CONSTRUCTOR_RE, 'var 形态必须被主正则命中（防反向锁失真）');
+});
+
+await test('exempt 理由白名单：空 reason / 未知 reason 必红、合法 reason 必绿（#173 评审 S1）', () => {
+  const empty = scanSource('synthetic.ts', 'const a = new Map<string, number>(); // shared-state:exempt()\n');
+  assert.ok(empty.some((v) => v.reason.includes('不在 exempt 白名单')), '空 reason 必红');
+  const blah = scanSource('synthetic.ts', 'const b = new Map<string, number>(); // shared-state:exempt(blah)\n');
+  assert.ok(blah.some((v) => v.reason.includes('不在 exempt 白名单')), 'exempt(blah) 必红');
+  assert.equal(
+    scanSource('synthetic.ts', 'const c = new Map<string, number>(); // shared-state:exempt(constant)\n').length,
+    0,
+    'exempt(constant) 必绿',
   );
 });
 
@@ -323,13 +381,29 @@ function sharedStateCallRe(key: string): RegExp {
   return new RegExp(`sharedState\\s*(?:<[^()]*>)?\\s*\\(\\s*'${key}'`);
 }
 
-await test('6 个既有 Symbol key 的 sharedState 调用逐一存在', () => {
+await test('6 个既有 Symbol key 的 sharedState 调用逐一存在（剥注释后扫描，#173 评审 N1）', () => {
   const missing: string[] = [];
   for (const [rel, key] of REQUIRED_SHARED_KEYS) {
-    const src = readFileSync(join(ROOT, rel), 'utf8');
-    if (!sharedStateCallRe(key).test(src)) missing.push(`${rel} 缺少 sharedState('${key}') 调用`);
+    const code = stripComments(readFileSync(join(ROOT, rel), 'utf8'));
+    if (!sharedStateCallRe(key).test(code)) missing.push(`${rel} 缺少 sharedState('${key}') 调用`);
   }
   assert.equal(missing.length, 0, `既有共享键被改动（改 key = 换新状态，双加载修复失效）：\n${missing.join('\n')}`);
+});
+
+await test('反向锁：注释含正确 key、代码含错误 key ⇒ 剥注释后必红', () => {
+  const synthetic = [
+    "// 机制见 sharedState('gateways')（注释里提及 key 不算数）",
+    "const gateways = sharedState<Map<string, number>>('gatewaysX', () => new Map());",
+    '',
+  ].join('\n');
+  assert.ok(
+    sharedStateCallRe('gateways').test(synthetic),
+    '前提自检：不剥注释的旧写法在该源码上会假绿（这正是要修的盲区）',
+  );
+  assert.ok(
+    !sharedStateCallRe('gateways').test(stripComments(synthetic)),
+    '剥注释后必须命不中错误 key ⇒ key 稳定断言必红',
+  );
 });
 
 // ── 汇总 ─────────────────────────────────────────────────

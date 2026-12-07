@@ -18,8 +18,9 @@
  * 先读后写：键已存在直接复用，不存在才 `init()` 并写回。同一 key 的 `init`
  * 只会执行一次。
  *
- * **单一实现家**：本文件是仓库内唯一允许直接写
- * `Symbol.for('openclaw-qqbot…')` 的地方（守卫：tests/shared-module-state.test.ts）。
+ * **单一实现家**：本文件是 `src/` 内唯一允许直接写
+ * `Symbol.for('openclaw-qqbot…')` 的地方（守卫只扫 `src/`，见
+ * tests/shared-module-state.test.ts；tests/ 里的守卫测试合法地直接写该键）。
  * 其余模块一律经本工具取共享状态；未迁移的裸顶层可变状态必须带
  * `// shared-state:todo(<id>)` / `// shared-state:exempt(<reason>)` 行尾标记。
  *
