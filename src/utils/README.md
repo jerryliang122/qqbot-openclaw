@@ -29,7 +29,7 @@
 
 ## 本目录特有的坑
 
-- **`shared-state.ts` 是仓库内唯一允许直接写 `Symbol.for('openclaw-qqbot…')` 的地方**——插件可能被 jiti / 二次加载成两个模块实例，裸模块级 Map/Set/可变 `let` 各持一份、互相看不见（issue #15 教训）；其余模块一律经 `sharedState()` 取共享状态，未迁移的裸顶层可变状态必须带 `// shared-state:todo(<id>)` / `// shared-state:exempt(<reason>)` 行尾标记（守卫：`tests/shared-module-state.test.ts`，todo 编号白名单在该测试顶部）。
+- **`shared-state.ts` 是 `src/` 内唯一允许直接写 `Symbol.for('openclaw-qqbot…')` 的地方**（守卫只扫 `src/`；`tests/` 里的守卫测试合法地直接写该键）——插件可能被 jiti / 二次加载成两个模块实例，裸模块级 Map/Set/可变 `let` 各持一份、互相看不见（issue #15 教训）；其余模块一律经 `sharedState()` 取共享状态，未迁移的裸顶层可变状态必须带 `// shared-state:todo(<id>)` / `// shared-state:exempt(<reason>)` 行尾标记（守卫：`tests/shared-module-state.test.ts`，todo 编号白名单在该测试顶部）。
 - **不要直接 `console.*`**——用 `createPluginLogger()`（`src/utils/plugin-logger.ts`）。唯一例外是早期 `register()` 路径（runtime logger 尚未接好）。
 - **`@ 提及判定必须与 mentionGate 同源**——`mention.ts` 的判定和 `middleware` 里的 mention gate 要用同一套逻辑，否则会出现「门控认为被 @ 了但正文没剥掉 @」之类的不一致。
 - **`mention.ts` 是「入站清洗」，不是「展示投影」**——`stripMentions` 加工的是**模型看到的那份文本**；框架的 `mentions.readDisplayMentions`（**读取期**展示投影，只影响归档消息的显示形态）是**另一个钩子**，实现在 [`src/features/display-mentions.ts`](../features/display-mentions.ts)——两者**职责不同、不要合并** → [`docs/agents/interaction.md`](../../docs/agents/interaction.md) §「`mentions.readDisplayMentions`」
