@@ -239,10 +239,20 @@ function resolveTargetHandler(path: string, accountId: string): WebhookRequestHa
  * webhook 派发的 detached 准入根持有上限（ms）——**总预算**：delegate race
  * 与登记表 settle 共享同一 deadline，不是两段各计一份。
  *
- * detached 根需要覆盖到框架 enqueue；入站链 settle 的最长正常路径是持久化
- * 入站的批次派发（合批窗口上限 60s + 批次 dispatch），360s 留出余量。超限
- * 即放弃持有——未入队的工作将以无根身份继续（群合批路径曾有自己的 detached
- * 包裹兜底，见 src/features/detached-webhook-work.ts；该路径已按 #153 删除）。
+ * detached 根需要覆盖到框架 enqueue。请求根内登记的条目是
+ * `handleInboundMessage` 的下游 promise，settle 时点按路径分两档：
+ * - **durable 群路径**（默认）：`enqueueDurableGroupInbound` 落盘 + wake 后
+ *   即返回 `'handled'` ⇒ 请求根只覆盖中间件链（含附件下载，单次
+ *   `timeoutMs: 120_000`）+ 落盘；合批窗口等待（≤60s）与批次派发跑在
+ *   drain 循环里，且 `ingress-batcher` 自己包了独立 detached 根——不在
+ *   请求根内；
+ * - **直发路径**（持久化不可用 / `strategy:'framework'` 的群消息，及 c2c）：
+ *   `dispatchToOpenClaw` 在请求根内跑，其 promise 在 turn 被框架 defer
+ *   （仅排队）时入队即 resolve、被立即采纳时要等 turn 跑完 ⇒ 请求根最长
+ *   被持有到一个 turn 结束。
+ * 360s 即按「最坏一整个 turn + 余量」封顶。超限即放弃持有——未入队的工作
+ * 以无根身份继续（历史上按群合批 maxHoldMs 300s 兜底定容；该路径已随
+ * #153 删除，删除后未重新定容，上限值保持不变——重定容不在本 PR 范围）。
  */
 const WEBHOOK_DISPATCH_HOLD_MS_DEFAULT = 360_000;
 
