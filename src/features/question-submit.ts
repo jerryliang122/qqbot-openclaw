@@ -36,7 +36,7 @@ import { createHash } from 'node:crypto';
 const CLAIM_TIMEOUT_MS = 20_000;
 
 /** 测试用：覆盖认领超时（默认 20s；测试里调小以免拖慢用例） */
-let claimTimeoutMs = CLAIM_TIMEOUT_MS;
+let claimTimeoutMs = CLAIM_TIMEOUT_MS; // shared-state:exempt(test-hook)
 
 export function setClaimTimeoutForTest(ms: number | null): void {
   claimTimeoutMs = ms ?? CLAIM_TIMEOUT_MS;
@@ -81,7 +81,7 @@ export type ClaimPendingQuestionAnswerFn = (params: {
 
 // ============ 注入点（测试用）============
 
-let injectedSubmitter: ClaimPendingQuestionAnswerFn | null = null;
+let injectedSubmitter: ClaimPendingQuestionAnswerFn | null = null; // shared-state:exempt(test-hook)
 
 /**
  * 注入假提交器（测试用）。传 `null` 恢复默认实现。
@@ -95,7 +95,7 @@ export function setMultiQuestionSubmitterForTest(fn: ClaimPendingQuestionAnswerF
 
 // ============ SDK 懒加载 ============
 
-let harnessRuntimePromise: Promise<ClaimPendingQuestionAnswerFn> | undefined;
+let harnessRuntimePromise: Promise<ClaimPendingQuestionAnswerFn> | undefined; // shared-state:exempt(lazy-cache)
 
 /**
  * 懒加载 `openclaw/plugin-sdk/agent-harness-runtime`。

@@ -337,7 +337,7 @@ export function resolveQQBotEnvClientSecret(): string {
  * 沿用旧 mtime（备份还原、`cp -p`、某些挂载的时间精度），会读到旧值。
  * 加上 size + ino 后，换文件必然换 inode；同 inode 原地改写则由 mtime/size 捕获。
  */
-const clientSecretFileCache = new Map<string, { value: string; stamp: string }>();
+const clientSecretFileCache = new Map<string, { value: string; stamp: string }>(); // shared-state:exempt(read-only-cache)
 
 function clientSecretFileStamp(stat: fs.Stats): string {
   return `${stat.mtimeMs}:${stat.size}:${stat.ino}`;

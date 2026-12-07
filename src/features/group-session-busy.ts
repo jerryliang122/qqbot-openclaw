@@ -33,10 +33,10 @@
 export type GroupIdleListener = () => void;
 
 /** key: `${accountId}:${groupOpenid}` → in-flight turn 计数 */
-const inflight = new Map<string, number>();
+const inflight = new Map<string, number>(); // shared-state:todo(#147-B2-C3)
 
 /** key → 归零回调集合 */
-const idleListeners = new Map<string, Set<GroupIdleListener>>();
+const idleListeners = new Map<string, Set<GroupIdleListener>>(); // shared-state:todo(#147-B2-C3)
 
 function buildKey(accountId: string, groupOpenid: string): string {
   return `${accountId}:${groupOpenid}`;

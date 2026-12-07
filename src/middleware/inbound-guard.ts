@@ -26,7 +26,7 @@ const DEDUP_TTL_MS = 30 * 60 * 1000; // 覆盖 c2c msg_id 30 分钟被动回复�
 const DEDUP_MAX = 5000;
 const PAYLOAD_PREVIEW_CHARS = 300;
 
-const dedupSeen = new Map<string, number>(); // dedupKey -> 首次见到的时间
+const dedupSeen = new Map<string, number>(); // dedupKey -> 首次见到的时间 // shared-state:todo(#147-B2-C3)
 
 function truncateText(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max)}…` : text;

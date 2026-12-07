@@ -19,7 +19,7 @@ import type { PluginLogger } from '../utils/plugin-logger.js';
 
 export type RunDetachedWebhookWork = typeof runDetachedWebhookWork;
 
-let detachedGuards: { runDetachedWebhookWork: RunDetachedWebhookWork } | null | undefined;
+let detachedGuards: { runDetachedWebhookWork: RunDetachedWebhookWork } | null | undefined; // shared-state:exempt(lazy-cache)
 
 /**
  * 加载 guards 模块（进程内缓存；不可用一次性 WARN）。

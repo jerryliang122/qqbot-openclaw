@@ -11,6 +11,7 @@ import { MediaFileType } from '@tencent-connect/qqbot-nodejs';
 import type { QQBotGateway } from '../gateway/index.js';
 import type { InlineKeyboard, ResolvedQQBotAccount } from '../types.js';
 import { createPluginLogger } from '../utils/plugin-logger.js';
+import { sharedState } from '../utils/shared-state.js';
 import { parseTarget } from './target.js';
 import {
   checkAndConsumePassiveReplyQuota,
@@ -22,28 +23,23 @@ import { peekMsgIdReceivedAt } from '../features/msgid-cache.js';
 // ── Gateway 注册表（生命周期由 channel.ts 管理）──
 
 /**
- * 进程级注册表桥（issue #15）：
+ * 进程级注册表（issue #15，共享机制统一收口到 src/utils/shared-state.ts）：
  *
  * openclaw 的 message 工具在部分执行上下文（后台任务 / bootstrap 兜底注册表）
  * 会经 jiti/二次加载产生插件的**另一个模块实例**——模块级 Map 在两个实例里
  * 各持一份，第二实例的注册表为空，getGateway 恒 miss，主动发送全部报
  * `Bot "<accountId>" not running`（账号 id 本身解析是对的）。gateway 是
- * 进程级资源（WebSocket 连接），注册表挂到 globalThis（Symbol.for 跨副本
- * 共享）让所有模块实例看到同一份。
+ * 进程级资源（WebSocket 连接），注册表必须跨模块实例共享同一份
+ * （sharedState 挂 globalThis，Symbol key `openclaw-qqbot.gateways` 不变）。
  */
-const GATEWAYS_REGISTRY_KEY = Symbol.for('openclaw-qqbot.gateways');
-
-const globalRegistry = globalThis as unknown as Record<symbol, unknown>;
-const gateways: Map<string, QQBotGateway> =
-  (globalRegistry[GATEWAYS_REGISTRY_KEY] as Map<string, QQBotGateway> | undefined) ?? new Map();
-globalRegistry[GATEWAYS_REGISTRY_KEY] = gateways;
+const gateways = sharedState<Map<string, QQBotGateway>>('gateways', () => new Map());
 
 // 契约入口（框架直发 / message 工具 / cron）无调用方 logger 可传，
 // 回退日志用模块级 logger 兜底（与 outbound-adapter.ts 的 alog 同模式）。
 // 注意：本模块处于 bot-instance → outbound-service → plugin-logger → runtime
 // → bot-instance 的循环依赖环上，logger 必须惰性创建（顶层求值会在模块
 // 环半初始化状态下崩溃），且日志失败绝不影响发送。
-let svcLog: ReturnType<typeof createPluginLogger> | undefined;
+let svcLog: ReturnType<typeof createPluginLogger> | undefined; // shared-state:exempt(lazy-cache)
 
 /**
  * 惰性初始化的模块级 logger（循环依赖环上必须惰性，见上）。
@@ -68,7 +64,7 @@ function logFallbackInfo(msg: string): void {
 }
 
 /** 单账号回退的 INFO 日志去重：每个失效账号键只打一次，避免刷屏 */
-const gatewayFallbackLogged = new Set<string>();
+const gatewayFallbackLogged = new Set<string>(); // shared-state:todo(#147-B2-C3)
 
 /**
  * 为一次实际 API 调用预留被动回复配额。

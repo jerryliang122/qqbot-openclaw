@@ -33,7 +33,7 @@ export interface CliCommand {
   args: string[];
 }
 
-let cachedCli: CliCommand | undefined;
+let cachedCli: CliCommand | undefined; // shared-state:exempt(lazy-cache)
 
 /**
  * 解析 openclaw CLI 命令形态。

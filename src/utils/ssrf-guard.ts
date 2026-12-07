@@ -46,10 +46,10 @@ export function isReservedAddr(ip: string): boolean {
 
 /* ---------- URL 合法性校验 ---------- */
 
-const ALLOWED_SCHEMES = new Set(["http:", "https:"]);
+const ALLOWED_SCHEMES = new Set(["http:", "https:"]); // shared-state:exempt(constant)
 
 /** QQ 官方媒体/API 域名白名单，匹配时跳过 DNS 解析检查 */
-const QQ_TRUSTED_DOMAINS = new Set([
+const QQ_TRUSTED_DOMAINS = new Set([ // shared-state:exempt(constant)
   // QQ Bot API
   "api.sgroup.qq.com",
   "sandbox.api.sgroup.qq.com",

@@ -66,11 +66,11 @@ const MAX_SETTLED_ENTRIES_PER_ACCOUNT = 64;
 const MAX_UNSETTLED_ENTRIES_PER_ACCOUNT = 64;
 
 /** 全局单调 id——排障日志用 */
-let nextDispatchId = 1;
-const byAccount = new Map<string, Set<TrackedWebhookDispatch>>();
+let nextDispatchId = 1; // shared-state:todo(#147-B2-C3)
+const byAccount = new Map<string, Set<TrackedWebhookDispatch>>(); // shared-state:todo(#147-B2-C3)
 
 /** 当前活跃的委托 scope（同步级联窗口内非 null） */
-let currentDispatchScope: WebhookDispatchScopeInternal | null = null;
+let currentDispatchScope: WebhookDispatchScopeInternal | null = null; // shared-state:todo(#147-B2-C3)
 
 /**
  * 开一个委托 scope：此后**同步**执行委托调用，其同步级联里的登记

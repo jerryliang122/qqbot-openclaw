@@ -12,7 +12,7 @@
 
 type Listener = () => void;
 
-const listeners = new Map<string, Set<Listener>>();
+const listeners = new Map<string, Set<Listener>>(); // shared-state:todo(#147-B2-C3)
 
 function key(accountId: string, scope: string, targetId: string): string {
   return `${accountId}:${scope}:${targetId}`;

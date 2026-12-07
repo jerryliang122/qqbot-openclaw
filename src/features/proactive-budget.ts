@@ -18,7 +18,7 @@ export const DAILY_PROACTIVE_LIMIT = 1000;
 const WARN_RATIO = 0.8;
 const WARN_EVERY = 100;
 
-const counters = new Map<string, { date: string; count: number }>();
+const counters = new Map<string, { date: string; count: number }>(); // shared-state:todo(#147-B2-C3)
 
 function today(): string {
   return new Date().toISOString().slice(0, 10);

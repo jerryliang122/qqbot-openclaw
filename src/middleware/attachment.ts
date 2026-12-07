@@ -209,7 +209,7 @@ function kindFromContentType(contentType: string | undefined): InboundMediaEntry
 // ── 语音处理 ──
 
 /** 废弃 channels.qqbot.stt 配置块的一次性迁移提示（每进程一条，避免每条语音刷屏） */
-let legacySttWarned = false;
+let legacySttWarned = false; // shared-state:todo(#147-B2-C3)
 
 function warnLegacySttConfig(cfg: Record<string, unknown>, log?: Log): void {
   if (!legacySttWarned && hasLegacySttConfig(cfg)) {

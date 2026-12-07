@@ -96,11 +96,11 @@ import type { OpenClawConfig } from "openclaw/plugin-sdk";
  */
 import { getQQBotDataDir } from "../utils/platform.js";
 
-let storageDir = getQQBotDataDir("data");
-let knownUsersFile = path.join(storageDir, "known-users.json");
+let storageDir = getQQBotDataDir("data"); // shared-state:todo(#172)
+let knownUsersFile = path.join(storageDir, "known-users.json"); // shared-state:todo(#172)
 
 /** 落盘去抖窗口（毫秒）：窗口内的多条消息合并成 1 次写盘（测试钩子可临时覆盖） */
-let flushDebounceMs = 5_000;
+let flushDebounceMs = 5_000; // shared-state:exempt(test-hook)
 
 /** 落盘连续失败上限：达到后暂停自动重试，等下次 recordKnownUser 再重新计次 */
 const FLUSH_MAX_ATTEMPTS = 3;
@@ -114,31 +114,31 @@ const KNOWN_USER_TTL_MS = 30 * 24 * 60 * 60_000;
 const fsp = fs.promises;
 
 /** 已加载的内存表（null = 尚未加载） */
-let knownUsersCache: Map<string, KnownUser> | null = null;
+let knownUsersCache: Map<string, KnownUser> | null = null; // shared-state:todo(#172)
 /** 是否已完成首次加载 */
-let knownUsersLoaded = false;
+let knownUsersLoaded = false; // shared-state:todo(#172)
 /** 正在进行的异步加载（并发调用共享同一个 promise） */
-let loadPromise: Promise<void> | null = null;
+let loadPromise: Promise<void> | null = null; // shared-state:todo(#172)
 /**
  * 加载代次：状态被重置（测试钩子 / 存储目录切换）时自增 ⇒
  * **在途的旧加载结果作废**（否则它会用旧文件内容覆盖掉新记录）。
  */
-let loadGeneration = 0;
+let loadGeneration = 0; // shared-state:todo(#172)
 /**
  * 加载完成前到达的记录（先攒着，加载完再合并进内存表）。
  * 存的是**已合并的完整 KnownUser**（带 firstInteractionAt）：同一用户在首次
  * 加载完成前可能连发多条消息，必须按 key 合并而非替换，才能把「最早交互时刻」
  * 带进 installLoaded（#151 review）。
  */
-const pendingRecords = new Map<string, KnownUser>();
+const pendingRecords = new Map<string, KnownUser>(); // shared-state:todo(#172)
 /** 是否有未落盘的变更 */
-let dirty = false;
+let dirty = false; // shared-state:todo(#172)
 /** 落盘连续失败次数（成功清零；达到 FLUSH_MAX_ATTEMPTS 暂停自动重试） */
-let flushFailures = 0;
+let flushFailures = 0; // shared-state:todo(#172)
 /** 去抖定时器 */
-let flushTimer: NodeJS.Timeout | null = null;
+let flushTimer: NodeJS.Timeout | null = null; // shared-state:todo(#172)
 /** 串行化的落盘链（避免并发写同一个文件） */
-let flushChain: Promise<void> = Promise.resolve();
+let flushChain: Promise<void> = Promise.resolve(); // shared-state:todo(#172)
 
 /**
  * 生成用户唯一键

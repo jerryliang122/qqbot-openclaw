@@ -12,7 +12,7 @@
 import type { TypingParams, TypingState } from './types-plugin.js';
 import { checkPassiveReplyQuota, inferQQBotScope } from './features/quota-manager.js';
 
-const activeTypingSessions = new Map<string, TypingState>();
+const activeTypingSessions = new Map<string, TypingState>(); // shared-state:todo(#147-B2-C3)
 
 const TYPING_RENEWAL_MS = 50 * 1000;
 const MAX_RENEWALS = 10;

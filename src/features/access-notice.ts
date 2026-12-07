@@ -67,11 +67,11 @@ export type AccessNoticeReservation = {
 };
 
 /** 冷却槽：accountId + scope + 被拒实体 id 维度；token 用于校验预留归属 */
-const lastSentAt = new Map<string, { at: number; token: symbol }>();
+const lastSentAt = new Map<string, { at: number; token: symbol }>(); // shared-state:todo(#147-B2-C3)
 /** 每日计数：accountId 维度，跨天自动重置 */
-const dailyCounters = new Map<string, { date: string; count: number }>();
+const dailyCounters = new Map<string, { date: string; count: number }>(); // shared-state:todo(#147-B2-C3)
 
-let tokenSeq = 0;
+let tokenSeq = 0; // shared-state:todo(#147-B2-C3)
 
 function today(now: number): string {
   return new Date(now).toISOString().slice(0, 10);

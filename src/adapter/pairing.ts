@@ -33,7 +33,7 @@ export interface PairingApi {
   approveCode: (params: { channel: string; code: string; accountId?: string }) => Promise<{ approved: boolean }>;
 }
 
-let _req: NodeRequire | undefined;
+let _req: NodeRequire | undefined; // shared-state:exempt(lazy-cache)
 
 function getReq(): NodeRequire {
   _req ??= createRequire(
@@ -42,7 +42,7 @@ function getReq(): NodeRequire {
   return _req;
 }
 
-let _mod: {
+let _mod: { // shared-state:exempt(lazy-cache)
   readChannelAllowFromStore: (channel: string, env?: unknown, accountId?: string) => Promise<string[]>;
   upsertChannelPairingRequest: (params: { channel: string; id: string; accountId?: string }) => Promise<{ code: string }>;
   buildPairingReply: (params: { channel: string; idLine?: string; code: string }) => string;

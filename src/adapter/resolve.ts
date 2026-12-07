@@ -210,8 +210,8 @@ export function resolveRuntimeAdapters(
 
 // ── 全局缓存（所有消费者共享同一份 adapters） ──
 
-let _cachedAdapters: RuntimeAdapters | null = null;
-let _cachedRuntimeRef: WeakRef<PluginRuntime> | null = null;
+let _cachedAdapters: RuntimeAdapters | null = null; // shared-state:exempt(lazy-cache)
+let _cachedRuntimeRef: WeakRef<PluginRuntime> | null = null; // shared-state:exempt(lazy-cache)
 
 /**
  * 获取 RuntimeAdapters 的全局缓存版本。

@@ -106,8 +106,8 @@ export interface QQBotOutboundAdapter {
   preferFinalAssistantVisibleText: boolean;
 }
 
-let lazySendText: SendTextFn | undefined;
-let lazySendMedia: SendMediaFn | undefined;
+let lazySendText: SendTextFn | undefined; // shared-state:exempt(lazy-cache)
+let lazySendMedia: SendMediaFn | undefined; // shared-state:exempt(lazy-cache)
 
 async function getSendText(): Promise<SendTextFn> {
   if (!lazySendText) {

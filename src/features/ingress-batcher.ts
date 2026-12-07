@@ -28,6 +28,7 @@ import type { PluginRuntime } from 'openclaw/plugin-sdk';
 import type { ChannelIngressQueueRecord } from 'openclaw/plugin-sdk/channel-outbound';
 import { createIngressEffectOnce } from 'openclaw/plugin-sdk/ingress-effect-once';
 import type { ResolvedQQBotAccount } from '../types.js';
+import { sharedState } from '../utils/shared-state.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
 import type { ProcessedAttachments } from '../middleware/attachment.js';
 import { assembleMergedGroupBody } from '../dispatch/body-assembler.js';
@@ -92,17 +93,14 @@ export class NonRetryableIngressError extends Error {
 /**
  * 幂等守卫（per-account 一个就够：eventId 内含 laneKey，天然跨账号不撞）。
  *
- * 挂 globalThis（Symbol.for 跨副本共享）——与 outbound-service.ts 的 gateway
- * 注册表同款教训（issue #15）：框架在部分执行上下文会经 jiti / 二次加载产生
+ * 挂进程级共享（sharedState('ingressEffectGuards')，机制统一收口到
+ * src/utils/shared-state.ts）——与 outbound-service.ts 的 gateway 注册表
+ * 同款教训（issue #15）：框架在部分执行上下文会经 jiti / 二次加载产生
  * 插件的**另一个模块实例**，模块级 Map 在两个实例里各持一份 ⇒ 幂等守卫分裂，
  * 同一批群消息会被判「未派发过」⇒ **重复派发**（用户看到重复回复）。守卫是
- * 进程级状态，挂 globalThis 让所有模块实例看到同一份。
+ * 进程级状态，所有模块实例必须看到同一份（Symbol key `openclaw-qqbot.ingressEffectGuards` 不变）。
  */
-const EFFECT_GUARDS_KEY = Symbol.for('openclaw-qqbot.ingressEffectGuards');
-
-const globalRegistry = globalThis as unknown as Record<symbol, unknown>;
-const effectGuards = (globalRegistry[EFFECT_GUARDS_KEY] as Map<string, ReturnType<typeof createIngressEffectOnce>> | undefined) ?? new Map();
-globalRegistry[EFFECT_GUARDS_KEY] = effectGuards;
+const effectGuards = sharedState<Map<string, ReturnType<typeof createIngressEffectOnce>>>('ingressEffectGuards', () => new Map());
 
 function getEffectGuard(accountId: string): ReturnType<typeof createIngressEffectOnce> {
   const existing = effectGuards.get(accountId);

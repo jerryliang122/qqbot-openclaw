@@ -35,7 +35,7 @@ interface CachedMsgId {
 const MAX_PER_TARGET = 10;
 const MAX_TARGETS = 200;
 
-const cache = new Map<string, CachedMsgId[]>();
+const cache = new Map<string, CachedMsgId[]>(); // shared-state:todo(#147-B2-C3)
 
 export function cacheMsgId(
   scope: string,

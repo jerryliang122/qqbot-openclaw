@@ -27,7 +27,7 @@ export interface GroupModeFacts {
 
 const MAX_TRACKED_GROUPS = 1000;
 
-const store = new Map<string, GroupModeFacts>();
+const store = new Map<string, GroupModeFacts>(); // shared-state:todo(#147-B2-C3)
 
 function storeKey(accountId: string, groupOpenid: string): string {
   return `${accountId}:${groupOpenid}`;
