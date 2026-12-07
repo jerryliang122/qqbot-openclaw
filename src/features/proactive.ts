@@ -11,8 +11,12 @@ const log = createPluginLogger({ prefix: '[proactive]' });
  *
  * 上游遗留的「读账本 + 发送」半边（查询导出 / 主动发送 / 广播）与两个运维
  * 脚本已按 issue #172 方案 A 移除——本仓库不使用主动发送 / 广播，账本仅作
- * 记录用途。模块内 11 处 `shared-state:todo(#172)` 的 sharedState 迁移由
- * 后续 PR 处理。
+ * 记录用途。
+ *
+ * 模块的全部可变状态收进单个 `sharedState('proactiveKnownUsers.ledger')`
+ * slot（挂 `globalThis`，`Symbol.for` 跨模块实例共享）：插件被 jiti /
+ * 二次加载成两个模块实例时，两边看到**同一份**账本（#172 收尾）——守卫的
+ * todo 白名单已随之清空（tests/shared-module-state.test.ts）。
  */
 
 import fs from "node:fs";
@@ -60,9 +64,48 @@ import { shortId } from "../utils/redaction.js";
  * 保留首次交互时刻，`nickname` 沿用最近一次非空昵称。
  */
 import { getQQBotDataDir } from "../utils/platform.js";
+import { sharedState } from "../utils/shared-state.js";
 
-let storageDir = getQQBotDataDir("data"); // shared-state:todo(#172)
-let knownUsersFile = path.join(storageDir, "known-users.json"); // shared-state:todo(#172)
+/**
+ * 账本全部可变状态收进单个 sharedState slot（issue #172 收尾）：Symbol key
+ * 为 `openclaw-qqbot.proactiveKnownUsers.ledger`，挂 globalThis——插件被
+ * jiti / 二次加载成两个模块实例时，两边拿到**同一份**账本（内存表 /
+ * pending 增量 / 落盘串行链共享）。测试钩子只**就地改写 slot 字段**，
+ * 不得替换整个 slot 对象（否则另一模块实例还握着旧对象）。
+ */
+const S = sharedState('proactiveKnownUsers.ledger', () => {
+  const storageDir = getQQBotDataDir('data');
+  return {
+    storageDir,
+    knownUsersFile: path.join(storageDir, 'known-users.json'),
+    /** 已加载的内存表（null = 尚未加载） */
+    knownUsersCache: null as Map<string, KnownUser> | null,
+    /** 是否已完成首次加载 */
+    knownUsersLoaded: false,
+    /** 正在进行的异步加载（并发调用共享同一个 promise） */
+    loadPromise: null as Promise<void> | null,
+    /**
+     * 加载代次：状态被重置（测试钩子 / 存储目录切换）时自增 ⇒
+     * **在途的旧加载结果作废**（否则它会用旧文件内容覆盖掉新记录）。
+     */
+    loadGeneration: 0,
+    /**
+     * 加载完成前到达的记录（先攒着，加载完再合并进内存表）。
+     * 存的是**已合并的完整 KnownUser**（带 firstInteractionAt）：同一用户在首次
+     * 加载完成前可能连发多条消息，必须按 key 合并而非替换，才能把「最早交互时刻」
+     * 带进 installLoaded（#151 review）。
+     */
+    pendingRecords: new Map<string, KnownUser>(),
+    /** 是否有未落盘的变更 */
+    dirty: false,
+    /** 落盘连续失败次数（成功清零；达到 FLUSH_MAX_ATTEMPTS 暂停自动重试） */
+    flushFailures: 0,
+    /** 去抖定时器 */
+    flushTimer: null as NodeJS.Timeout | null,
+    /** 串行化的落盘链（避免并发写同一个文件） */
+    flushChain: Promise.resolve(),
+  };
+});
 
 /** 落盘去抖窗口（毫秒）：窗口内的多条消息合并成 1 次写盘（测试钩子可临时覆盖） */
 let flushDebounceMs = 5_000; // shared-state:exempt(test-hook)
@@ -77,33 +120,6 @@ const MAX_KNOWN_USERS = 5_000;
 const KNOWN_USER_TTL_MS = 30 * 24 * 60 * 60_000;
 
 const fsp = fs.promises;
-
-/** 已加载的内存表（null = 尚未加载） */
-let knownUsersCache: Map<string, KnownUser> | null = null; // shared-state:todo(#172)
-/** 是否已完成首次加载 */
-let knownUsersLoaded = false; // shared-state:todo(#172)
-/** 正在进行的异步加载（并发调用共享同一个 promise） */
-let loadPromise: Promise<void> | null = null; // shared-state:todo(#172)
-/**
- * 加载代次：状态被重置（测试钩子 / 存储目录切换）时自增 ⇒
- * **在途的旧加载结果作废**（否则它会用旧文件内容覆盖掉新记录）。
- */
-let loadGeneration = 0; // shared-state:todo(#172)
-/**
- * 加载完成前到达的记录（先攒着，加载完再合并进内存表）。
- * 存的是**已合并的完整 KnownUser**（带 firstInteractionAt）：同一用户在首次
- * 加载完成前可能连发多条消息，必须按 key 合并而非替换，才能把「最早交互时刻」
- * 带进 installLoaded（#151 review）。
- */
-const pendingRecords = new Map<string, KnownUser>(); // shared-state:todo(#172)
-/** 是否有未落盘的变更 */
-let dirty = false; // shared-state:todo(#172)
-/** 落盘连续失败次数（成功清零；达到 FLUSH_MAX_ATTEMPTS 暂停自动重试） */
-let flushFailures = 0; // shared-state:todo(#172)
-/** 去抖定时器 */
-let flushTimer: NodeJS.Timeout | null = null; // shared-state:todo(#172)
-/** 串行化的落盘链（避免并发写同一个文件） */
-let flushChain: Promise<void> = Promise.resolve(); // shared-state:todo(#172)
 
 /**
  * 生成用户唯一键
@@ -186,14 +202,14 @@ function parseKnownUsers(raw: string, now = Date.now()): Map<string, KnownUser> 
  * 安装加载结果（合并加载期间攒下的记录）
  */
 function installLoaded(users: Map<string, KnownUser>): Map<string, KnownUser> {
-  for (const [key, user] of pendingRecords) applyRecord(users, key, user);
-  pendingRecords.clear();
+  for (const [key, user] of S.pendingRecords) applyRecord(users, key, user);
+  S.pendingRecords.clear();
   // 安装即裁剪（TTL + 条数上限）：parseKnownUsers 只过滤文件内容的 TTL，
   // 内存缓存的老化与条数上限此前只在 flushKnownUsers 里做 ⇒ 过期/超量用户
   // 在安装后的缓存里仍可见（#151 review）。纯内存操作，不涉及同步 IO。
   pruneUsers(users);
-  knownUsersCache = users;
-  knownUsersLoaded = true;
+  S.knownUsersCache = users;
+  S.knownUsersLoaded = true;
   return users;
 }
 
@@ -201,14 +217,14 @@ function installLoaded(users: Map<string, KnownUser>): Map<string, KnownUser> {
  * 异步加载已知用户（**入站路径不用它**——那里只攒增量）
  */
 async function ensureLoadedAsync(): Promise<void> {
-  if (knownUsersLoaded) return;
-  if (!loadPromise) {
-    const generation = loadGeneration;
-    loadPromise = (async () => {
+  if (S.knownUsersLoaded) return;
+  if (!S.loadPromise) {
+    const generation = S.loadGeneration;
+    S.loadPromise = (async () => {
       // null = 没有权威快照（非 ENOENT 读错）；空 Map = 文件不存在（ENOENT）⇒ 空表即权威
       let users: Map<string, KnownUser> | null = new Map<string, KnownUser>();
       try {
-        users = parseKnownUsers(await fsp.readFile(knownUsersFile, "utf-8"));
+        users = parseKnownUsers(await fsp.readFile(S.knownUsersFile, "utf-8"));
       } catch (err) {
         const code = (err as { code?: string } | null)?.code;
         if (code !== "ENOENT") {
@@ -222,15 +238,15 @@ async function ensureLoadedAsync(): Promise<void> {
         // ENOENT ⇒ 文件不存在：空表就是权威快照（首次安装形态）
       }
       // 状态已被重置（代次变化）⇒ 本次结果作废，交给下一次加载
-      if (generation !== loadGeneration) return;
+      if (generation !== S.loadGeneration) return;
       if (!users) return;
       installLoaded(users);
-      if (dirty) scheduleFlush();
+      if (S.dirty) scheduleFlush();
     })().finally(() => {
-      loadPromise = null;
+      S.loadPromise = null;
     });
   }
-  await loadPromise;
+  await S.loadPromise;
 }
 
 /**
@@ -238,14 +254,14 @@ async function ensureLoadedAsync(): Promise<void> {
  * `delayMs` 供写失败退避重试复用（去抖窗口 × 2^失败数）；不传即普通去抖窗口。
  */
 function scheduleFlush(delayMs = flushDebounceMs): void {
-  dirty = true;
-  if (flushTimer) return; // 窗口内已有定时器 ⇒ 合并进同一次写盘
-  flushTimer = setTimeout(() => {
-    flushTimer = null;
+  S.dirty = true;
+  if (S.flushTimer) return; // 窗口内已有定时器 ⇒ 合并进同一次写盘
+  S.flushTimer = setTimeout(() => {
+    S.flushTimer = null;
     void flushKnownUsers();
   }, delayMs);
   // unref：不让落盘定时器吊住进程退出
-  if (typeof flushTimer.unref === "function") flushTimer.unref();
+  if (typeof S.flushTimer.unref === "function") S.flushTimer.unref();
 }
 
 /**
@@ -257,45 +273,45 @@ function scheduleFlush(delayMs = flushDebounceMs): void {
  * 成功才清 `dirty` / 计数，不会因重试产生重复内容。
  */
 export function flushKnownUsers(): Promise<void> {
-  flushChain = flushChain
+  S.flushChain = S.flushChain
     .then(async () => {
-      if (!knownUsersLoaded) await ensureLoadedAsync();
+      if (!S.knownUsersLoaded) await ensureLoadedAsync();
       // 读盘失败（非 ENOENT）⇒ 内存里没有权威快照。此时落盘会把空表写回、
       // 抹掉磁盘上的既有用户 ⇒ 视为本次落盘失败：保留 dirty，走退避重试/上限。
-      if (!knownUsersLoaded || !knownUsersCache) {
+      if (!S.knownUsersLoaded || !S.knownUsersCache) {
         throw new Error("skip flush: no authoritative known-users snapshot (previous read failed)");
       }
-      const users = knownUsersCache;
+      const users = S.knownUsersCache;
       pruneUsers(users);
       const data = JSON.stringify(Array.from(users.values()));
       // 唯一临时文件名 + 独占创建（wx）：固定 `<file>.tmp` 会跟随低权限本地
       // 用户预置的符号链接（writeFile 截断任意可写文件），并发写也会互相踩同一路径。
-      const tmpFile = `${knownUsersFile}.${process.pid}.${randomUUID()}.tmp`;
+      const tmpFile = `${S.knownUsersFile}.${process.pid}.${randomUUID()}.tmp`;
       try {
-        await fsp.mkdir(storageDir, { recursive: true });
+        await fsp.mkdir(S.storageDir, { recursive: true });
         await fsp.writeFile(tmpFile, data, { encoding: "utf-8", flag: "wx" });
-        await fsp.rename(tmpFile, knownUsersFile);
+        await fsp.rename(tmpFile, S.knownUsersFile);
       } catch (err) {
         // 写 / rename 失败 ⇒ 清理遗留临时文件（不掩盖原错误）
         await fsp.rm(tmpFile, { force: true }).catch(() => {});
         throw err;
       }
-      dirty = false;
-      flushFailures = 0;
+      S.dirty = false;
+      S.flushFailures = 0;
     })
     .catch((err) => {
-      flushFailures += 1;
+      S.flushFailures += 1;
       const message = err instanceof Error ? err.message : String(err);
-      if (flushFailures >= FLUSH_MAX_ATTEMPTS) {
+      if (S.flushFailures >= FLUSH_MAX_ATTEMPTS) {
         // 达上限：暂停自动重试（不再排定时器），dirty 保持 true；
         // 下次 recordKnownUser 会重新计次并再试。
-        log.error(`Failed to save known users (${flushFailures} consecutive failures; pausing auto-retry until next record): ${message}`);
+        log.error(`Failed to save known users (${S.flushFailures} consecutive failures; pausing auto-retry until next record): ${message}`);
       } else {
         log.error(`Failed to save known users (retry scheduled): ${message}`);
-        scheduleFlush(flushDebounceMs * 2 ** flushFailures); // 退避：去抖窗口 × 2^失败数
+        scheduleFlush(flushDebounceMs * 2 ** S.flushFailures); // 退避：去抖窗口 × 2^失败数
       }
     });
-  return flushChain;
+  return S.flushChain;
 }
 
 /**
@@ -309,21 +325,21 @@ export function flushKnownUsers(): Promise<void> {
 export function recordKnownUser(user: Omit<KnownUser, "firstInteractionAt">): void {
   const key = getUserKey(user.type, user.openid, user.accountId);
   // 新的记账活动 ⇒ 重新给落盘重试预算（连续失败上限只在「无新活动」时生效）
-  flushFailures = 0;
+  S.flushFailures = 0;
 
-  if (!knownUsersLoaded) {
+  if (!S.knownUsersLoaded) {
     // 首次加载未完成 ⇒ 按 key **合并**（不能 set 替换，#151 review）：同一用户
     // 在加载完成前连发多条消息时，替换只会留下最后一条 ⇒ 首次交互时刻变成较晚
     // 时刻、早期的非空昵称丢失。复用 applyRecord 的同款口径：firstInteractionAt
     // 取最早、nickname 沿用任一非空值、lastInteractionAt 取最新。
-    applyRecord(pendingRecords, key, user);
+    applyRecord(S.pendingRecords, key, user);
     void ensureLoadedAsync();
     scheduleFlush();
     log.info(`Recorded user: ${user.accountId}:${user.type}:${shortId(user.openid)}`);
     return;
   }
 
-  applyRecord(knownUsersCache!, key, user);
+  applyRecord(S.knownUsersCache!, key, user);
   scheduleFlush();
   log.info(`Recorded user: ${user.accountId}:${user.type}:${shortId(user.openid)}`);
 }
@@ -334,18 +350,19 @@ export function recordKnownUser(user: Omit<KnownUser, "firstInteractionAt">): vo
  * 生产路径不调用；测试用它避免写到真实的 `~/.openclaw/qqbot/data/`。
  */
 export function setKnownUsersStorageDirForTest(dir: string | null): void {
-  storageDir = dir ?? getQQBotDataDir("data");
-  knownUsersFile = path.join(storageDir, "known-users.json");
-  knownUsersCache = null;
-  knownUsersLoaded = false;
-  loadPromise = null;
-  loadGeneration += 1;
-  pendingRecords.clear();
-  dirty = false;
-  flushFailures = 0;
-  if (flushTimer) {
-    clearTimeout(flushTimer);
-    flushTimer = null;
+  // 就地改写 slot 字段（不得替换整个 slot 对象——另一模块实例还握着旧对象）
+  S.storageDir = dir ?? getQQBotDataDir("data");
+  S.knownUsersFile = path.join(S.storageDir, "known-users.json");
+  S.knownUsersCache = null;
+  S.knownUsersLoaded = false;
+  S.loadPromise = null;
+  S.loadGeneration += 1;
+  S.pendingRecords.clear();
+  S.dirty = false;
+  S.flushFailures = 0;
+  if (S.flushTimer) {
+    clearTimeout(S.flushTimer);
+    S.flushTimer = null;
   }
 }
 
@@ -353,13 +370,14 @@ export function setKnownUsersStorageDirForTest(dir: string | null): void {
  * 测试用：清空内存态（不落盘）
  */
 export function resetKnownUsersStateForTest(): void {
-  knownUsersCache = null;
-  knownUsersLoaded = false;
-  loadPromise = null;
-  loadGeneration += 1;
-  pendingRecords.clear();
-  dirty = false;
-  flushFailures = 0;
+  // 就地改写 slot 字段（不得替换整个 slot 对象——另一模块实例还握着旧对象）
+  S.knownUsersCache = null;
+  S.knownUsersLoaded = false;
+  S.loadPromise = null;
+  S.loadGeneration += 1;
+  S.pendingRecords.clear();
+  S.dirty = false;
+  S.flushFailures = 0;
 }
 
 /**
