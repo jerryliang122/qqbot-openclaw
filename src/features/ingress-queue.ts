@@ -513,8 +513,9 @@ export async function enqueueDurableGroupInbound(params: {
   if (groupCfg.coalesce.strategy !== 'plugin') return 'not_applicable';
 
   const cfg = (getAdapters(runtime).getConfig?.() ?? {}) as Record<string, unknown>;
-  // 到达戳必须在**任何 await 之前**同步捕获（issue #159）——与内存合批 /
-  // c2c 防抖同源共用 `arrival-stamp.ts`。`ctx.receivedAt` 是消息进入 SDK 的
+  // 到达戳必须在**任何 await 之前**同步捕获（issue #159）——与 c2c 防抖
+  // 同源共用 `arrival-stamp.ts`（内存合批曾是第三个消费方，已按 #153 删除）。
+  // `ctx.receivedAt` 是消息进入 SDK 的
   // 本地时刻（早于整条中间件链）；`buildIngressPayload` 的 `receivedAtMs`
   // 是**必填**参数（无缺省回落）——漏传或链尾打戳会被附件下载耗时污染 ⇒ durable 行到达序被拖后。
   const payload = buildIngressPayload({

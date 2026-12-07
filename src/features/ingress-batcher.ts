@@ -13,10 +13,12 @@
  * 6. **派发**：走 `dispatchToOpenClaw`，并把 drain lifecycle 接到回复车道
  *    的 turnAdoptionLifecycle 上（turn 被采纳 ⇒ claim 结算）。
  *
- * ## 与内存合批路径的差异
+ * ## 忙闲判据（历史标注）
  *
- * 内存路径靠「busy 计数归零」触发冲刷；本模块靠 **durable lane claim**
- * 判定忙闲——框架把 turn defer（仅入队）时 busy 会提前归零，claim 不会。
+ * 初代内存合批路径靠「busy 计数归零」触发冲刷（busy 挂在 dispatch promise
+ * 上，turn 被框架 defer 时提前归零）；本模块靠 **durable lane claim** 判定
+ * 忙闲——turn 被 defer 时 claim 仍持有。内存路径已按 #153 删除，claim
+ * 口径是现行唯一实现（叙事见 docs/agents/durable-group-ingress.md §3）。
  *
  * @see features/ingress-queue.ts 队列与 drain 生命周期
  * @see features/ingress-payload.ts 载荷编解码与 ctx 重建
@@ -131,10 +133,11 @@ export interface BatchMember {
  * 该条消息是否"明确在叫 bot"（@ / 引用 bot / 称呼唤醒）。
  *
  * 判定管线收进共享模块 [`group-batch-shared.ts`](./group-batch-shared.ts)
- * （durable / 内存回落两条路径同一份，canonical 口径 = durable 快照侧，
- * issue #147 B1）；本函数保留既有导出名（`tests/ingress-batch.test.ts`
- * 消费），只做**载荷快照 → 窄入参**的适配映射。事件级 @ 判定仍走
- * `utils/mention.ts` 的 `detectEventMention`（单一实现）。
+ * （唯一实现家，canonical 口径 = durable 快照侧，issue #147 B1；历史上曾
+ * 与内存回落路径共用，该路径已按 #153 删除）；本函数保留既有导出名
+ * （`tests/ingress-batch.test.ts` 消费），只做**载荷快照 → 窄入参**的适配
+ * 映射。事件级 @ 判定仍走 `utils/mention.ts` 的 `detectEventMention`
+ * （单一实现）。
  */
 export function isExplicitlyWoken(payload: QQBotIngressPayload): boolean {
   return isGroupBatchExplicitlyWoken({
@@ -160,9 +163,8 @@ function batchMemberBodySizeOf(member: BatchMember): number {
 /**
  * 按容量上限裁剪批次：保留**最新**的消息，超限的较早消息被丢弃。
  *
- * 裁剪循环收进共享模块（与内存回落路径同一份实现，单条超限仍保留）；
- * 本函数保留既有导出名（`tests/ingress-batch.test.ts` 消费），只做
- * 成员适配。
+ * 裁剪循环收进共享模块（唯一实现家；单条超限仍保留）；本函数保留既有
+ * 导出名（`tests/ingress-batch.test.ts` 消费），只做成员适配。
  */
 export function trimToCapacity(
   members: BatchMember[],
@@ -207,8 +209,9 @@ function resolveAccount(handle: IngressAccountHandle): ResolvedQQBotAccount {
 
 /**
  * 合批窗口时长（毫秒）——实现下沉在 `group-merge-window.ts`
- * （**单一事实源**：内存合批路径与持久化路径共用的无环模块，解析失败回落 0）。
- * 此处保留既有导出（PR #151 引入的公共面，消费方仍在）。
+ * （**单一事实源**：无环共享模块，解析失败回落 0；历史上曾与内存合批路径
+ * 共用，该路径已按 #153 删除）。此处保留既有导出（PR #151 引入的公共面，
+ * 消费方仍在）。
  */
 export { resolveGroupMergeWindowMs };
 
@@ -438,7 +441,8 @@ export async function dispatchClaimedGroupEvent(
   // ② 排序：本地到达时刻（**不是**平台 timestamp）
   members.sort((a, b) => ingressPayloadOrderKey(a.payload) - ingressPayloadOrderKey(b.payload));
 
-  // ③ 容量裁剪（与内存路径同款语义）
+  // ③ 容量裁剪（单条超限仍保留、超限丢较早的——初代内存路径同款语义，
+  // 该路径已按 #153 删除）
   const { kept, dropped } = trimToCapacity(members, maxBatchSize, GROUP_MERGE_MAX_BODY_CHARS);
   const droppedNote =
     dropped > 0

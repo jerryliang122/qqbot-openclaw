@@ -34,13 +34,13 @@
 
 ## 3. 忙闲判定：durable lane claim
 
-改造前的 busy 信号（`group-session-busy.ts`，per-群 in-flight 计数）**不再是群路径的忙闲判据**——durable 路径改用 **lane 是否有在途 claim**（`drain.activeLaneKeys()`）。⚠️ **但 busy 机制本身仍在生产运行**，只是退居二线：
+改造前的 busy 信号（`group-session-busy.ts`，per-群 in-flight 计数）**不再是群路径的忙闲判据**——durable 路径改用 **lane 是否有在途 claim**（`drain.activeLaneKeys()`）。⚠️ **PR-B 后的现状是「读侧已死、写侧仍打点」**：
 
-- `src/dispatch/dispatch.ts` 仍**无条件**调用 `markGroupTurnStarted` / `markGroupTurnFinished`（群 turn 进入/退出时打点）；
-- `src/features/group-merge.ts` 的内存回落路径曾用 `isGroupBusy(...)` 决定是否攒批（**该回落路径已按 #153 移除，代码与测试已删**）——自此 busy 模块**只写不读**（`markGroupTurnStarted` / `markGroupTurnFinished` 仍由 dispatch 调用，`isGroupBusy` / `onGroupIdle` 无生产调用方；清理见 issue #178）；
+- `src/dispatch/dispatch.ts` 仍**无条件**调用 `markGroupTurnStarted` / `markGroupTurnFinished`（群 turn 进入/退出时打点）——**写侧仍在运行，别顺手删这两个调用点**（贴着 custody「dispatch 入口 → markGroupTurnStarted 零 await」红线）；
+- 唯一的读侧消费方——内存回落路径（`src/features/group-merge.ts`）曾用 `isGroupBusy(...)` 决定是否攒批——**已按 #153 移除，代码与测试已删** ⇒ busy 模块现为**只写不读**（`isGroupBusy` / `onGroupIdle` 无生产调用方；清理见 issue #178）；
 - `isIngressLaneBusy`（`src/features/ingress-queue.ts`，**唯一** `activeLaneKeys()` 调用点）**生产零调用**——只有 `tests/ingress-queue.test.ts` 在用。
 
-⇒ 准确表述是「**退役的是 durable 路径的判据，不是 busy 机制本身**」；两条路径的 busy 口径不同，改动时别把「durable 用 lane claim」误读成「`group-session-busy.ts` 已成死代码」。
+⇒ 准确表述是「**退役的是判据与读侧，写侧打点仍在运行**」——别把「durable 用 lane claim」顺手扩大成「`group-session-busy.ts` 与它的 dispatch 调用点已死」。
 
 - 队列里同一群的行，只有队首被 claim 时才会组批并派发；
 - 队首行的所有权交给**回复车道**（`turnAdoptionLifecycle.onAdopted` ⇒ drain tombstone 该 claim）；

@@ -145,6 +145,10 @@ export function buildIngressPayload(params: {
     mentionPatterns: state.mentionPatterns as string[] | undefined,
     history: state.history as HistoryEntry[] | undefined,
     roomEventPolicy: state.roomEventPolicy as RoomEventPolicy | undefined,
+    // 旁路判定（共享模块 group-inbound-shared.ts 的 isBypassGroupItem，
+    // 单一事实源——历史上曾与内存合批路径共用，该路径已按 #153 删除）。
+    // ⚠️ 判定必须在**入队时**做：合批发生在 claim 之后，那时读不到活状态
+    // （pending question store 是进程内的、附件是活对象）。
     bypass: isBypassGroupItem({
       ctx,
       msg,
@@ -154,14 +158,6 @@ export function buildIngressPayload(params: {
     }),
   };
 }
-
-/**
- * 旁路判定直接调共享模块 `group-inbound-shared.ts` 的 `isBypassGroupItem`
- * （单一事实源——历史上曾与内存合批路径共用，该路径已按 #153 删除）。
- *
- * ⚠️ 判定必须在**入队时**做：合批发生在 claim 之后，那时读不到活状态
- * （pending question store 是进程内的、附件是活对象）。
- */
 
 /**
  * 解码载荷。
