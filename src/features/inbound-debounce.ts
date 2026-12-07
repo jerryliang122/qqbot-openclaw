@@ -368,7 +368,7 @@ function getOrCreateDebouncer(item: C2CInboundDebounceItem, initialDebounceMs: n
       //    之后到达的同 key 消息会重新 add，语义正确。
       // 2. 到达顺序排序——中间件链并发，入队顺序 ≠ 到达顺序
       //    （Sourcery 意见 5）。排序权威 = **本地到达戳**（构造 item 时同步
-      //    捕获，issue #156；平台 timestamp 精度只到秒且官方不保证投递顺序，
+      //    捕获，issue #156；平台 timestamp 是 RFC3339、官方示例精度只到秒且不保证投递顺序，
       //    仅作最后回落），
       //    与群路径同源共用 `arrival-stamp.ts`。
       // 3. 非载体项的完成信号立即 resolve——它们的 typing 中间件实例
