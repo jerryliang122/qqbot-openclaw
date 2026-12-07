@@ -1,14 +1,20 @@
 import { MemoryHistoryStore } from '@tencent-connect/qqbot-nodejs';
 import type { HistoryStore, HistoryEntry } from '@tencent-connect/qqbot-nodejs';
+import { sharedState } from '../utils/shared-state.js';
 
 /** 出站历史条目（在 HistoryEntry 上附加 isBot 标记，rolling 模式裁剪用） */
 export type OutboundHistoryEntry = HistoryEntry & { isBot: true };
 
-let _store: HistoryStore | null = null; // shared-state:todo(#147-B2-C3)
+/**
+ * holder 挂进程级共享（issue #147 B2 C3）：双模块实例共用同一个 store 槽位。
+ * 语义保持不变——`store: null` **直到首次 `getHistoryStore()`**；
+ * `clearGroupHistory` / `recordOutboundToGroupHistory` / `trimGroupHistoryAfterLastBot`
+ * 在未创建前仍是空操作（不得改成「用到就创建」，那是行为变更）。
+ */
+const slot = sharedState('historyStore', () => ({ store: null as HistoryStore | null }));
 
 export function getHistoryStore(): HistoryStore {
-  if (!_store) _store = new MemoryHistoryStore();
-  return _store;
+  return (slot.store ??= new MemoryHistoryStore());
 }
 
 /** 用 accountId 前缀隔离多账号，避免同群历史串用 */
@@ -18,7 +24,7 @@ export function historyGroupKey(accountId: string, groupId: string): string {
 
 /** 清空群历史（dispatch 完成后调用，historyMode=clear 语义） */
 export function clearGroupHistory(accountId: string, groupId: string): void {
-  _store?.clear?.(historyGroupKey(accountId, groupId));
+  slot.store?.clear?.(historyGroupKey(accountId, groupId));
 }
 
 /**
@@ -42,7 +48,7 @@ export function recordOutboundToGroupHistory(
   };
   // append 可能返回 Promise（异步后端）；当前 MemoryHistoryStore 为同步，
   // 但 rejected promise 若不捕获会成为 unhandledRejection——纯防御
-  const appended = _store?.append?.(historyGroupKey(accountId, groupOpenid), historyEntry, limit) as
+  const appended = slot.store?.append?.(historyGroupKey(accountId, groupOpenid), historyEntry, limit) as
     | void
     | Promise<void>;
   if (appended && typeof (appended as Promise<void>).catch === 'function') {
@@ -56,7 +62,7 @@ export function recordOutboundToGroupHistory(
  * 无 bot 出站记录时不动（保守：等价于不清）。返回保留的条数（供日志）。
  */
 export function trimGroupHistoryAfterLastBot(accountId: string, groupId: string, limit: number): number {
-  const store = _store;
+  const store = slot.store;
   if (!store?.list || !store.clear || !store.append) return 0;
   const key = historyGroupKey(accountId, groupId);
   const listed = store.list(key, 1_000_000);

@@ -18,6 +18,7 @@ import path from 'node:path';
 import type { RefEntry, RefIndexStore } from '@tencent-connect/qqbot-nodejs';
 import { getQQBotDataDir } from '../utils/platform.js';
 import { createPluginLogger, type PluginLogger } from '../utils/plugin-logger.js';
+import { sharedState } from '../utils/shared-state.js';
 
 // 惰性初始化：plugin-logger → runtime → 本模块 → plugin-logger 存在循环导入，
 // 顶层直接 createPluginLogger 会在部分求值顺序下踩到未初始化的 tsx helper
@@ -261,7 +262,10 @@ export class PersistedRefIndexStore implements RefIndexStore {
 
 // ── 默认单例（按 accountId 隔离） ──
 
-const stores = new Map<string, PersistedRefIndexStore>(); // shared-state:todo(#147-B2-C3)
+// 挂进程级共享（issue #147 B2 C3）：双模块实例共用同一份单例注册表——否则
+// 同一账号两个实例各建一个 PersistedRefIndexStore，各自回放/追加同一个 JSONL
+// 文件（双写撕裂 + flushAllRefIndexStores 漏掉另一实例未 flush 的实例）。
+const stores = sharedState('refIndexStore.stores', () => new Map<string, PersistedRefIndexStore>());
 
 /**
  * 获取按 accountId 隔离的持久化 RefIndexStore 单例。

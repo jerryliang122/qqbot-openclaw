@@ -25,6 +25,7 @@
 import {
   registerMsgIdWindow,
 } from './quota-manager.js';
+import { sharedState } from '../utils/shared-state.js';
 
 interface CachedMsgId {
   msgId: string;
@@ -35,7 +36,9 @@ interface CachedMsgId {
 const MAX_PER_TARGET = 10;
 const MAX_TARGETS = 200;
 
-const cache = new Map<string, CachedMsgId[]>(); // shared-state:todo(#147-B2-C3)
+// 挂进程级共享（issue #147 B2 C3）：双模块实例共用同一份登记表——否则 A 实例
+// 登记的锚点在 B 实例查不到（peekMsgIdReceivedAt 返回 undefined ⇒ 重建窗口）。
+const cache = sharedState('msgidCache.cache', () => new Map<string, CachedMsgId[]>());
 
 export function cacheMsgId(
   scope: string,

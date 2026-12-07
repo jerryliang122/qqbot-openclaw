@@ -8,6 +8,7 @@
  * 主动发送按账号计数，接近阈值告警，供排障与预算复核。
  */
 import { createPluginLogger } from '../utils/plugin-logger.js';
+import { sharedState } from '../utils/shared-state.js';
 
 const log = createPluginLogger({ prefix: '[proactive-budget]' });
 
@@ -18,7 +19,8 @@ export const DAILY_PROACTIVE_LIMIT = 1000;
 const WARN_RATIO = 0.8;
 const WARN_EVERY = 100;
 
-const counters = new Map<string, { date: string; count: number }>(); // shared-state:todo(#147-B2-C3)
+// 挂进程级共享（issue #147 B2 C3）：双模块实例共用同一份每日预算观测计数
+const counters = sharedState('proactiveBudget.counters', () => new Map<string, { date: string; count: number }>());
 
 function today(): string {
   return new Date().toISOString().slice(0, 10);
