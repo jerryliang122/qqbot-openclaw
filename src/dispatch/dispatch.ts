@@ -1422,8 +1422,8 @@ export async function dispatchToOpenClaw(
   // - rolling：裁剪到最后一条 bot 出站之后（bot 发言也计入历史，
   //   AI 下次可看到自己上次说到哪；对齐 telegram selectAfterLastSelf）
   if (envelope.chatScope === 'group' && envelope.groupId) {
-    const groupCfg = resolveGroupConfigFromAccount(account, envelope.groupId);
-    if (groupCfg.historyMode === 'rolling') {
+    // 复用上文 groupCfg：单次 dispatch 内群配置只解析一次（#147 B5）
+    if (groupCfg?.historyMode === 'rolling') {
       const kept = trimGroupHistoryAfterLastBot(account.accountId, envelope.groupId, groupCfg.historyLimit);
       dlog?.debug(`[history] rolling trim group=${envelope.groupId} kept=${kept}`);
     } else {
