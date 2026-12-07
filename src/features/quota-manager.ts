@@ -31,8 +31,11 @@
  */
 
 import type { QuotaState, QuotaCheckParams } from '../types-plugin.js';
+import { sharedState } from '../utils/shared-state.js';
 
-const quotaCache = new Map<string, QuotaState>(); // shared-state:todo(#147-B2-C3)
+// 挂进程级共享（issue #147 B2 C3）：双模块实例共用同一份配额记账——否则
+// 配额计数 / msg_seq 发号在两个实例间分裂（同一锚点两个 seq 起点 ⇒ 40054005）。
+const quotaCache = sharedState('quotaManager.quotaCache', () => new Map<string, QuotaState>());
 const MAX_CACHE_SIZE = 10000;
 
 const QUOTA_LIMITS = {

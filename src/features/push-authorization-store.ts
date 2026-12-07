@@ -19,6 +19,7 @@
  * 展示入口：仅群维度（group_openid）事实有查询入口；c2c 维度
  * （user_openid）事实目前仅日志排障可见。
  */
+import { sharedState } from '../utils/shared-state.js';
 
 /** 授权类互动事件类型（INTERACTION_CREATE 外层 type） */
 export type PushAuthorizeEventType = 18 | 19 | 20;
@@ -41,7 +42,8 @@ export interface PushAuthorizeFacts {
 
 const MAX_TRACKED_PEERS = 1000;
 
-const store = new Map<string, PushAuthorizeFacts>(); // shared-state:todo(#147-B2-C3)
+// 挂进程级共享（issue #147 B2 C3）：双模块实例共用同一份授权事件观测
+const store = sharedState('pushAuthorizationStore.store', () => new Map<string, PushAuthorizeFacts>());
 
 function storeKey(accountId: string, peerOpenid: string): string {
   return `${accountId}:${peerOpenid}`;

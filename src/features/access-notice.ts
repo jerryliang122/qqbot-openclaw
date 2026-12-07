@@ -34,6 +34,7 @@
  * 不变（锚点语义正确且不引入网关超时包装）。
  */
 import { isQuoteOfBotMessage } from './ref-index-store.js';
+import { sharedState } from '../utils/shared-state.js';
 
 /** 同一被拒实体的提示冷却窗口（10 分钟） */
 export const ACCESS_NOTICE_COOLDOWN_MS = 10 * 60 * 1000;
@@ -67,11 +68,12 @@ export type AccessNoticeReservation = {
 };
 
 /** 冷却槽：accountId + scope + 被拒实体 id 维度；token 用于校验预留归属 */
-const lastSentAt = new Map<string, { at: number; token: symbol }>(); // shared-state:todo(#147-B2-C3)
+const lastSentAt = sharedState('accessNotice.lastSentAt', () => new Map<string, { at: number; token: symbol }>());
 /** 每日计数：accountId 维度，跨天自动重置 */
-const dailyCounters = new Map<string, { date: string; count: number }>(); // shared-state:todo(#147-B2-C3)
+const dailyCounters = sharedState('accessNotice.dailyCounters', () => new Map<string, { date: string; count: number }>());
 
-let tokenSeq = 0; // shared-state:todo(#147-B2-C3)
+// 可变 let 标量经 holder 共享（issue #147 B2 C3）：双实例共用同一发号序列
+const tokenSeq = sharedState('accessNotice.tokenSeq', () => ({ value: 0 }));
 
 function today(now: number): string {
   return new Date(now).toISOString().slice(0, 10);
@@ -130,7 +132,7 @@ export function reserveAccessNotice(params: {
   }
 
   counter.count += 1;
-  const token = Symbol(`notice-${tokenSeq++}`);
+  const token = Symbol(`notice-${tokenSeq.value++}`);
   lastSentAt.set(key, { at: now, token });
   enforceCapacity(now);
 

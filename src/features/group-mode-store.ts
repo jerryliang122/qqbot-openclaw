@@ -9,6 +9,7 @@
  * 推断结果供排障使用（"这个群为什么没上下文"——群主设的
  * 是纯 AT 模式）。模式变化打 INFO 日志留痕。
  */
+import { sharedState } from '../utils/shared-state.js';
 
 /** 平台推送模式（按事件类型推断） */
 export type GroupPushMode = 'at' | 'full';
@@ -27,7 +28,8 @@ export interface GroupModeFacts {
 
 const MAX_TRACKED_GROUPS = 1000;
 
-const store = new Map<string, GroupModeFacts>(); // shared-state:todo(#147-B2-C3)
+// 挂进程级共享（issue #147 B2 C3）：双模块实例共用同一份群模式观测
+const store = sharedState('groupModeStore.store', () => new Map<string, GroupModeFacts>());
 
 function storeKey(accountId: string, groupOpenid: string): string {
   return `${accountId}:${groupOpenid}`;
