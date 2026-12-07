@@ -25,7 +25,7 @@
 | 文件 | 作用 |
 |---|---|
 | `group-merge.ts` | 群消息合并（窗口 / 最大批量 / 最大持有时长 / 正文上限）——**现为持久化入站不可用时的回落路径**；`isBypassGroupItem` 是旁路判定的**单一事实源** |
-| `arrival-stamp.ts` | 本地到达戳（捕获 + 排序键）——群合批与 c2c 防抖的排序权威**单一事实源**（无环共享模块，不 import 任何 ingress 模块） |
+| `arrival-stamp.ts` | 本地到达戳（捕获 + 排序键）——群 durable / 群内存回落 / c2c 防抖**三条路径**的排序权威**单一事实源**（无环共享模块，不 import 任何 ingress 模块） |
 | `ingress-payload.ts` | 持久化入站载荷（schema v1）：活上下文 → 纯数据快照 / 反向重建 ctx·msg / `receivedAtMs` 排序键 |
 | `ingress-queue.ts` | 持久化入站队列：per-account queue+drain 单例、lane 键、三态入队入口（`handled`/`not_applicable`/`unavailable`）、退出冲刷 |
 | `ingress-batcher.ts` | 持久化入站组批：lane backlog 组批、容量裁剪、批次指纹、`createIngressEffectOnce` 幂等、派发 |

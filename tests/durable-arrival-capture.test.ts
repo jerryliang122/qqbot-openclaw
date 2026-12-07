@@ -150,6 +150,8 @@ await test('buildIngressPayload 的 receivedAtMs 必填：不得缺省回落、�
  */
 const ARRIVAL_STAMP_RELATIVE_IMPORT_RE = /from\s*['"]\.{1,2}\//;
 const ARRIVAL_STAMP_RELATIVE_REQUIRE_RE = /\brequire\s*\(\s*['"]\.{1,2}\//;
+// 动态 import() 形态：不含 `from`、该行也不以 `import` 开头 ⇒ 上面两条都漏网
+const ARRIVAL_STAMP_RELATIVE_DYNAMIC_IMPORT_RE = /\bimport\s*\(\s*['"]\.{1,2}\//;
 
 group('反向锁：arrival-stamp.ts 零依赖（只 SDK 类型 import）');
 
@@ -171,9 +173,14 @@ await test('arrival-stamp.ts 只允许 SDK type-only import、无相对路径 im
     ARRIVAL_STAMP_RELATIVE_REQUIRE_RE,
     '不得以 CommonJS require( 相对路径形态引入模块（与 import 同受零依赖红线约束）',
   );
+  assert.doesNotMatch(
+    src,
+    ARRIVAL_STAMP_RELATIVE_DYNAMIC_IMPORT_RE,
+    '不得以动态 import( 相对路径形态引入模块（零依赖红线同样约束该形态）',
+  );
 });
 
-await test('反向锁正则自检（合成字符串）：require( / 相对 import 形态必命中、合规形态不误报', () => {
+await test('反向锁正则自检（合成字符串）：require( / 相对 import / 动态 import( 形态必命中、合规形态不误报', () => {
   // 为什么不靠「改源码跑测试」：把 arrival-stamp.ts 写成 require(...) 相对路径
   // 引入时，ESM 在模块加载期就抛 require is not defined ⇒ 测试文件炸在 import
   // 阶段、无汇总行（前一轮实测）。「require 形态」这条锁的验证改为纯源码级
@@ -184,9 +191,13 @@ await test('反向锁正则自检（合成字符串）：require( / 相对 impor
     `const y = require ( './y' );`,
     `import x from './x.js';`,
     `import { a } from "../dispatch/body-assembler.js";`,
+    `const m = await import('./x.js');`,
+    `const m2 = await import ( "../utils/redaction.js" );`,
   ]) {
     assert.ok(
-      ARRIVAL_STAMP_RELATIVE_REQUIRE_RE.test(bad) || ARRIVAL_STAMP_RELATIVE_IMPORT_RE.test(bad),
+      ARRIVAL_STAMP_RELATIVE_REQUIRE_RE.test(bad) ||
+        ARRIVAL_STAMP_RELATIVE_IMPORT_RE.test(bad) ||
+        ARRIVAL_STAMP_RELATIVE_DYNAMIC_IMPORT_RE.test(bad),
       `违规形态必须命中反向锁：${bad}`,
     );
   }
@@ -198,7 +209,9 @@ await test('反向锁正则自检（合成字符串）：require( / 相对 impor
     `const url = "https://example.com/a/../b";`,
   ]) {
     assert.ok(
-      !ARRIVAL_STAMP_RELATIVE_REQUIRE_RE.test(ok) && !ARRIVAL_STAMP_RELATIVE_IMPORT_RE.test(ok),
+      !ARRIVAL_STAMP_RELATIVE_REQUIRE_RE.test(ok) &&
+        !ARRIVAL_STAMP_RELATIVE_IMPORT_RE.test(ok) &&
+        !ARRIVAL_STAMP_RELATIVE_DYNAMIC_IMPORT_RE.test(ok),
       `合规形态不得误报：${ok}`,
     );
   }
