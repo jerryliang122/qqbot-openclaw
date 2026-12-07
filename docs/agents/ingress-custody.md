@@ -6,12 +6,13 @@
 
 ## ⚠️ 生效前提与上游依赖（二轮评审 2026-11-22 坐实）
 
-**本插件的 evidence → custody 转换目前被 core 侧两个前提卡死**；任一不满足时 evidence 被 core **静默丢弃**（binding 是 `#binding` 私有字段，插件无法探测失败、连降级日志都没有）。当前定位是「**上游依赖下的插件侧预备**」——机制/契约/映射/降级语义全部就位且被测试锁定，前提落地后即生效：
+**本插件的 evidence → custody 转换目前被 core 侧两个前提卡死**；任一不满足时 evidence 被 core **静默丢弃**（binding 是 `#binding` 私有字段，插件无法探测失败、连降级日志都没有）。当前定位是「**上游依赖下的插件侧预备**」——机制/契约/映射/降级语义全部就位且被测试锁定，前提落地后即生效（另有同源的第二道硬门禁，见下方第 3 条）：
 
 1. **owner 绑定面只发给受信安装**：registry 的 `resolveRecordChannelRuntime` 门禁——`origin === 'bundled' || trustedOfficialInstall === true` 才注入 owner 绑定的 ingress 与 evidence 包装的 buildContext；门禁外返回基础面（ingress 存在但无 owner ⇒ `recordChannelIngressResolution` 返回裸 result；buildContext 不包装 ⇒ `channelIngress` 入参被完全忽略）。自发布 npm 插件（openclaw-qqbot）默认两者皆否——**probe 成功、admission=dispatch 都会照常出现，但 evidence 无效且无告警**。Telegram 不受影响正因它是 bundled。
 2. **plugin record id 必须等于 channel id**：core 按**插件 record id**（`registry: channelId: e.id`）建 owner，而 evidence handoff 校验（`scopedParticipantRef = JSON.stringify([channelId, accountId, rawPrincipalRef])`）要求 binding 的 channelId === buildContext 的 `channel`。id 不一致 ⇒ branding 要求传插件 id、handoff 要求传 channel id，**互斥无解**。**2026-11-22 起本插件已对齐**：manifest `id` 与 `package.json` `openclaw.id` 均改为 `"qqbot"`（webhook 路由的 `pluginId` 同步——`registerPluginHttpRoute` 按 `entry.id === params.pluginId` 查 record；npm 包名与内部自用字符串不迁移）。bundled Telegram 的插件 id 恰好就是 `telegram`，所以只有它工作。
-   - 对齐路径（需主人决策）：① manifest `id` 改为 `"qqbot"`（连带 `package.json` 的 `openclaw.id`；影响已安装用户的插件身份）；② 向上游反馈 core 按 channel id 建 owner / 向非受信插件开放 owner 面。
-3. **运维信号**：`resolveIngressEvidence` 首次成功挂载 evidence 时打一次性 INFO（注明「custody 仅在 owner 绑定面可用时生效」）——线上据此区分「修好了」和「evidence 被静默丢弃」。
+   - **对齐已落地，不再是待决策项**：① 已完成（#117 / #121）——manifest `id` 与 `package.json` 的 `openclaw.id` 均已改为 `"qqbot"`（影响已安装用户的插件身份，6.0.1 已发）；② **仍需向上游反馈**（core 按 channel id 建 owner / 向非受信插件开放 owner 面），跟踪 issue **#118**。
+3. **owner 权限命令路径另有一道同源硬门禁（2026-11-25 发现；钉版 11.12 dist 复核仍在）**——同一个信任判据（`origin === 'bundled' || trustedOfficialInstall === true`）在 `agent.runCommandFromIngress` 上再拦一次：`senderIsOwner === true` 且插件既非 bundled 也非受信安装时**直接抛错** `Plugin "<id>" cannot admit authenticated owner authority for channel "<channel>".`（另需 record 是当前 registry 的活跃 record、且该 channel 确实注册在本插件下）。**与门禁 1 的失败形态不同**：门禁 1 是**静默降级**（返回基础面，evidence 无效且无告警），本门禁是**硬失败**（命令路径抛错）。两道门禁在钉版 dist（`loader-runtime-load-*.mjs` 的 `resolveRecordChannelRuntime` 与 `runCommandFromIngress`）里原样都在 ⇒ 非 bundled / 非受信安装下 custody 与 owner 权限路径均不可达，跟踪 issue **#118**。
+4. **运维信号**：`resolveIngressEvidence` 首次成功挂载 evidence 时打一次性 INFO（注明「custody 仅在 owner 绑定面可用时生效」）——线上据此区分「修好了」和「evidence 被静默丢弃」。
 
 ## 证据链（为什么缺 `channelIngress` 会全灭）
 
