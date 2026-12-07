@@ -159,13 +159,13 @@ export function setupMiddlewares(bot: QQBot, account: ResolvedQQBotAccount, opts
     }
   }
 
-  // 9. 群聊消息合并在**插件侧**完成（features/group-merge.ts）：该群 agent
-  //     正在工作时到达的消息（含不同发言人）攒成一批，turn 结束后一次性
-  //     发给框架。框架的 collect 队列按 senderId 分组、遇首个不同键即断，
-  //     跨发言人合并不了，故插件侧自建。框架队列仅作兜底（dispatch 侧按
+  // 9. 群聊消息合并在**插件侧**完成（持久化入站队列 features/ingress-queue.ts
+  //     + ingress-batcher.ts）：该群 agent 正在工作时到达的消息（含不同
+  //     发言人）先落盘再按群攒成一批派发。框架的 collect 队列按 senderId
+  //     分组、遇首个不同键即断，跨发言人合并不了，故插件侧自建。持久化
+  //     不可用或 strategy:'framework' 时直发交框架队列兜底（dispatch 侧按
   //     coalesce.enabled 传 queueModeOverride collect/followup）。
-  //     忙碌信号由插件自建（features/group-session-busy.ts：dispatch 的
-  //     promise 覆盖整个 turn）。中间件链本身不做 busy-buffering。
+  //     中间件链本身不做 busy-buffering（内存合批已按 #153 删除）。
 
   // 10. C2C 输入状态指示器（反应式配额：typing 不占回复额度，仅做锚点
   //     存活探测——**锚点过期/判死 ⇒ 本轮停发**，绝不降级为不带 msg_id

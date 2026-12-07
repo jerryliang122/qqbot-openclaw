@@ -581,8 +581,10 @@ async function main() {
   await test('groups.<id>.coalesce 子字段与 GroupCoalesceConfig 接口一致', () => {
     // groups.<id>.coalesce 是**映射值型**嵌套块（按 openid 索引），
     // 上方 checks 只覆盖顶层 groupCoalesce，这里单独穿透一层取。
-    // 2026-10-23 新增 strategy / maxBatchSize / maxHoldMs 时补上这条防线：
-    // 少写一个字段 → 用户配了被 additionalProperties=false 直接拒掉。
+    // 2026-10-23 新增 strategy / maxBatchSize、2026-12（#153 PR-B）删除
+    // maxHoldMs 时都靠这条防线：schema 与 TS 配置类型少一边 → 用户配置
+    // 被拒收或死键漂移（additionalProperties=false 下少一个字段 = 用户
+    // 配了被拒）。
     const truth = readInterfaceKeys('GroupCoalesceConfig');
     for (const [label, source] of [['顶层', topProps], ['accounts 段', accountProps]] as const) {
       const coalesceSchema = (groupEntryProps(source as Record<string, unknown>).coalesce as

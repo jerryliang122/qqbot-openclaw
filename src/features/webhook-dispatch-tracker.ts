@@ -28,10 +28,10 @@
  * （await 期间他人登记不得混入）。
  *
  * 语义边界：
- * - 超时不中断被等的工作（它有自己的生命周期：c2c 防抖窗口、群合批的
- *   maxHoldMs 兜底等），只是不再为它撑住 detached 根——届时未入队的工作
- *   将以无根身份运行（群合批冲刷另有 detached 包裹兜底，见
- *   src/features/detached-webhook-work.ts）；
+ * - 超时不中断被等的工作（它有自己的生命周期：c2c 防抖窗口等），只是不再
+ *   为它撑住 detached 根——届时未入队的工作将以无根身份运行（群内存合批
+ *   路径曾另有 detached 包裹兜底，见 src/features/detached-webhook-work.ts；
+ *   该路径已按 #153 删除）；
  * - 条目 settle 后留作计数凭证（防秒完成派发被快照漏拍、tripwire 误报），
  *   每账号已 settle 条目 FIFO 淘汰；
  * - 永不 settle 的卡死条目由**未 settle 条目上限**兜底（同 FIFO 淘汰最旧），

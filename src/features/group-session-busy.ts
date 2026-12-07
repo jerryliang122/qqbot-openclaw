@@ -9,7 +9,10 @@
  * 因此本模块在 dispatch 侧维护 per-群的 in-flight 计数：
  * - `markGroupTurnStarted` —— dispatch 进入时 +1
  * - `markGroupTurnFinished` —— dispatch 退出时 -1（finally 兜底，异常路径也归零）
- * - 归零时通知订阅者 → 冲刷群合批队列（见 features/group-merge.ts）
+ * - 归零时通知订阅者 → 冲刷群合批队列（历史行为：见 features/group-merge.ts，
+ *   该内存合批路径已按 issue #153 删除；本模块现为**只写不读**——
+ *   `markGroupTurnStarted` / `markGroupTurnFinished` 仍由 dispatch.ts 调用，
+ *   `isGroupBusy` / `onGroupIdle` 已无生产调用方，清理见 issue #178）
  *
  * ⚠️ **信号口径的已知失真（评审发现，2026-10-23）**：框架在同 session 已有
  * 活动 turn 时会把新 turn **defer**（`agent-runner-run-*.mjs` 的
@@ -17,7 +20,8 @@
  * `scheduleFollowupDrain` 后直接 return，turn 的实际执行由 drain 调度器
  * **脱离该 promise 链**）⇒ 此时 `await inboundRun` 在**仅入队**时就 resolve，
  * 计数提前归零。影响面：旁路项（控制命令 / 斜杠命令 / keyed 答案 /
- * stt·fallback 来源语音——平台转写语音可合批，见 group-merge）
+ * stt·fallback 来源语音——平台转写语音可合批，口径见
+ * features/group-inbound-shared.ts 的 isBypassGroupItem）
  * 在忙时直发却被框架排队时，其 dispatch promise 提前 resolve → busy 提前
  * 归零 → 那一小段窗口内到达的群消息**不会**被插件合批（退化为框架队列的
  * 逐条排队）。

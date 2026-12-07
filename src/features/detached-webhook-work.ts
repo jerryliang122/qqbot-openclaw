@@ -2,14 +2,14 @@
  * openclaw/plugin-sdk/webhook-request-guards 的共享加载与包裹（issue #74）。
  *
  * `runDetachedWebhookWork` 让「ACK 之后还要继续干活」的 webhook 工作跑在
- * 独立的准入根上（回调 promise 挂起期间保持引用）。两个消费方：
+ * 独立的准入根上（回调 promise 挂起期间保持引用）。消费方：
  *   - src/adapter/webhook.ts 的 op:0 委托（主修复路径）；
- *   - src/features/group-merge.ts 的 flushGroupMergeQueue——busy 归零回调
+ *   - src/features/group-merge.ts 的 flushGroupMergeQueue（busy 归零回调
  *     触发的冲刷运行在**上一轮 dispatch 的延续上下文**里，继承的准入根
  *     在 turn 结束时多半已释放，webhook 模式下批次 enqueue 会被当 drain
- *     拒掉；包一层让冲刷在「继承根缺失/已释放」时拿**全新独立根**
- *     （runWithGatewayRootWorkContinuation 对 released parent 正是走
- *     独立根分支）。
+ *     拒掉；包一层让冲刷在「继承根缺失/已释放」时拿**全新独立根**）——
+ *     ⚠️ 该消费方已随群内存合批路径按 #153 删除，本模块只剩 webhook
+ *     op:0 一个消费方。
  *
  * 加载失败/导出缺失时降级为直跑（保持调用方原有行为）并 WARN——
  * 仅在全局 drain 期间新根会被拒（该语义本就如此）。

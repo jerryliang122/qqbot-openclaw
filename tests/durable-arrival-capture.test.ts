@@ -1,13 +1,13 @@
 /**
  * Durable 群路径 · 本地到达戳捕获守卫（issue #159）
  *
- * 群聊入站的三条路径共用「本地到达戳」排序权威（`src/features/arrival-stamp.ts`）：
- * - 群内存合批（`group-merge.ts`）：链前 `captureLocalArrivalMs(ctx)`；
- * - c2c 防抖（`inbound-debounce.ts`）：同上（issue #156）；
+ * 群聊入站的两条路径共用「本地到达戳」排序权威（`src/features/arrival-stamp.ts`）：
+ * - c2c 防抖（`inbound-debounce.ts`）：链前 `captureLocalArrivalMs(ctx)`（issue #156）；
  * - 群 durable 持久化路径（`ingress-queue.ts` 的 `enqueueDurableGroupInbound`）：
  *   此前漏传 `receivedAtMs` ⇒ `buildIngressPayload` 回落 `Date.now()`，取到
  *   **中间件链末尾**的时刻——带大附件的早到消息（附件下载单次 `timeoutMs:
  *   120_000`）可能比后到的纯文本消息更晚到链尾，被排到后面（#159）。
+ *   （第三个历史消费方——群内存合批 `group-merge.ts`——已按 #153 PR-B 删除。）
  *
  * 本文件锁定：
  * 1. 源码级：`ingress-queue.ts` 静态 import `arrival-stamp.js`，且
@@ -89,7 +89,7 @@ await test('ingress-queue.ts 静态 import arrival-stamp.js（captureLocalArriva
   assert.match(
     src,
     /^import\s*\{\s*captureLocalArrivalMs\s*\}\s*from\s*'\.\/arrival-stamp\.js'\s*;\s*$/m,
-    '必须静态 import arrival-stamp.js（与内存合批 / c2c 防抖同源共用，禁止各写一份）',
+    '必须静态 import arrival-stamp.js（与 c2c 防抖同源共用，禁止各写一份）',
   );
 });
 

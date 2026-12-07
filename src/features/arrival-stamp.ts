@@ -1,13 +1,14 @@
 /**
- * 本地到达戳——排序权威的**单一事实源**（c2c 防抖、群内存合批与群 durable
- * 队列三条路径共用）。
+ * 本地到达戳——排序权威的**单一事实源**（c2c 防抖与群 durable 队列两条
+ * 路径共用）。
  *
  * ## 为什么单独成模块（无环共享）
  *
- * c2c 防抖（`inbound-debounce.ts`）、群内存合批（`group-merge.ts`）与群
- * durable 队列（`ingress-queue.ts` 的 `enqueueDurableGroupInbound`）都要
- * 同一份「本地到达戳」语义：捕获（`captureLocalArrivalMs`）与排序键
- * （`localArrivalMs`）。平台 `timestamp` 不能充当到达序（官方文档与 SDK
+ * c2c 防抖（`inbound-debounce.ts`）与群 durable 队列（`ingress-queue.ts`
+ * 的 `enqueueDurableGroupInbound`；群内存合批 `group-merge.ts` 曾是第三个
+ * 消费方，该路径已按 issue #153 删除）都要同一份「本地到达戳」语义：捕获
+ * （`captureLocalArrivalMs`）与排序键（`localArrivalMs`）。平台 `timestamp`
+ * 不能充当到达序（官方文档与 SDK
  * 均只写「消息发送时间、RFC3339 格式」，示例精度只到秒，且不保证投递顺序
  * ⇒ 同秒多条无法用它定序）；且插件链路的附件下载发生在中间件链内
  * （`src/middleware/attachment.ts`，单次 `timeoutMs: 120_000`），链尾时刻

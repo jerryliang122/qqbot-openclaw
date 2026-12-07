@@ -40,7 +40,11 @@ import { detectEventMention } from '../utils/mention.js';
 import { shortId } from '../utils/redaction.js';
 import { withDetachedWebhookWork } from './detached-webhook-work.js';
 import { mergeProcessedAttachments } from './inbound-debounce.js';
-import { buildIngressParticipants } from './group-merge.js';
+import {
+  DEFAULT_GROUP_MERGE_MAX_BATCH_SIZE,
+  GROUP_MERGE_MAX_BODY_CHARS,
+  buildIngressParticipants,
+} from './group-inbound-shared.js';
 import { resolveGroupMergeWindowMs } from './group-merge-window.js';
 import {
   groupBatchBodySizeOf,
@@ -60,10 +64,6 @@ import {
   type QQBotIngressClaim,
   type QQBotIngressLifecycle,
 } from './ingress-queue.js';
-import {
-  DEFAULT_GROUP_MERGE_MAX_BATCH_SIZE,
-  GROUP_MERGE_MAX_BODY_CHARS,
-} from './group-merge.js';
 
 /** 日志缺席时的静默 logger（detached 包裹必须传 logger） */
 const SILENT_INGRESS_LOG: PluginLogger = {
@@ -288,11 +288,11 @@ async function dispatchBatch(params: {
   const carrierIndex = kept.length - 1;
   const carrier = rebuilt[carrierIndex]!;
 
-  // ── 单条批次：**不合并**（与内存路径同款特判）────────────────────
+  // ── 单条批次：**不合并**特判 ────────────────────────────────────
   //
-  // 内存路径对 `kept.length === 1 && dropped === 0` 直接派发原 ctx
-  // （features/group-merge.ts 的 `dispatchItem(kept[0])`），不���合并装配。
-  // 若这里也走 assembleMergedGroupBody，单条消息会多出两处**系统性回归**：
+  // `kept.length === 1 && dropped === 0` 时直接派发载荷冻结的单条正文，
+  // 不走合并装配（历史上内存合批路径对同一条件有同款特判，该路径已按
+  // #153 删除；durable 语义不变）。
   // ① 正文多一个 `[消息 1/1]` 分节头；
   // ② webBody 的 from 从**发送者**变成**群 openid**（合批器按「批次跨发言人」
   //    刻意用群做 from，单条时是错的）。
@@ -334,9 +334,10 @@ async function dispatchBatch(params: {
     }
     (carrier.ctx.state as Record<string, unknown>).assembledBody = assembled;
 
-    // 参与者清单（channelIngress 多参与者证据，评审 #3）：与内存合批路径
-    // （group-merge 的 buildMergedCarrier）同构——到达序去重、载体 sender 末位。
-    // dispatch 侧读取后逐参与者 resolve；单成员批次不写（走载体缺省）。
+    // 参与者清单（channelIngress 多参与者证据，评审 #3）：唯一写入侧——
+    // buildIngressParticipants（共享模块 group-inbound-shared.ts）做到达序
+    // 去重、载体 sender 末位。dispatch 侧读取后逐参与者 resolve；单成员批次
+    // 不写（走载体缺省）。
     (carrier.ctx.state as Record<string, unknown>).ingressParticipants = buildIngressParticipants(
       rebuilt.map((r) => r.msg.senderId),
       carrier.msg.senderId,

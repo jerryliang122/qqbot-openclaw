@@ -13,7 +13,8 @@
  * ## 为什么放在 utils 而不是各文件各写一份
  *
  * 各文件各写一份 ⇒ 迟早有一处漏改（本仓历史上 group-merge / event-handlers
- * 就各有一份拷贝）。**唯一事实源**放 utils，各处 import。
+ * 就各有一份拷贝；group-merge.ts 已随群内存合批路径按 #153 删除）。
+ * **唯一事实源**放 utils，各处 import。
  */
 
 import { createHash } from 'node:crypto';

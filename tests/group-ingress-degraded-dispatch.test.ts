@@ -1,31 +1,38 @@
 /**
- * 群入站降级直发守卫（issue #153 PR-A：统一到单一路径）
+ * 群入站降级直发守卫（issue #153：PR-A 统一到单一路径，PR-B 删内存合批代码）
  *
  * 背景与决策（issue #153）：持久化入站不可用时，群消息**不再回落内存合批**
  * （PR #71 第一代方案，#107 落地持久化队列时留下的兜底），而是**直发交框架
  * 会话队列**（与 `coalesce.strategy:'framework'` 同款路径：串行、无跨发言人
  * 合批、每条消息各自成轮、溢出按框架队列策略）。`DurableGroupInboundResult`
- * 收敛为 `'handled' | 'not_applicable'` 两态。
+ * 收敛为 `'handled' | 'not_applicable'` 两态。PR-A（#183）切完行为后，
+ * PR-B 删除 `src/features/group-merge.ts` 内存合批路径的代码与测试、
+ * 移除配置键 `coalesce.maxHoldMs`。
  *
  * 覆盖：
  * 1. **四种不可用成因各一例**（行为级）：能力缺失（runtime 无
  *    `openChannelIngressQueue`）/ 初始化抛错（SQLite busy 等）/ 退避窗口内 /
  *    `enqueue` 抛错 ⇒ `enqueueDurableGroupInbound` 全部返回 `'not_applicable'`
  *    （调用方直发），不再有 `'unavailable'` 第三态；
- * 2. **源码级反向锁**：`src/gateway/event-handlers.ts` 剥注释后 (a) 不出现
- *    `enqueueGroupInboundMessage`；(b) 不 import `group-merge`；(c) 群分支只判
- *    `'handled'`、其余一律 `dispatchNow()`；(d) `DurableGroupInboundResult`
- *    的定义恰为两态；
- * 3. **保留面仍在**：`src/features/ingress-queue.ts` 仍含退避重试（#144 的
+ * 2. **源码级反向锁（网关群分支）**：`src/gateway/event-handlers.ts` 剥注释后
+ *    (a) 不出现 `enqueueGroupInboundMessage`；(b) 不 import `group-merge`；
+ *    (c) 群分支只判 `'handled'`、其余一律 `dispatchNow()`；(d)
+ *    `DurableGroupInboundResult` 的定义恰为两态；
+ * 3. **源码级反向锁（全 src/，PR-B 扩展）**：整个 `src/` 剥注释后不得出现
+ *    `enqueueGroupInboundMessage` / `flushGroupMergeQueue` /
+ *    `flushAllGroupMergeQueues` / `features/group-merge`（含 `./group-merge.js`
+ *    相对路径形态）；`src/features/group-merge.ts` 文件不得存在；
+ * 4. **保留面仍在**：`src/features/ingress-queue.ts` 仍含退避重试（#144 的
  *    `initRetryStates`）与 stub 分类（#151 的 `isUnavailableStubError`）——
  *    防守卫空转、防误删；
- * 4. **扫描器自检**（合成源码）：含 `enqueueGroupInboundMessage(` 必红、
- *    只在注释里出现必绿。
+ * 5. **扫描器自检**（合成源码）：含 `enqueueGroupInboundMessage(` 必红、
+ *    只在注释里出现必绿；全 src/ 扫描器的各禁用形态必红、存活的
+ *    `group-merge-window` 邻居引用不误报。
  *
  * 运行方式: npx tsx tests/group-ingress-degraded-dispatch.test.ts
  */
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { MiddlewareContext, QQBotInboundMessage } from '@tencent-connect/qqbot-nodejs';
@@ -173,6 +180,10 @@ async function driveEnqueue(params: {
  * `if (false) {…}`、或改成「只打日志不派发」再加一句日志，计数与位置断言
  * 仍可能全绿（评审变异 D / D' 实测漏网）。本判定与
  * `tests/ingress-boundary.test.ts` 共用同一正则口径，两处守卫不漂移。
+ *
+ * ⚠️ 形态锁**有意保守**：`else { await dispatchNow(); return; }`、无花括号的
+ * `else await dispatchNow();` 都会被误拒——改 else 块须同步更新两处守卫
+ * （本文件与 `tests/ingress-boundary.test.ts` 同口径）。
  */
 const BARE_ELSE_DIRECT_DISPATCH_RE = /else\s*\{\s*await\s+dispatchNow\(\)\s*;?\s*\}/;
 
@@ -311,6 +322,103 @@ await test("DurableGroupInboundResult 的定义恰为 'handled' | 'not_applicabl
     '结果类型必须收敛为两态（#153）',
   );
   assert.ok(!src.includes("'unavailable'"), 'ingress-queue.ts 不得再出现 unavailable 结果态（#153）');
+});
+
+// ── 源码级反向锁（全 src/，PR-B 扩展） ────────────────────
+
+/**
+ * 全 `src/` 的内存合批残留扫描器（PR-B）：剥注释后不得出现内存合批入口名
+ * 与 `group-merge` 模块引用。`group-merge` 的匹配用负向字符类排除存活的
+ * 邻居模块 `group-merge-window`——token 后必须是引号或 `.js`/`.ts` 后缀。
+ */
+const MERGE_IDENTIFIERS = ['enqueueGroupInboundMessage', 'flushGroupMergeQueue', 'flushAllGroupMergeQueues'];
+const MERGE_MODULE_REFERENCE_RES: Array<[RegExp, string]> = [
+  [/group-merge(?![\w-])['"]/, 'group-merge 相对路径引用（不带扩展名）'],
+  [/group-merge\.(?:js|ts)['"]/, 'group-merge 相对路径引用（带扩展名）'],
+  [/features\/group-merge\.ts/, 'features/group-merge.ts 文件引用'],
+];
+
+function memoryMergeResidueIn(src: string): string[] {
+  const stripped = stripComments(src);
+  const hits: string[] = [];
+  for (const id of MERGE_IDENTIFIERS) {
+    if (stripped.includes(id)) hits.push(id);
+  }
+  for (const [re, label] of MERGE_MODULE_REFERENCE_RES) {
+    if (re.test(stripped)) hits.push(label);
+  }
+  return hits;
+}
+
+/** 递归收集 src/ 下全部 .ts 文件（相对 repo 根的 POSIX 路径） */
+function listSrcTsFiles(): string[] {
+  const out: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile() && entry.name.endsWith('.ts')) {
+        out.push(full);
+      }
+    }
+  };
+  walk(join(ROOT, 'src'));
+  return out.map((p) => p.slice(ROOT.length + 1));
+}
+
+group('源码级反向锁（全 src/，#153 PR-B：内存合批代码不得回潮）');
+
+await test('全 src/ 剥注释后无内存合批入口与 group-merge 模块引用；group-merge.ts 文件不存在', () => {
+  assert.ok(
+    !existsSync(join(ROOT, 'src', 'features', 'group-merge.ts')),
+    'src/features/group-merge.ts 不得存在（#153 PR-B 已删除）',
+  );
+  const residues: string[] = [];
+  for (const rel of listSrcTsFiles()) {
+    const found = memoryMergeResidueIn(readSrc(rel));
+    for (const hit of found) residues.push(`${rel}: ${hit}`);
+  }
+  assert.deepEqual(
+    residues,
+    [],
+    `内存合批残留引用（#153 PR-B 后必须为零）：\n${residues.map((r) => `  - ${r}`).join('\n')}`,
+  );
+});
+
+await test('扫描器自检（合成源码）：各禁用形态必红、存活的 group-merge-window 邻居不误报', () => {
+  const bad = [
+    "import { x } from './group-merge.js';",
+    "import { y } from '../features/group-merge.js';",
+    "const m = await import('./group-merge.js');",
+    "const n = require('../features/group-merge.js');",
+    "const h = await import('./features/group-merge.js');",
+    'await enqueueGroupInboundMessage(ctx, msg, account, runtime);',
+    'await flushGroupMergeQueue(accountId, groupOpenid);',
+    'await flushAllGroupMergeQueues();',
+    // 运行时文案里的同形文本（字符串字面量不被剥注释）同样算残留指针
+    "const stale = '见 features/group-merge.ts 的 flushGroupMergeQueue';",
+  ];
+  for (const snippet of bad) {
+    assert.ok(
+      memoryMergeResidueIn(snippet).length > 0,
+      `违规形态必须被全 src/ 扫描器命中：${snippet}`,
+    );
+  }
+  const clean = [
+    "import { resolveGroupMergeWindowMs } from './group-merge-window.js';",
+    "import { buildIngressParticipants } from './group-inbound-shared.js';",
+    '// 历史：内存合批曾由 enqueueGroupInboundMessage 驱动（#153 已删除）',
+    '/* 历史注释：flushAllGroupMergeQueues 已随内存合批路径删除 */',
+    "const lane = 'qqbot:acc:group:g1';",
+  ];
+  for (const snippet of clean) {
+    assert.deepEqual(
+      memoryMergeResidueIn(snippet),
+      [],
+      `合规形态不得误报（注释里的历史文本 / group-merge-window 邻居 / 字符串字面量）：${snippet}`,
+    );
+  }
 });
 
 // ── 保留面（防误删 / 防守卫空转） ──────────────────────────
