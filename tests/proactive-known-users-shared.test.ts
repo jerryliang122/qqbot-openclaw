@@ -18,8 +18,13 @@
  *    **未加载**状态——经「B flush 后文件内容」可观测断言（A flush X → A reset →
  *    测试直接改写盘上文件为 EXT → B record Y + flush ⇒ 文件必须是 EXT + Y 且
  *    **不含 X**：EXT 进得来说明 B 走了重加载；X 不在说明缓存确实被清掉而非沿用）；
- * 4. 跨实例共享串行链：A、B 各触发一次 flush，两次落盘串行且内容合并
- *    （都落在同一文件里，无丢失）；
+ * 4. 跨实例并发 flush（**smoke，不具判别力**）：A、B 各触发一次 flush，两条
+ *    记录都落进同一文件、无丢失。⚠️ #180 评审变异：把 `flushChain` 单独私有化
+ *    成实例私有 `let`，本例仍 6/0、行为锁仍 16/0——因为两次 flush 等的是同一个
+ *    在途 `loadPromise`，随后写的都是同一份完整缓存 {A,B}，内容相同、rename
+ *    先后无关；**真正拦住私有 `flushChain` 的是守卫**（shared-module-state 的
+ *    「裸顶层可变 let 缺标记」必红）。改造为有判别力需让首个 `writeFile` 延迟、
+ *    并在延迟期间从另一实例 record + flush，属后续加固，另开 issue 跟踪；
  * 5. 源码级反向锁（剥离注释后）：`sharedState('proactiveKnownUsers.ledger')`
  *    调用必须存在；原始源码（含注释）不得再出现任何 `shared-state:todo(`
  *    标记（todo 白名单已清空，见 tests/shared-module-state.test.ts）。
@@ -178,11 +183,11 @@ await test('双实例：A resetKnownUsersStateForTest 后，B flush 走重加载
   assert.ok(!openids.includes('RESET-X'), 'X 不得出现——说明被清掉的是同一份缓存，而非沿用旧内存表');
 });
 
-// ── 4. 跨实例共享串行链 ──────────────────────────────────
+// ── 4. 跨实例并发 flush（smoke——串行链私有化由守卫兜底，见头注释第 4 条）──
 
-console.log('\n=== 跨实例共享串行链：两实例的 flush 串行落盘、内容合并且无丢失 ===');
+console.log('\n=== 跨实例并发 flush：均落盘、无丢失（smoke，不具判别力） ===');
 
-await test('双实例：A、B 各触发一次 flush，落盘串行且两条记录都在同一文件里', async () => {
+await test('双实例：A、B 并发 flush 均落盘、无丢失（smoke——串行链私有化由 shared-module-state 守卫兜底，本例不具判别力）', async () => {
   freshLedger();
   proactiveA.recordKnownUser({
     type: 'c2c', openid: 'CHAIN-FROM-A', accountId: 'default', lastInteractionAt: Date.now(),
@@ -190,8 +195,13 @@ await test('双实例：A、B 各触发一次 flush，落盘串行且两条记�
   proactiveB.recordKnownUser({
     type: 'c2c', openid: 'CHAIN-FROM-B', accountId: 'default', lastInteractionAt: Date.now(),
   });
-  // 并发触发两次 flush：共享 flushChain ⇒ 串行执行，第二次落盘带着完整内存表
-  // ⇒ 两记录都进同一文件；链分裂则可能互相覆盖（后写不含先写的内容）。
+  // ⚠️ #180 评审推演：本例不具判别力——两次并发 flush 各自 `await` 的是同一个
+  // 在途 loadPromise（共享 slot），加载完成后写的是同一份完整缓存 {A,B}，
+  // 内容相同 ⇒ 即使 flushChain 被私有化（各实例一条链），rename 先后无关、
+  // 文件内容仍是 {A,B}，本例照样绿。拦住「flushChain 私有化」的是
+  // tests/shared-module-state.test.ts 的「裸顶层可变 let 缺标记」规则。
+  // 有判别力的形态（首个 writeFile 延迟 + 延迟期间另一实例 record + flush）
+  // 属后续加固，另开 issue 跟踪。
   await Promise.all([proactiveA.flushKnownUsers(), proactiveB.flushKnownUsers()]);
   const openids = readRows().map((u) => u.openid);
   assert.ok(openids.includes('CHAIN-FROM-A'), 'A 的记录必须落盘');
