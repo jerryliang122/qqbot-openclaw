@@ -72,6 +72,7 @@ import { foldQqbotDmPolicy } from '../middleware/access-policy.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
 import { normalizeAllowFromEntry } from '../utils/allow-from.js';
 import { shortId, sessionKeyDigest } from '../utils/redaction.js';
+import { sharedState } from '../utils/shared-state.js';
 
 /** 单次 ingress resolve 的等待上限（超时按「该参与者不可用」降级，不阻断派发） */
 const INGRESS_RESOLVE_TIMEOUT_MS = 5000;
@@ -232,7 +233,9 @@ async function withTimeout<T, V>(promise: Promise<T>, ms: number, timeoutValue: 
 }
 
 /** 每进程只打一次「evidence 已挂载」的可观测性 INFO（运维信号，见叙事「生效前提」） */
-let custodyAttachedNoticeLogged = false; // shared-state:todo(#147-B2-C3)
+const ingressEvidenceFlags = sharedState('ingressEvidence.flags', () => ({
+  custodyAttachedNoticeLogged: false,
+}));
 
 /**
  * 为本轮 turn resolve 出 channelIngress admission evidence。
@@ -393,8 +396,8 @@ export async function resolveIngressEvidence(
   // 一次性运维信号：evidence「已生成并挂到 buildContext」≠「custody 已生效」——
   // 生效还依赖 core 侧前提（owner 绑定面：bundled/trusted-official 安装 + plugin id
   // 与 channel id 一致），插件侧无法探测（binding 是私有字段）。见叙事「生效前提」。
-  if (!custodyAttachedNoticeLogged) {
-    custodyAttachedNoticeLogged = true;
+  if (!ingressEvidenceFlags.custodyAttachedNoticeLogged) {
+    ingressEvidenceFlags.custodyAttachedNoticeLogged = true;
     params.log?.info(
       `[ingress-evidence] admission evidence attached (participants=${resolved.length}) — `
       + 'custody 仅在 core 提供 owner 绑定面时生效（bundled/trusted-official 安装且 plugin id === channel id），'

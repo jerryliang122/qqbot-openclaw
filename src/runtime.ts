@@ -8,20 +8,25 @@ import type { PluginRuntime } from "openclaw/plugin-sdk";
 import { setOpenClawVersion } from "./bot-instance.js";
 import { flushAllRefIndexStores } from "./features/ref-index-store.js";
 import { getOpenclawVersion } from "./utils/pkg-version.js";
+import { sharedState } from "./utils/shared-state.js";
 
-let runtime: PluginRuntime | null = null; // shared-state:todo(#147-B2-C3)
-let exitHooksInstalled = false; // shared-state:todo(#147-B2-C3)
+// runtime 槽位与退出钩子标记挂进程级共享（issue #147 B2 C3）：插件可能被
+// 二次加载产生另一模块实例——裸 let 槽位下第二实例的 runtime 恒为 null
+// （getQQBotRuntime 抛 not initialized，issue #15 同款病）。sharedState 挂
+// globalThis，全实例同一份；双加载下退出钩子也只装一次（更好）。
+const runtimeSlot = sharedState('runtime', () => ({ current: null as PluginRuntime | null }));
+const runtimeFlags = sharedState('runtime.flags', () => ({ exitHooksInstalled: false }));
 
 export function setQQBotRuntime(next: PluginRuntime) {
-  runtime = next;
+  runtimeSlot.current = next;
   const version = getOpenclawVersion(next.version);
   setOpenClawVersion(version);
   installExitHooksOnce();
 }
 
 function installExitHooksOnce(): void {
-  if (exitHooksInstalled) return;
-  exitHooksInstalled = true;
+  if (runtimeFlags.exitHooksInstalled) return;
+  runtimeFlags.exitHooksInstalled = true;
 
   const flushStores = () => {
     try { flushAllRefIndexStores(); } catch {}
@@ -92,10 +97,15 @@ function installExitHooksOnce(): void {
 }
 
 export function getQQBotRuntime(): PluginRuntime {
-  if (!runtime) throw new Error("QQBot runtime not initialized");
-  return runtime;
+  if (!runtimeSlot.current) throw new Error("QQBot runtime not initialized");
+  return runtimeSlot.current;
 }
 
 export function tryGetQQBotRuntime(): PluginRuntime | null {
-  return runtime;
+  return runtimeSlot.current;
+}
+
+/** 仅测试观察出口：runtime 共享槽位（纯透传，供双实例守卫复位槽位为 null）。 */
+export function _runtimeSlotForTest(): { current: PluginRuntime | null } {
+  return runtimeSlot;
 }

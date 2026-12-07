@@ -29,6 +29,7 @@ import { ProgressCardPublisher } from '../outbound/progress-card-publisher.js';
 import { getAdapters, type RuntimeAdapters } from '../adapter/resolve.js';
 import { clearGroupHistory, trimGroupHistoryAfterLastBot } from '../features/history-store.js';
 import { shortId, sessionKeyDigest, shortTarget } from '../utils/redaction.js';
+import { sharedState } from '../utils/shared-state.js';
 import {
   isAskUserPayload,
   isNonSingleAskUserPayload,
@@ -65,7 +66,7 @@ import {
 const FAILURE_FALLBACK_TEXT = 'Something went wrong while processing your request. Please try again.';
 
 /** 每进程只打一次「框架排队已接管线」INFO（排障锚点，确认 collect 真实生效） */
-let frameworkQueueAnnounced = false; // shared-state:todo(#147-B2-C3)
+const dispatchFlags = sharedState('dispatch.flags', () => ({ frameworkQueueAnnounced: false }));
 
 /**
  * room_event 降级告警去重集合（account+group 维度）。
@@ -73,7 +74,10 @@ let frameworkQueueAnnounced = false; // shared-state:todo(#147-B2-C3)
  * 降级是配置级问题（工具面缺 message），每条消息都 WARN 会刷屏——
  * 每个群只报一次，修复配置后重启即恢复。
  */
-const roomEventDegradedGroups = new Set<string>(); // shared-state:todo(#147-B2-C3)
+const roomEventDegradedGroups = sharedState<Set<string>>(
+  'dispatch.roomEventDegradedGroups',
+  () => new Set<string>(),
+);
 
 function warnRoomEventDegraded(
   dlog: PluginLogger | undefined,
@@ -585,8 +589,8 @@ export async function dispatchToOpenClaw(
     dlog?.info(`[wake] ${wake.source} → user_request group=${shortId(envelope.groupId)} sender=${shortId(envelope.senderId)}`);
   }
 
-  if (queueModeOverride && !frameworkQueueAnnounced) {
-    frameworkQueueAnnounced = true;
+  if (queueModeOverride && !dispatchFlags.frameworkQueueAnnounced) {
+    dispatchFlags.frameworkQueueAnnounced = true;
     dlog?.info(
       `[queue] group turn queueing delegated to framework followup queue (mode=${queueModeOverride}, ` +
       `mergeStrategy=${groupCfg?.coalesce.strategy ?? 'framework'}); plugin-side batching handles cross-sender merges`,

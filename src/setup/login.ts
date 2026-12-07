@@ -6,6 +6,7 @@
  * gateway.loginWithQrStart / loginWithQrWait。
  */
 import { startQrConnect, type QrConnectCredentials } from '@tencent-connect/qqbot-connector';
+import { sharedState } from '../utils/shared-state.js';
 
 // ── 类型 ──
 
@@ -29,7 +30,17 @@ interface PendingSession {
   dispose: () => void;
 }
 
-const pendingSessions = new Map<string, PendingSession>(); // shared-state:todo(#147-B2-C3)
+// 登录待处理会话挂进程级共享（issue #147 B2 C3）：双加载下两实例各持一份，
+// 实例 A 登记的扫码会话实例 B 查不到 ⇒ waitQrLogin 恒报「没有正在进行的登录会话」。
+const pendingSessions = sharedState<Map<string, PendingSession>>(
+  'login.pendingSessions',
+  () => new Map<string, PendingSession>(),
+);
+
+/** 仅测试观察出口：登录待处理会话注册表（纯透传）。 */
+export function _pendingSessionsForTest(): Map<string, PendingSession> {
+  return pendingSessions;
+}
 
 // ── 启动 QR 登录 ──
 
