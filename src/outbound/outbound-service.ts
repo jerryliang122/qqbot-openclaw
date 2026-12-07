@@ -64,7 +64,10 @@ function logFallbackInfo(msg: string): void {
 }
 
 /** 单账号回退的 INFO 日志去重：每个失效账号键只打一次，避免刷屏 */
-const gatewayFallbackLogged = new Set<string>(); // shared-state:todo(#147-B2-C3)
+const gatewayFallbackLogged = sharedState<Set<string>>(
+  'outboundService.gatewayFallbackLogged',
+  () => new Set<string>(),
+);
 
 /**
  * 为一次实际 API 调用预留被动回复配额。

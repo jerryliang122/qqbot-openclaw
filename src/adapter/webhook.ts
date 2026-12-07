@@ -19,6 +19,7 @@ import {
   beginWebhookDispatchScope,
   settleWebhookDispatchScope,
 } from '../features/webhook-dispatch-tracker.js';
+import { sharedState } from '../utils/shared-state.js';
 
 // ── 模块级共享状态 ──
 interface WebhookTarget {
@@ -28,8 +29,21 @@ interface WebhookTarget {
   clientSecret: string;
   handler: WebhookRequestHandler;
 }
-const sharedTargets = new Map<string, WebhookTarget[]>(); // shared-state:todo(#147-B2-C3)
-const _routeUnregisters = new Map<string, () => void>(); // shared-state:todo(#147-B2-C3)
+// 路由注册表挂进程级共享（issue #147 B2 C3）：双加载下两实例各持一份——
+// 实例 A close() 的 unregister 清不掉实例 B 注册的路由，target 查找也会分裂。
+const sharedTargets = sharedState<Map<string, WebhookTarget[]>>(
+  'webhook.sharedTargets',
+  () => new Map<string, WebhookTarget[]>(),
+);
+const _routeUnregisters = sharedState<Map<string, () => void>>(
+  'webhook.routeUnregisters',
+  () => new Map<string, () => void>(),
+);
+
+/** 仅测试观察出口：webhook target 注册表（纯透传）。 */
+export function _sharedTargetsForTest(): Map<string, WebhookTarget[]> {
+  return sharedTargets;
+}
 
 export function createPluginWebhookAdapter(params: {
   account: ResolvedQQBotAccount;

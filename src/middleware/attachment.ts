@@ -19,6 +19,7 @@ import { isFrameworkSttConfigured, hasLegacySttConfig, transcribeAudioViaFramewo
 import { formatVoiceText, formatDuration, type VoiceTranscript, type TranscriptSource } from '../utils/voice-text.js';
 import { downloadRemoteMedia } from '../adapter/media.js';
 import { getAdapters } from '../adapter/resolve.js';
+import { sharedState } from '../utils/shared-state.js';
 
 export { formatVoiceText, formatDuration };
 export type { VoiceTranscript, TranscriptSource };
@@ -209,11 +210,11 @@ function kindFromContentType(contentType: string | undefined): InboundMediaEntry
 // ── 语音处理 ──
 
 /** 废弃 channels.qqbot.stt 配置块的一次性迁移提示（每进程一条，避免每条语音刷屏） */
-let legacySttWarned = false; // shared-state:todo(#147-B2-C3)
+const attachmentFlags = sharedState('attachment.flags', () => ({ legacySttWarned: false }));
 
 function warnLegacySttConfig(cfg: Record<string, unknown>, log?: Log): void {
-  if (!legacySttWarned && hasLegacySttConfig(cfg)) {
-    legacySttWarned = true;
+  if (!attachmentFlags.legacySttWarned && hasLegacySttConfig(cfg)) {
+    attachmentFlags.legacySttWarned = true;
     log?.info(
       'Voice: channels.qqbot.stt is deprecated and ignored entirely (credentials + enabled/asrFallback); ' +
         'configure an audio-capable tools.media.models entry for STT — platform asr_refer_text is used only when framework STT is absent',

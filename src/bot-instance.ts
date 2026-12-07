@@ -9,21 +9,25 @@ import os from 'node:os';
 import type { QQBot } from '@tencent-connect/qqbot-nodejs';
 import { getGateway } from './outbound/outbound-service.js';
 import { getPackageVersion } from './utils/pkg-version.js';
+import { sharedState } from './utils/shared-state.js';
 
 
 const PLUGIN_VERSION = getPackageVersion();
-let _openclawVersion = 'unknown'; // shared-state:todo(#147-B2-C3)
+// 版本槽挂进程级共享（issue #147 B2 C3）：裸 let 在二次加载的第二实例里
+// 恒为 'unknown'——UserAgent 与版本能力门控会读到假版本。生命周期 setter
+// （setOpenClawVersion）只注入到实例 A，实例 B 经共享槽读到同一值。
+const openclawVersionSlot = sharedState('botInstance.openclawVersion', () => ({ value: 'unknown' }));
 
 export function setOpenClawVersion(version: string): void {
-  if (version) _openclawVersion = version;
+  if (version) openclawVersionSlot.value = version;
 }
 
 export function getOpenClawVersion(): string {
-  return _openclawVersion;
+  return openclawVersionSlot.value;
 }
 
 export function buildUserAgent(suffix?: string): string {
-  const base = `QQBotPlugin/${PLUGIN_VERSION} (Node/${process.versions.node}; ${os.platform()}; OpenClaw/${_openclawVersion})`;
+  const base = `QQBotPlugin/${PLUGIN_VERSION} (Node/${process.versions.node}; ${os.platform()}; OpenClaw/${openclawVersionSlot.value})`;
   return suffix ? `${base} ${suffix}` : base;
 }
 
