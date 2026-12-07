@@ -16,10 +16,10 @@
  *    其**原始声明行**必须带 `// shared-state:todo(<id>)` 或
  *    `// shared-state:exempt(<reason>)` 行尾标记（迁移完成的
  *    `sharedState(...)` 调用形态不要求标记）；
- * 2. 双白名单：`shared-state:todo(` 的编号只允许 ALLOWED_TODO_IDS
- *    （`#147-B2-C3` 已全部迁移并移出白名单——再引入必红；后续收紧
- *    只改测试顶部这两处数组）、`shared-state:exempt(` 的理由只允许
- *    ALLOWED_EXEMPT_REASONS；
+ * 2. todo 白名单为空——任何 `shared-state:todo(<id>)` 标记都必红
+ *    （#147-B2-C3 与 #172 两批已全部迁移；确需暂缓迁移时在
+ *    ALLOWED_TODO_IDS 登记编号并在 PR 说明）；`shared-state:exempt(` 的
+ *    理由只允许 ALLOWED_EXEMPT_REASONS；
  * 3. 单一实现家：`Symbol.for('openclaw-qqbot…')` 与
  *    `globalThis as unknown as Record<symbol` 在 `src/` 内只允许出现在
  *    `src/utils/shared-state.ts`（其余模块一律走 `sharedState`）；
@@ -77,7 +77,8 @@ async function test(name: string, fn: () => Promise<void> | void) {
 
 // ── 规则 2：todo 编号白名单（收紧时只改这一处）──────────
 
-const ALLOWED_TODO_IDS = ['#172'] as const;
+/** todo 白名单为空——任何 `shared-state:todo(<id>)` 都必红。确需暂缓迁移时在本数组登记编号并在 PR 说明。 */
+const ALLOWED_TODO_IDS = [] as const;
 
 /** exempt 理由白名单（#173 评审 S1）：`exempt(<reason>)` 的 reason 必须取约定关键词 */
 const ALLOWED_EXEMPT_REASONS = ['constant', 'lazy-cache', 'test-hook', 'read-only-cache'] as const;
@@ -115,7 +116,7 @@ function stripComments(src: string): string {
 }
 
 /** 扫描单文件源码：缺标记的裸顶层可变声明 + 非白名单 todo 编号 / exempt 理由。 */
-function scanSource(relPath: string, src: string): Violation[] {
+function scanSource(relPath: string, src: string, allowedTodoIds: readonly string[] = ALLOWED_TODO_IDS): Violation[] {
   const rawLines = src.split('\n');
   const codeLines = stripCommentsKeepLines(src);
   const out: Violation[] = [];
@@ -138,11 +139,11 @@ function scanSource(relPath: string, src: string): Violation[] {
   codeLines.forEach((code, idx) => {
     for (const m of code.matchAll(TODO_ID_RE)) {
       const id = m[1] ?? '';
-      if (!(ALLOWED_TODO_IDS as readonly string[]).includes(id)) {
+      if (!(allowedTodoIds as readonly string[]).includes(id)) {
         out.push({
           file: relPath,
           line: idx + 1,
-          reason: `shared-state:todo 编号 "${id}" 不在 todo 白名单 [${ALLOWED_TODO_IDS.join(', ')}]`,
+          reason: `shared-state:todo 编号 "${id}" 不在 todo 白名单 [${allowedTodoIds.join(', ')}]`,
         });
       }
     }
@@ -307,22 +308,32 @@ await test('未标记的裸 new Map 必红', () => {
   assert.match('const bare = new Map<string, number>();', DECL_CONSTRUCTOR_RE, '主正则必须命中裸形态（防反向锁失真）');
 });
 
-await test('带 exempt / todo 标记的声明必绿', () => {
+await test('带 exempt / todo 标记的声明必绿（todo 用合成编号验证白名单机制本身仍有效）', () => {
   assert.equal(
     scanSource('synthetic.ts', 'const okA = new Map<string, number>(); // shared-state:exempt(lazy-cache)\n').length,
     0,
     'exempt 标记应放行',
   );
   assert.equal(
-    scanSource('synthetic.ts', 'const okB = new Set<string>(); // shared-state:todo(#172)\n').length,
+    scanSource('synthetic.ts', 'const okB = new Set<string>(); // shared-state:todo(#test-only)\n', ['#test-only']).length,
     0,
-    '白名单内 todo 标记应放行',
+    '白名单内 todo 标记应放行（自检传合成编号——生产白名单为空）',
   );
   assert.equal(
     scanSource('synthetic.ts', 'let okC = 0; // shared-state:exempt(test-hook)\n').length,
     0,
     'let + exempt 标记应放行',
   );
+});
+
+await test('生产白名单（空）：任何 todo 编号（含曾经的 #172 / 未知 #999）都必红', () => {
+  for (const id of ['#172', '#999']) {
+    const v = scanSource('synthetic.ts', `const bare = new Map<string, number>(); // shared-state:todo(${id})\n`);
+    assert.ok(
+      v.some((x) => x.reason.includes('不在 todo 白名单')),
+      `生产白名单为空，todo(${id}) 必须报违规`,
+    );
+  }
 });
 
 await test('todo(#147-B2-C3) 收紧后必红（#147 B2 C3 已全部迁移，白名单已移除该 id）', () => {
@@ -698,6 +709,7 @@ const REQUIRED_SHARED_KEYS: Array<[string, string]> = [
   ['src/features/msgid-cache.ts', 'msgidCache.cache'],
   ['src/features/outbound-echo-store.ts', 'outboundEchoStore.seen'],
   ['src/features/proactive-budget.ts', 'proactiveBudget.counters'],
+  ['src/features/proactive.ts', 'proactiveKnownUsers.ledger'],
   ['src/features/push-authorization-store.ts', 'pushAuthorizationStore.store'],
   ['src/features/question-helpers.ts', 'pendingMultiQuestions'],
   ['src/features/question-helpers.ts', 'pendingByConversation'],
