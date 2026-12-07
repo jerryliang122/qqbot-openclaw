@@ -108,8 +108,8 @@ export function buildIngressPayload(params: {
   msg: QQBotInboundMessage;
   accountId: string;
   groupOpenid: string;
-  /** 本地到达时刻（默认取当前时间） */
-  receivedAtMs?: number;
+  /** 本地到达时刻（**必填**——唯一生产调用方在链前同步捕获，无缺省回落） */
+  receivedAtMs: number;
   /** 框架配置快照（控制命令判定用） */
   cfg?: Record<string, unknown>;
 }): QQBotIngressPayload {
@@ -129,7 +129,7 @@ export function buildIngressPayload(params: {
     content: String((ctx.message as { content?: unknown } | undefined)?.content ?? ''),
     rawContent: String(msgView.content ?? ''),
     platformTimestamp: String(msgView.timestamp ?? ''),
-    receivedAtMs: params.receivedAtMs ?? Date.now(),
+    receivedAtMs: params.receivedAtMs,
     mentions: msgView.mentions,
     msgElements: msgView.msgElements,
     attachments: msgView.attachments,
