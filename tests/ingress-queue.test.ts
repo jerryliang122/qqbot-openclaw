@@ -3,7 +3,7 @@
  *
  * 覆盖：
  * 1. lane key / 队列行 id 的构造（按群、跨账号不撞号）；
- * 2. **能力探测**：core 未提供队列 API ⇒ 返回 null（调用方回落内存合批）；
+ * 2. **能力探测**：core 未提供队列 API ⇒ 返回 null（调用方直发交框架队列）；
  * 3. 入队失败 ⇒ 返回 false（调用方必须回落直发，不可丢消息）；
  * 4. drain 派发回调路由到注册的 handler（未注册时动态载入并注册）；
  * 5. lane 忙闲读的是 drain 的 activeLaneKeys（durable claim 状态，
@@ -164,7 +164,7 @@ await test('core 未提供队列 API ⇒ 判定不可用', () => {
   assert.equal(getIngressAccount(bare, 'acc-x'), null);
 });
 
-await test('队列初始化抛错 ⇒ 判定不可用（回落内存合批）', () => {
+await test('队列初始化抛错 ⇒ 判定不可用（直发交框架队列）', () => {
   const runtime = {
     version: '2026.10.5',
     state: {

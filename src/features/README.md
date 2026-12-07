@@ -24,11 +24,11 @@
 
 | 文件 | 作用 |
 |---|---|
-| `group-merge.ts` | 群消息合并（窗口 / 最大批量 / 最大持有时长 / 正文上限）——**现为持久化入站不可用时的回落路径**；`isBypassGroupItem` 是旁路判定的**单一事实源** |
+| `group-merge.ts` | 内存合批回落路径——**已不再被调用**（#153 决策：持久化不可用改为直发交框架队列，代码与 `maxHoldMs` 键随 PR-B 删除）；`isBypassGroupItem` 等共享件仍被 durable 路径使用 |
 | `group-batch-shared.ts` | 群合批的容量裁剪与唤醒判定——durable（`ingress-batcher.ts`）/ 内存回落（`group-merge.ts`）两条路径**同一份实现**（无环共享模块；canonical 口径 = durable 快照侧：正文体量取平台原始正文、mention 状态读载荷快照） |
 | `arrival-stamp.ts` | 本地到达戳（捕获 + 排序键）——群 durable / 群内存回落 / c2c 防抖**三条路径**的排序权威**单一事实源**（无环共享模块，不 import 任何 ingress 模块） |
 | `ingress-payload.ts` | 持久化入站载荷（schema v1）：活上下文 → 纯数据快照 / 反向重建 ctx·msg / `receivedAtMs` 排序键 |
-| `ingress-queue.ts` | 持久化入站队列：per-account queue+drain 单例、lane 键、三态入队入口（`handled`/`not_applicable`/`unavailable`）、退出冲刷 |
+| `ingress-queue.ts` | 持久化入站队列：per-account queue+drain 单例、lane 键、两态入队入口（`handled`/`not_applicable`——不进 durable 路径与持久化不可用统一直发交框架队列，#153）、退出冲刷 |
 | `ingress-batcher.ts` | 持久化入站组批：lane backlog 组批、容量裁剪、批次指纹、`createIngressEffectOnce` 幂等、派发 |
 | `group-session-busy.ts` | 群 turn 忙碌信号（`markGroupTurnStarted` / `onGroupIdle`） |
 | `group-mode-store.ts` | `recordGroupEvent` / `getGroupModeFacts`——群三模式推断 |

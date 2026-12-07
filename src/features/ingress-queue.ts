@@ -22,7 +22,8 @@
  *
  * ⚠️ 这些 API 在部分 loader 路径下是 `unavailable(...)` stub（typeof 是
  * function、调用才抛）⇒ 在 `getIngressAccount` 里按抛错形态归类为**永久**
- * 能力缺失并回落内存合批路径（见 `isUnavailableStubError`，#151 review）。
+ * 能力缺失（见 `isUnavailableStubError`，#151 review）；#153 起不可用统一直发
+ * 交框架队列，不再回落内存合批。
  *
  * ## 降级与恢复（issue #144）
  *
@@ -30,7 +31,7 @@
  * - **能力缺失**（框架未提供队列 API）⇒ 永久不可用，重试无意义；
  * - **本次初始化失败**（SQLite busy / 文件锁 / 临时 IO 错误）⇒ **可重试**：
  *   记一次失败并按指数退避（1s → 3s → 9s → …，上限 5 分钟）安排下次探测，
- *   退避窗口内的消息直接走内存回落（不探测 ⇒ 不热循环、不刷屏），
+ *   退避窗口内的消息直接直发交框架队列（不探测 ⇒ 不热循环、不刷屏），
  *   探测成功即清零失败计数并打一条「已恢复」INFO。
  * ⇒ 一次偶发的 SQLite 异常**不再**导致该账号永久降级。
  *
@@ -275,8 +276,15 @@ export function getIngressAccount(
   if (permanentlyUnavailableAccounts.has(accountId)) return null;
 
   // 退避窗口内：不探测（否则每条入站消息都会重试 ⇒ 热循环 + 刷屏）。
+  // 窗口内每条消息落一行 debug（群消息直发交框架队列——可观测，但不刷屏：
+  // 不得升级为 WARN / INFO，探测失败的 WARN 保持每次探测一条）。
   const retryState = initRetryStates.get(accountId);
-  if (retryState && Date.now() < retryState.nextAttemptAt) return null;
+  if (retryState && Date.now() < retryState.nextAttemptAt) {
+    log?.debug(
+      `[ingress] 持久化入站不可用（退避中），群消息直发交框架队列 account=${accountId}`,
+    );
+    return null;
+  }
 
   const state = (runtime as { state?: Record<string, unknown> }).state;
   const openQueue = state?.openChannelIngressQueue as
@@ -336,7 +344,7 @@ export function getIngressAccount(
     }
     // 初始化失败可能是**瞬时**的（SQLite busy / 文件锁 / 临时 IO 错误）
     // ⇒ 不永久拉黑：记一次失败、按指数退避安排下次重试（issue #144）。
-    // 退避窗口内后续消息直接走内存回落（不探测 ⇒ 不刷屏、不热循环）。
+    // 退避窗口内后续消息直接直发交框架队列（不探测 ⇒ 不刷屏、不热循环）。
     const failures = (retryState?.failures ?? 0) + 1;
     const delay = Math.min(
       INIT_RETRY_BASE_MS * INIT_RETRY_FACTOR ** (failures - 1),
@@ -434,7 +442,8 @@ export function getIngressAccount(
 /**
  * 群消息入队（持久化）。
  *
- * 返回 false = 入队失败（调用方**必须**回落直发——宁可失去耐久性，不可丢消息）。
+ * 返回 false = 入队失败 ⇒ 调用方（enqueueDurableGroupInbound）按 #153 决策
+ * 直发交框架队列——宁可失去耐久性，不可丢消息。
  */
 export async function enqueueGroupInbound(
   runtime: PluginRuntime,
@@ -463,22 +472,25 @@ export async function enqueueGroupInbound(
  * 群消息入站入口（durable 路径）的结果。
  *
  * - `handled`：消息已持久化，后续由 drain 派发。
- * - `not_applicable`：本条不走 durable 路径（用户选了交回框架队列），
- *   调用方走直发即可，**不要**再试内存合批。
- * - `unavailable`：持久化入站不可用 / 入队失败 ⇒ 调用方**应**回落内存合批，
- *   回落不了再直发（宁可失去耐久性，不可丢消息）。
+ * - `not_applicable`：调用方**直发交框架会话队列**。现在涵盖两种情形：
+ *   「不进 durable 路径」（非群消息 / `coalesce.strategy !== 'plugin'`）与
+ *   「持久化不可用 / 入队失败」——后者不再回落内存合批（issue #153 决策：
+ *   统一到单一路径，宁可失去耐久性不可丢消息 ⇒ 直发）。
  */
-export type DurableGroupInboundResult = 'handled' | 'not_applicable' | 'unavailable';
+export type DurableGroupInboundResult = 'handled' | 'not_applicable';
 
 /**
  * 群消息入站入口（durable 路径）。
  *
- * 未接管的三种情形：
- * 1. 非群消息 → `not_applicable`；
+ * 返回 `not_applicable`（调用方直发交框架会话队列）的四种情形：
+ * 1. 非群消息；
  * 2. `coalesce.strategy !== 'plugin'`——用户显式选择交回框架队列
- *    （strategy:'framework'），保持既有语义不动 → `not_applicable`；
- * 3. 持久化入站不可用（core 未提供队列 API）或入队失败 → `unavailable`
- *    （调用方回落内存合批路径）。
+ *    （strategy:'framework'），保持既有语义不动；
+ * 3. 持久化入站不可用（能力缺失 / 初始化失败 / 退避窗口）；
+ * 4. 入队失败。
+ * 其中 3 / 4 是 issue #153 决策的统一：不再回落内存合批，与
+ * strategy:'framework' 同款直发路径（串行、无跨发言人合批、溢出按框架
+ * 队列策略）。
  *
  * ⚠️ `coalesce.enabled === false` **仍然走 durable 路径**（只是不合批）：
  * 语义从「框架 followup 队列（内存、cap 溢出丢最老）」升级为
@@ -514,7 +526,7 @@ export async function enqueueDurableGroupInbound(params: {
     cfg,
   });
   const queued = await enqueueGroupInbound(runtime, account.accountId, payload, log);
-  return queued ? 'handled' : 'unavailable';
+  return queued ? 'handled' : 'not_applicable';
 }
 
 /** 该 lane 当前是否被占用（有在途 claim ⇒ 该群正在工作） */
