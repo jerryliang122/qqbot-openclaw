@@ -7,7 +7,9 @@
  * 3. 抖动边界：random 恒 0 ⇒ 每次等待 400ms；恒 1 ⇒ 600ms（不超过上界）；
  * 4. 预算：假时钟让已耗时超过 maxDurationMs ⇒ 停止且 abortedReason='budget'；
  * 5. sleep 调用次数 = 发送次数 − 1（最后一条之后不再等待）；
- * 6. 默认参数 ⇒ 不 abort，total/success/failed 口径与旧行为一致。
+ * 6. 默认参数 ⇒ 不 abort，total/success/failed 口径与旧行为一致；
+ * 7. maxDurationMs 为 NaN ⇒ 视为未设置回退默认 600_000（预算不被静默关掉，
+ *    评审 should-fix；Infinity = 无限制、0 = 发送前即截断的字面语义保留）。
  *
  * 发送层与已知用户列表的桩法沿用既有测试：registerGateway（outbound-service）
  * + setKnownUsersStorageDirForTest / resetKnownUsersStateForTest / recordKnownUser。
@@ -206,6 +208,29 @@ await test('预算：假时钟累计耗时超过 maxDurationMs ⇒ 停止且 abo
   }
 });
 
+await test('maxDurationMs 为 NaN ⇒ 视为未设置回退默认 600_000（预算不被关掉）', async () => {
+  await seedUsers(5);
+  const { sent } = stubSendLayer();
+  const realNow = Date.now;
+  let fakeNow = 1_700_000_000_000;
+  Date.now = () => fakeNow;
+  try {
+    const result = await broadcastMessage('hello', broadcastCfg, {
+      maxDurationMs: Number.NaN, // 若透传，比较恒 false ⇒ 预算静默失效
+      sleep: async () => { fakeNow += 250_000; }, // 假时钟大步推进，越过默认预算
+    });
+    // 假时钟推演：发1(耗时0) → +250k 发2(250k) → +250k 发3(500k) → +250k
+    // 第 4 条发送前耗时 750k ≥ 600_000 ⇒ 停（NaN 回退默认预算生效）
+    assert.equal(result.aborted, true);
+    assert.equal(result.abortedReason, 'budget');
+    assert.equal(sent.length, 3, `默认预算内应发出 3 条（实际 ${sent.length} 条）`);
+    assert.equal(result.skipped, 2);
+  } finally {
+    Date.now = realNow;
+    cleanupGateways();
+  }
+});
+
 await test('sleep 调用次数 = 发送次数 − 1（最后一条之后不再等待）', async () => {
   await seedUsers(5);
   const { sent } = stubSendLayer();
@@ -254,6 +279,11 @@ await test('默认参数 ⇒ 不 abort，total/success/failed 口径与旧行为
     cleanupGateways();
   }
 });
+
+// ── 收尾：复位存储目录测试钩子并清理临时目录（不留 /tmp 垃圾）──
+
+setKnownUsersStorageDirForTest(null);
+fs.rmSync(tmpDir, { recursive: true, force: true });
 
 // ── 汇总 ──
 

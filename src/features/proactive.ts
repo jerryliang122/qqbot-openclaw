@@ -623,7 +623,12 @@ export interface BroadcastMessageOptions {
   random?: () => number;
   /** 可注入等待（默认真实定时器，可被 `signal` 中断）；测试注入假 sleep 以免真实耗时 */
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
-  /** 总时长预算（毫秒），默认 600_000；每条发送前检查已耗时，超过即停止 */
+  /**
+   * 总时长预算（毫秒），每条发送前检查已耗时。字面语义保留：
+   * `Infinity` = 无限制（显式合理）；`0` = 发送前即截断（`abortedReason: 'budget'`）；
+   * **`NaN` 视为「未设置」**——回退默认 600_000（NaN 的任何比较恒 false，
+   * 直接透传会让预算静默失效、等同无限）。
+   */
   maxDurationMs?: number;
 }
 
@@ -653,6 +658,10 @@ export interface BroadcastMessageResult {
 /**
  * 默认等待实现：真实定时器，等待期间可被 `signal` 中断（提前 resolve，
  * 由发送循环的下一次前置检查接管停止）。
+ *
+ * timer 刻意不 `unref()`：广播进行中进程必须由这个等待维持存活，unref 会让
+ * CLI 在条间等待时静默退出（`scheduleFlush` 能 unref 是因为它是
+ * fire-and-forget，与这里的承重等待语义相反）。
  */
 function defaultBroadcastSleep(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise<void>((resolve) => {
@@ -706,7 +715,11 @@ export async function broadcastMessage(
   let aborted = false;
   let abortedReason: BroadcastMessageResult["abortedReason"];
 
-  const maxDurationMs = options?.maxDurationMs ?? BROADCAST_MAX_DURATION_MS;
+  // NaN 视为「未设置」回退默认（?? 只拦 undefined/null，NaN 透传会让
+  // 预算比较恒 false、静默失效）；Infinity / 0 的字面语义原样保留。
+  const maxDurationMs = Number.isNaN(options?.maxDurationMs)
+    ? BROADCAST_MAX_DURATION_MS
+    : options?.maxDurationMs ?? BROADCAST_MAX_DURATION_MS;
   const random = options?.random ?? Math.random;
   const sleep = options?.sleep ?? defaultBroadcastSleep;
   const startedAt = Date.now();
