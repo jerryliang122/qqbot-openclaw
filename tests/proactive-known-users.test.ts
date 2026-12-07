@@ -5,21 +5,26 @@
  * 1. **入站热路径无同步文件 IO**：`recordKnownUser` 期间 `statSync` /
  *    `readFileSync` / `writeFileSync` / `existsSync` 调用数为 0；
  * 2. **去抖合并写盘**：连续 N 条消息在窗口内只触发 1 次写盘（不是 N 次）；
- * 3. **上限**：内存与落盘都按 `MAX_KNOWN_USERS` 封顶（超限淘汰最旧）；
+ * 3. **上限**：落盘（= 裁剪后的内存表）按 `MAX_KNOWN_USERS` 封顶（超限淘汰最旧）；
  * 4. **TTL**：超过 TTL 未交互的条目被淘汰；
  * 5. **语义不变**：键仍是 `accountId:type:openid`，`firstInteractionAt`
  *    保留首次交互时刻，昵称沿用最近一次非空昵称；
  * 6. **日志脱敏**：INFO 日志不得落完整 openid（根级 Security 红线）；
  * 7. **读错保护（#151 review）**：非 ENOENT 读错不得把空表当权威快照——
- *    已有 `known-users.json` 不被空内容覆盖，查询面不抛；
+ *    已有 `known-users.json` 不被空内容覆盖；
  * 8. **写失败重试（#151 review）**：写/rename 失败保留 dirty 退避重试
  *    （3 次上限，之后等下次 recordKnownUser 重新计次）；
  * 9. **唯一临时文件（#151 review）**：tmp 文件名带 pid+UUID、`wx` 独占创建、
- *    失败后不留遗留 tmp；
+ *    失败后不留遗留 tmp、rename 失败清理；
  * 10. **pending 合并（#151 review）**：加载完成前同一用户多条记录保留最早
  *     交互时刻、最新 lastInteractionAt 与任一非空昵称；
- * 11. **只读裁剪（#151 review）**：TTL / 条数上限在安装与查询时生效；
+ * 11. **安装时裁剪（#151 review）**：TTL / 条数上限在安装与落盘时生效；
  * 12. **自动持久化（#151 review）**：不显式 flush 也由去抖定时器落盘。
+ *
+ * 断言口径（issue #172 方案 A）：模块的「读账本 + 发送」半边（查询导出 /
+ * 主动发送 / 广播）已移除，本测试**全部经由落盘产物验证**——
+ * `recordKnownUser(...)` → `await flushKnownUsers()` → 读测试目录里的
+ * `known-users.json`（结构 = `KnownUser[]`），过滤在测试内自己做。
  *
  * 运行方式: npx tsx tests/proactive-known-users.test.ts
  */
@@ -47,8 +52,6 @@ async function test(name: string, fn: () => Promise<void> | void) {
 
 const {
   recordKnownUser,
-  listKnownUsers,
-  getKnownUser,
   flushKnownUsers,
   setKnownUsersStorageDirForTest,
   resetKnownUsersStateForTest,
@@ -186,21 +189,41 @@ await test('落盘内容是已知用户数组，且保留首次交互时刻', as
   assert.equal(raw[0]!.nickname, 'first', '昵称沿用最近一次非空值');
 });
 
-await test('已知用户语义不变：键 = accountId:type:openid', () => {
+await test('已知用户语义不变：键 = accountId:type:openid', async () => {
   setKnownUsersStorageDirForTest(tmpDir);
   resetKnownUsersStateForTest();
   fs.rmSync(knownUsersFile, { force: true });
   recordKnownUser({
     type: 'group', openid: 'GRP', accountId: 'acc1', lastInteractionAt: Date.now(),
   });
-  const found = getKnownUser('group', 'GRP', 'acc1');
-  assert.ok(found, '按 (type, openid, accountId) 应能查到');
+  await flushKnownUsers();
+  const raw = JSON.parse(fs.readFileSync(knownUsersFile, 'utf-8')) as Array<{
+    type: string; openid: string; accountId: string;
+  }>;
+  const found = raw.find((u) => u.type === 'group' && u.openid === 'GRP' && u.accountId === 'acc1');
+  assert.ok(found, '按 (type, openid, accountId) 记账的条目应落盘');
   assert.equal(found!.accountId, 'acc1');
-  const listed = listKnownUsers({ accountId: 'acc1' });
-  assert.equal(listed.length, 1);
+  // 键含 accountId：同 openid 同 type、不同账号 ⇒ 两个独立条目
+  recordKnownUser({
+    type: 'group', openid: 'GRP', accountId: 'acc2', lastInteractionAt: Date.now(),
+  });
+  await flushKnownUsers();
+  const after = JSON.parse(fs.readFileSync(knownUsersFile, 'utf-8')) as Array<{
+    openid: string; accountId: string;
+  }>;
+  assert.equal(after.filter((u) => u.openid === 'GRP').length, 2, '同 openid 不同 accountId 必须是独立条目（键含 accountId）');
+  // 同一三元组重复记账必须合并，不得产生重复条目
+  recordKnownUser({
+    type: 'group', openid: 'GRP', accountId: 'acc1', lastInteractionAt: Date.now() + 1,
+  });
+  await flushKnownUsers();
+  const final = JSON.parse(fs.readFileSync(knownUsersFile, 'utf-8')) as Array<{
+    openid: string; accountId: string;
+  }>;
+  assert.equal(final.filter((u) => u.openid === 'GRP' && u.accountId === 'acc1').length, 1, '同一 accountId:type:openid 重复记账必须合并为一条');
 });
 
-await test('上限：内存与落盘都封顶（超限淘汰最旧）', async () => {
+await test('上限：落盘封顶（超限淘汰最旧；落盘内容即裁剪后的内存表）', async () => {
   setKnownUsersStorageDirForTest(tmpDir);
   resetKnownUsersStateForTest();
   fs.rmSync(knownUsersFile, { force: true });
@@ -215,13 +238,11 @@ await test('上限：内存与落盘都封顶（超限淘汰最旧）', async ()
     });
   }
   await flushKnownUsers();
-  const raw = JSON.parse(fs.readFileSync(knownUsersFile, 'utf-8')) as unknown[];
+  // flush 在序列化前对同一张内存表 pruneUsers ⇒ 落盘产物即裁剪后的内存表
+  const raw = JSON.parse(fs.readFileSync(knownUsersFile, 'utf-8')) as Array<{ openid: string }>;
   assert.ok(raw.length <= 5_000, `落盘条数必须封顶（实际 ${raw.length}）`);
-  const listed = listKnownUsers({});
-  assert.ok(listed.length <= 5_000, `内存条数必须封顶（实际 ${listed.length}）`);
-  // 最旧的被淘汰、最新的仍在
-  assert.ok(!listed.some((u) => u.openid === 'user-0'), '最旧的应被淘汰');
-  assert.ok(listed.some((u) => u.openid === 'user-5199'), '最新的应保留');
+  assert.ok(!raw.some((u) => u.openid === 'user-0'), '最旧的应被淘汰');
+  assert.ok(raw.some((u) => u.openid === 'user-5199'), '最新的应保留');
 });
 
 await test('TTL：超过 TTL 未交互的条目被淘汰', async () => {
@@ -304,7 +325,7 @@ await test('pending 合并：加载完成前同一用户多条记录保留最早
   assert.equal(u!.nickname, 'early-nick', '早期的非空昵称不得丢失');
 });
 
-await test('只读裁剪：过期 / 超量用户在安装与查询时都不可见', () => {
+await test('安装时裁剪：文件里的过期 / 超量条目在加载后的落盘产物里不可见', async () => {
   setKnownUsersStorageDirForTest(tmpDir);
   resetKnownUsersStateForTest();
   fs.rmSync(knownUsersFile, { force: true });
@@ -325,19 +346,26 @@ await test('只读裁剪：过期 / 超量用户在安装与查询时都不可�
   });
   fs.writeFileSync(knownUsersFile, JSON.stringify(rows), 'utf-8');
 
-  const listed = listKnownUsers({});
-  assert.ok(listed.length <= 5_000, `只读查询须封顶到上限（实际 ${listed.length}）`);
-  assert.ok(!listed.some((u) => u.openid === 'STALE-FILE'), '文件里的过期条目不可见');
+  // 触发加载 + 落盘：加载会合并 pending 增量、按上限与 TTL 裁剪后写回
+  recordKnownUser({
+    type: 'c2c', openid: 'PROBE', accountId: 'default', lastInteractionAt: now,
+  });
+  await flushKnownUsers();
+  const after = JSON.parse(fs.readFileSync(knownUsersFile, 'utf-8')) as Array<{ openid: string }>;
+  assert.ok(after.length <= 5_000, `安装后须封顶到上限（实际 ${after.length}）`);
+  assert.ok(!after.some((u) => u.openid === 'STALE-FILE'), '文件里的过期条目不可见');
+  assert.ok(after.some((u) => u.openid === 'PROBE'), '加载期间的新记账应合并落盘');
 
-  // 安装之后再追加一条「过期」记录（全新 key ⇒ 采用其旧时刻）；下一次只读查询
-  // 必须在把 users 交给调用方前裁掉它（缓存老化保护，非仅文件解析期过滤）。
+  // 安装之后再追加一条「过期」记录（全新 key ⇒ 采用其旧时刻）；落盘产物
+  // 必须裁掉它（缓存老化保护，非仅文件解析期过滤）。
   recordKnownUser({
     type: 'c2c', openid: 'STALE-MEM', accountId: 'default',
     lastInteractionAt: now - 31 * 24 * 60 * 60_000,
   });
-  const after = listKnownUsers({});
-  assert.ok(!after.some((u) => u.openid === 'STALE-MEM'), '安装后新增的过期记录不得在只读查询里可见');
-  assert.ok(after.length <= 5_000, '追加记录后仍须封顶');
+  await flushKnownUsers();
+  const final = JSON.parse(fs.readFileSync(knownUsersFile, 'utf-8')) as Array<{ openid: string }>;
+  assert.ok(!final.some((u) => u.openid === 'STALE-MEM'), '安装后新增的过期记录不得落盘');
+  assert.ok(final.length <= 5_000, '追加记录后仍须封顶');
 });
 
 await test('自动持久化：只调 recordKnownUser、不显式 flush，去抖刷新最终落盘', async () => {
@@ -366,7 +394,7 @@ await test('自动持久化：只调 recordKnownUser、不显式 flush，去抖�
 
 // ===== #151 review：读错保护 / 写失败重试 / 唯一临时文件 =====
 
-await test('读错保护：非 ENOENT 读错不得把空表当权威快照（已有文件不被覆盖，查询面不抛）', async () => {
+await test('读错保护：非 ENOENT 读错不得把空表当权威快照（已有文件不被覆盖）', async () => {
   setKnownUsersStorageDirForTest(tmpDir);
   resetKnownUsersStateForTest();
   setFlushDebounceMsForTest(25); // 加速退避重试窗口
@@ -378,20 +406,13 @@ await test('读错保护：非 ENOENT 读错不得把空表当权威快照（已
   fs.writeFileSync(knownUsersFile, JSON.stringify(existing), 'utf-8');
   const before = fs.readFileSync(knownUsersFile, 'utf-8');
 
-  // 同时注入异步（fs.promises.readFile）与同步（fs.readFileSync）读错（EACCES）。
+  // 注入异步读错（EACCES；模块只经 fs.promises.readFile 读盘）。
   // 断言用读走补丁前的原函数，避免注入错误把断言本身炸掉。
   const realReadFileSync = fs.readFileSync.bind(fs);
   const restoreAsyncRead = patchFn(fs.promises, 'readFile', async () => {
     throw errWithCode('EACCES');
   });
-  const restoreSyncRead = patchFn(fs, 'readFileSync', () => {
-    throw errWithCode('EACCES');
-  });
   try {
-    // 查询面（ensureLoadedSync）：读错不得抛，退化为 pending 视图
-    const found = getKnownUser('c2c', 'KEEP-1', 'default');
-    assert.equal(found, undefined, '读错时查询退化为临时视图（不抛错即可）');
-
     // 异步路径：record + flush 必须被阻塞，不能把空表写回
     recordKnownUser({
       type: 'c2c', openid: 'NEWBIE', accountId: 'default', lastInteractionAt: Date.now(),
@@ -407,7 +428,6 @@ await test('读错保护：非 ENOENT 读错不得把空表当权威快照（已
     assert.deepEqual(leftoverTmpFiles(), [], '读错期间不得产生遗留 tmp 文件');
   } finally {
     restoreAsyncRead();
-    restoreSyncRead();
   }
 
   // 恢复后：既有用户 + 读错期间的增量都必须保住（无数据丢失）

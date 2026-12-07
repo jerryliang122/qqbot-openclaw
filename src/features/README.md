@@ -6,7 +6,7 @@
 
 ## 职责边界
 
-- **做**：进程内会话状态（配额窗口 / 合并缓冲 / 群模式 / 历史 / 引用索引）、用户交互（ask_user 问答卡 / 审批 / 配对）、主动发送与预算、webhook 派发跟踪。
+- **做**：进程内会话状态（配额窗口 / 合并缓冲 / 群模式 / 历史 / 引用索引）、用户交互（ask_user 问答卡 / 审批 / 配对）、已知用户账本与主动预算观测、webhook 派发跟踪。
 - **不做**：发送管线（在 [`src/outbound/`](../outbound/)）、中间件链（在 [`src/middleware/`](../middleware/)）、事件入口（在 [`src/gateway/`](../gateway/)）。
 
 ## 关键文件
@@ -18,7 +18,7 @@
 | `quota-manager.ts` | `PLATFORM_PASSIVE_WINDOW`、`registerMsgIdWindow`、`isAnchorDeadError` / `ANCHOR_DEAD_CODES` |
 | `msgid-cache.ts` | `cacheMsgId` / `peekMsgIdReceivedAt`——**接收时刻登记表，不是锚点池** |
 | `proactive-budget.ts` | `DAILY_PROACTIVE_LIMIT`、`recordProactiveSend`——每日主动预算记账 |
-| `proactive.ts` | 主动发送与已知用户登记 |
+| `proactive.ts` | 已知用户账本（**只写**：入站逐条记账 + 去抖落盘 `known-users.json`）；读 / 发送半边已按 #172 方案 A 移除 |
 
 **群与入站**
 

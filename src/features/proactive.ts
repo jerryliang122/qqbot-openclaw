@@ -3,18 +3,21 @@ import { createPluginLogger } from "../utils/plugin-logger.js";
 const log = createPluginLogger({ prefix: '[proactive]' });
 
 /**
- * QQ Bot 主动发送消息模块
- * 
- * 该模块提供以下能力：
- * 1. 记录已知用户（曾与机器人交互过的用户）
- * 2. 主动发送消息给用户或群组
- * 3. 查询已知用户列表
+ * QQ Bot 已知用户账本模块（只写）
+ *
+ * 本模块只负责「已知用户账本」的记账与落盘：
+ * 1. 记录已知用户（曾与机器人交互过的用户）——入站热路径逐条记账；
+ * 2. 去抖异步落盘（known-users.json）。
+ *
+ * 上游遗留的「读账本 + 发送」半边（查询导出 / 主动发送 / 广播）与两个运维
+ * 脚本已按 issue #172 方案 A 移除——本仓库不使用主动发送 / 广播，账本仅作
+ * 记录用途。模块内 11 处 `shared-state:todo(#172)` 的 sharedState 迁移由
+ * 后续 PR 处理。
  */
 
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import type { ResolvedQQBotAccount } from "../types.js";
 
 // ============ 类型定义（本地） ============
 
@@ -30,55 +33,17 @@ export interface KnownUser {
   lastInteractionAt: number;
 }
 
-/**
- * 主动发送消息选项
- */
-export interface ProactiveSendOptions {
-  to: string;
-  text: string;
-  type?: "c2c" | "group" | "channel";
-  imageUrl?: string;
-  accountId?: string;
-}
-
-/**
- * 主动发送消息结果
- */
-export interface ProactiveSendResult {
-  success: boolean;
-  messageId?: string;
-  timestamp?: number | string;
-  error?: string;
-}
-
-/**
- * 列出已知用户选项
- */
-export interface ListKnownUsersOptions {
-  type?: "c2c" | "group" | "channel";
-  accountId?: string;
-  sortByLastInteraction?: boolean;
-  limit?: number;
-}
-import {
-  getBotForAccount,
-} from "../bot-instance.js";
-import { resolveQQBotAccount } from "../config.js";
-// 主动直发记账：本模块的两个直发 helper 绕过网关（bot.sendText SDK 直达），
-// 若不在此记账，每日主动预算会低估真实发送量
-// （Sourcery 评审 #85 意见 3）。与网关口径一致：发送尝试即计数。
-import { recordProactiveSend } from "./proactive-budget.js";
 import { shortId } from "../utils/redaction.js";
-import type { OpenClawConfig } from "openclaw/plugin-sdk";
 
 // ============ 用户存储管理 ============
 
 /**
  * 已知用户存储
  *
- * 文件落在 `.openclaw/qqbot/data/known-users.json`，结构 = `KnownUser[]`
- * （**运维脚本 `scripts/proactive-api-server.ts` / `scripts/send-proactive.ts`
- * 只经由本模块的导出函数消费，不直接读文件** ⇒ 结构保持不变）。
+ * 文件落在 `.openclaw/qqbot/data/known-users.json`，结构 = `KnownUser[]`。
+ * （历史注：上游曾有运维脚本 `scripts/proactive-api-server.ts` /
+ * `scripts/send-proactive.ts` 经「读账本 + 发送」导出消费本文件；该半边已按
+ * issue #172 方案 A 移除，本模块不再提供任何读取 / 发送导出。）
  *
  * ## 为什么不是「每条消息同步全量写盘」（issue #133）
  *
@@ -225,7 +190,7 @@ function installLoaded(users: Map<string, KnownUser>): Map<string, KnownUser> {
   pendingRecords.clear();
   // 安装即裁剪（TTL + 条数上限）：parseKnownUsers 只过滤文件内容的 TTL，
   // 内存缓存的老化与条数上限此前只在 flushKnownUsers 里做 ⇒ 过期/超量用户
-  // 在只读查询与广播里仍可见（#151 review）。纯内存操作，不涉及同步 IO。
+  // 在安装后的缓存里仍可见（#151 review）。纯内存操作，不涉及同步 IO。
   pruneUsers(users);
   knownUsersCache = users;
   knownUsersLoaded = true;
@@ -269,56 +234,6 @@ async function ensureLoadedAsync(): Promise<void> {
 }
 
 /**
- * 同步读盘的尽力而为结果：null = 非 ENOENT 读错（无权威快照，文件保持不动）；
- * 空 Map = 文件不存在（ENOENT）/ 空 JSON 数组 / JSON 损坏（损坏沿既有口径视为空表）。
- */
-function readKnownUsersSyncBestEffort(): Map<string, KnownUser> | null {
-  try {
-    return parseKnownUsers(fs.readFileSync(knownUsersFile, "utf-8"));
-  } catch (err) {
-    const code = (err as { code?: string } | null)?.code;
-    if (code !== "ENOENT") {
-      log.warn(`Failed to load known users (file kept untouched, will retry): ${err instanceof Error ? err.message : String(err)}`);
-      return null;
-    }
-    return new Map<string, KnownUser>();
-  }
-}
-
-/**
- * 同步加载已知用户（**只给查询面用**：运维脚本 / 广播这类非入站路径）
- *
- * 入站热路径不经过这里 ⇒ 记账不会同步读盘。
- */
-function ensureLoadedSync(): Map<string, KnownUser> {
-  // 只读查询面在把 users 交给调用方前一律裁剪（TTL + 条数上限，#151 review）：
-  // 缓存可能在 installLoaded 之后被 recordKnownUser 追加到超上限，或长时间运行后
-  // 条目老化；只读路径不是入站热路径，裁剪是纯内存操作、不引入同步 IO。
-  if (knownUsersLoaded && knownUsersCache) {
-    pruneUsers(knownUsersCache);
-    return knownUsersCache;
-  }
-  // 异步加载正在进行 ⇒ 不抢共享状态（避免把刚并入的增量覆盖掉）
-  if (loadPromise) {
-    // 只读出尽力而为的临时视图（不装表）：无论读成功与否都不动共享状态
-    const users = readKnownUsersSyncBestEffort() ?? new Map<string, KnownUser>();
-    for (const [key, user] of pendingRecords) applyRecord(users, key, user);
-    pruneUsers(users);
-    return users;
-  }
-  const loaded = readKnownUsersSyncBestEffort();
-  if (!loaded) {
-    // 非 ENOENT 读错 ⇒ 不能把空表装成权威快照（否则落盘会抹掉既有文件）：
-    // 退化为只看 pending 增量的临时视图，不标记已加载 ⇒ flush 保持阻塞，下次查询重试。
-    const view = new Map<string, KnownUser>();
-    for (const [key, user] of pendingRecords) applyRecord(view, key, user);
-    pruneUsers(view);
-    return view;
-  }
-  return installLoaded(loaded); // installLoaded 内部已裁剪
-}
-
-/**
  * 安排一次去抖落盘（窗口内的多条记录合并成 1 次写盘）。
  * `delayMs` 供写失败退避重试复用（去抖窗口 × 2^失败数）；不传即普通去抖窗口。
  */
@@ -334,7 +249,7 @@ function scheduleFlush(delayMs = flushDebounceMs): void {
 }
 
 /**
- * 立即落盘（异步）。返回的 promise 可被 await（测试 / 运维脚本用）。
+ * 立即落盘（异步）。返回的 promise 可被 await（测试用）。
  *
  * 失败语义：写 / rename / 「读盘失败导致无法安全落盘」都算本次落盘失败——
  * **保留 dirty** 并按退避窗口重试（去抖 × 2^连续失败数），连续失败达
@@ -414,51 +329,6 @@ export function recordKnownUser(user: Omit<KnownUser, "firstInteractionAt">): vo
 }
 
 /**
- * 获取一个已知用户
- *
- * @param type - 用户类型
- * @param openid - 用户 openid
- * @param accountId - 账户 ID
- */
-export function getKnownUser(type: string, openid: string, accountId: string): KnownUser | undefined {
-  const users = ensureLoadedSync();
-  const key = getUserKey(type, openid, accountId);
-  return users.get(key);
-}
-
-/**
- * 列出已知用户
- *
- * @param options - 过滤选项
- */
-export function listKnownUsers(options?: ListKnownUsersOptions): KnownUser[] {
-  const users = ensureLoadedSync();
-  let result = Array.from(users.values());
-
-  // 过滤类型
-  if (options?.type) {
-    result = result.filter(u => u.type === options.type);
-  }
-
-  // 过滤账户
-  if (options?.accountId) {
-    result = result.filter(u => u.accountId === options.accountId);
-  }
-
-  // 排序
-  if (options?.sortByLastInteraction !== false) {
-    result.sort((a, b) => b.lastInteractionAt - a.lastInteractionAt);
-  }
-
-  // 限制数量
-  if (options?.limit && options.limit > 0) {
-    result = result.slice(0, options.limit);
-  }
-
-  return result;
-}
-
-/**
  * 测试用：把已知用户存储重定向到指定目录（并清空内存态）
  *
  * 生产路径不调用；测试用它避免写到真实的 `~/.openclaw/qqbot/data/`。
@@ -498,223 +368,4 @@ export function resetKnownUsersStateForTest(): void {
  */
 export function setFlushDebounceMsForTest(ms: number | null): void {
   flushDebounceMs = ms ?? 5_000;
-}
-
-// ============ 主动发送消息 ============
-
-/**
- * 主动发送消息（带配置解析）
- * 注意：与 outbound.ts 中的 sendProactiveMessage 不同，这个函数接受 OpenClawConfig 并自动解析账户
- * 
- * @param options - 发送选项
- * @param cfg - OpenClaw 配置
- * @returns 发送结果
- * 
- * @example
- * ```typescript
- * // 发送私聊消息
- * const result = await sendProactive({
- *   to: "E7A8F3B2C1D4E5F6A7B8C9D0E1F2A3B4",  // 用户 openid
- *   text: "你好！这是一条主动消息",
- *   type: "c2c",
- * }, cfg);
- * 
- * // 发送群聊消息
- * const result = await sendProactive({
- *   to: "A1B2C3D4E5F6A7B8",  // 群组 openid
- *   text: "群公告：今天有活动",
- *   type: "group",
- * }, cfg);
- * 
- * // 发送带图片的消息
- * const result = await sendProactive({
- *   to: "E7A8F3B2C1D4E5F6A7B8C9D0E1F2A3B4",
- *   text: "看看这张图片",
- *   imageUrl: "https://example.com/image.png",
- *   type: "c2c",
- * }, cfg);
- * ```
- */
-export async function sendProactive(
-  options: ProactiveSendOptions,
-  cfg: OpenClawConfig
-): Promise<ProactiveSendResult> {
-  const { to, text, type = "c2c", imageUrl, accountId = "default" } = options;
-  
-  // 解析账户配置
-  const account = resolveQQBotAccount(cfg, accountId);
-  
-  if (!account.appId || !account.clientSecret) {
-    return {
-      success: false,
-      error: "QQBot not configured (missing appId or clientSecret)",
-    };
-  }
-  
-  try {
-    const bot = getBotForAccount(account.accountId);
-    const target = { scope: type as "c2c" | "group", targetId: to };
-
-    // 如果有图片，先发送图片
-    if (imageUrl) {
-      try {
-        recordProactiveSend(account.accountId);
-        await bot.sendImage(target, { url: imageUrl });
-        log.info(`Sent image to ${type}:${shortId(to)}`);
-      } catch (err) {
-        log.error(`Failed to send image: ${err}`);
-      }
-    }
-    
-    // 发送文本消息（主动消息：无 msgId）
-    if (type === "channel") {
-      return {
-        success: false,
-        error: "Channel proactive messages are not supported. Please use group or c2c.",
-      };
-    }
-
-    recordProactiveSend(account.accountId);
-    const result = await bot.sendText(target, text);
-    log.info(`Sent message to ${type}:${shortId(to)}, id: ${result.id}`);
-    
-    return {
-      success: true,
-      messageId: result.id,
-      timestamp: result.timestamp,
-    };
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    log.error(`Failed to send message: ${message}`);
-    
-    return {
-      success: false,
-      error: message,
-    };
-  }
-}
-
-/**
- * 发送消息给所有已知用户
- *
- * @param text - 消息内容
- * @param cfg - OpenClaw 配置
- * @param options - 过滤选项
- * @returns 发送结果统计
- */
-export async function broadcastMessage(
-  text: string,
-  cfg: OpenClawConfig,
-  options?: {
-    type?: "c2c" | "group";
-    accountId?: string;
-    limit?: number;
-  }
-): Promise<{
-  total: number;
-  success: number;
-  failed: number;
-  results: Array<{ to: string; result: ProactiveSendResult }>;
-}> {
-  const users = listKnownUsers({
-    type: options?.type,
-    accountId: options?.accountId,
-    limit: options?.limit,
-    sortByLastInteraction: true,
-  });
-  
-  // 过滤掉频道用户（不支持主动发送）
-  const validUsers = users.filter(u => u.type === "c2c" || u.type === "group");
-  
-  const results: Array<{ to: string; result: ProactiveSendResult }> = [];
-  let success = 0;
-  let failed = 0;
-  
-  for (const user of validUsers) {
-    const result = await sendProactive({
-      to: user.openid,
-      text,
-      type: user.type as "c2c" | "group",
-      accountId: user.accountId,
-    }, cfg);
-    
-    results.push({ to: user.openid, result });
-    
-    if (result.success) {
-      success++;
-    } else {
-      failed++;
-    }
-    
-    // 添加延迟，避免频率限制
-    await new Promise(resolve => setTimeout(resolve, 500));
-  }
-  
-  return {
-    total: validUsers.length,
-    success,
-    failed,
-    results,
-  };
-}
-
-// ============ 辅助函数 ============
-
-/**
- * 根据账户配置直接发送主动消息（不需要 cfg）
- * 
- * @param account - 已解析的账户配置
- * @param to - 目标 openid
- * @param text - 消息内容
- * @param type - 消息类型
- */
-export async function sendProactiveMessageDirect(
-  account: ResolvedQQBotAccount,
-  to: string,
-  text: string,
-  type: "c2c" | "group" = "c2c"
-): Promise<ProactiveSendResult> {
-  if (!account.appId || !account.clientSecret) {
-    return {
-      success: false,
-      error: "QQBot not configured (missing appId or clientSecret)",
-    };
-  }
-  
-  try {
-    const bot = getBotForAccount(account.accountId);
-    const target = { scope: type, targetId: to };
-    recordProactiveSend(account.accountId);
-    const result = await bot.sendText(target, text);
-    
-    return {
-      success: true,
-      messageId: result.id,
-      timestamp: result.timestamp,
-    };
-  } catch (err) {
-    return {
-      success: false,
-      error: err instanceof Error ? err.message : String(err),
-    };
-  }
-}
-
-/**
- * 获取已知用户统计
- */
-export function getKnownUsersStats(accountId?: string): {
-  total: number;
-  c2c: number;
-  group: number;
-  channel: number;
-} {
-  const users = listKnownUsers({ accountId });
-  
-  return {
-    total: users.length,
-    c2c: users.filter(u => u.type === "c2c").length,
-    group: users.filter(u => u.type === "group").length,
-    channel: users.filter(u => u.type === "channel").length,
-  };
 }
