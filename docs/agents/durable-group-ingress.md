@@ -54,7 +54,7 @@ drain 领到队首行后：
 
 1. **窗口收集**：在**合批窗口**内反复重读同 lane 的 pending 行（`lifecycle.readLaneBacklog`），逐行 `queue.claim` 领下**额外行**（领不到就跳过，不阻塞整批）；**收满（`maxBatchSize`）即发**，不等窗口走完；窗口耗尽 ⇒ 用当前批次派发。等待期间 claim 一直持有（租约 5 分钟），且可被 `abortSignal` 打断（退出 / drain dispose 立刻放行，不等满窗口）；
 2. 按 `receivedAtMs` 排序；
-3. 容量裁剪（沿用 `maxBatchSize` / `GROUP_MERGE_MAX_BODY_CHARS`，超限丢弃**较早**的并在前置一行 `[已丢弃 N 条…]`）；
+3. 容量裁剪（沿用 `maxBatchSize` / `GROUP_MERGE_MAX_BODY_CHARS`，超限丢弃**较早**的并在前置一行 `[已丢弃 N 条…]`）——裁剪循环、体量公式与唤醒判定收进共享模块 `src/features/group-batch-shared.ts`，与内存回落路径**同一份**（issue #147 B1，canonical 口径 = durable 快照侧）；
 4. 复用 `assembleMergedGroupBody` 装配正文（格式与改造前逐字一致）；
 5. 派发（`dispatchToOpenClaw` + `ingressLifecycle`）。
 
@@ -109,10 +109,11 @@ enqueueDurableGroupInbound() → 'handled' | 'not_applicable' | 'unavailable'
 
 **宁可失去耐久性，不可丢消息**——入队失败时必须回落而不是静默丢弃。⚠️ 但**「不可丢」是就"入队那一刻"而言**：回落路径保证消息**在本次进程内照常被派发**，不等于「重启也不丢」——内存合批的待发批次挂在进程内存上（`src/features/group-merge.ts` 的 `debouncers` map），**进程重启会丢掉尚未 flush 的批次**。这正是持久化路径要修的三个缺陷之一（§1 表里的「重启即蒸发」），降级期间该缺陷**原样回来**；到达序与幂等保证同理消失。
 
-**降级期间与主路径保持同口径的两项**（issue #144 criteria 3/4）：
+**降级期间与主路径保持同口径的三项**（前两项为 issue #144 criteria 3/4；第三项为 #147 B1）：
 
 - **排序权威 = 本地到达时刻**（`GroupMergeItem.receivedAtMs`，入队构造时捕获，优先取 SDK `ctx.receivedAt`）——平台 `timestamp` 是 RFC3339、官方示例精度只到秒且不保证投递顺序，同秒多条无法定序；且附件下载在中间件链内（单次 `timeoutMs: 120_000`），链尾时刻被下载耗时污染。平台 timestamp 只作**最后回落**（本地戳缺失/非法时），不可解析则沉到最旧。改造前内存路径按平台 timestamp 排序、durable 路径漏传到达戳取链尾时刻（#159），是同一类缺陷。
 - **合批窗口 = 框架旋钮**（`resolveGroupMergeWindowMs`，单一实现下沉在无环模块 `src/features/group-merge-window.ts`，两条组批路径静态共用；`ingress-batcher` 保留同名 re-export）⇒ 硬编码的 3000 已删除。⚠️ **行为变化**：框架该原语默认返回 **0** ⇒ 未配 `messages.inbound.*` 的部署在**降级期间不再合批**（逐条直发），与持久化路径一致；配了旋钮则两条路径都按旋钮收集。解析失败一律回落 0（宁可失去合批，不可丢消息），**入队路径零 await、零动态 import**——早期版本用「注册前 await 动态 import」实现，曾引出三条缺陷（import reject 被永久缓存 ⇒ 消息停止派发；等待期间群变闲 ⇒ 消息绕过合批；到达戳晚捕获 ⇒ 排序错），下沉到无环模块后同源消除。
+- **容量裁剪与唤醒判定 = 同一份实现**（无环共享模块 `src/features/group-batch-shared.ts`，issue #147 B1）：此前两条路径各持一份 `trimToCapacity` / `isExplicitlyWoken`（同义、但引用面不等价——payload 快照字段 vs 活 ctx/msg 字段）。canonical 口径 = **durable 快照侧**：正文体量取**平台原始正文**（`rawContent`，由 `buildIngressPayload` 以 `String(msg.content ?? '')` 冻结——内存侧的 `msg.content` 是同一字段，**不是**清洗后的 `ctx.message.content`）+ 语音转写全文 + 附件描述；唤醒判定的 mention 状态读**载荷快照**口径（`ctx.state.mention` 在入队时的 wasMentioned/implicit，内存路径 flush 时读的活状态与快照同值）。⚠️ **本次收敛对内存回落路径零行为变化**——两份原实现本就逐输入等价（同一循环、同一公式、同一判定管线，读的是同一批底层字段），统一消除的是**未来漂移风险**，不改变任何消息的裁剪/唤醒结果；等价性由 `tests/group-batch-shared.test.ts` 锁定（同组消息两路径 kept/dropped/唤醒判定全等 + 唤醒管线与 `resolveWakeDecision` 的全组合矩阵）。
 
 ## 7. 硬边界（本 PR 锁死）
 
