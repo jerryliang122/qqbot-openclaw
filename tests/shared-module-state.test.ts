@@ -31,12 +31,18 @@
  *    迁移形态不误报；
  * 6. 调用扫描器（collectSharedStateKeys，取代旧单行正则）：能识别泛型含
  *    圆括号（如 `sharedState<Map<string, () => void>>`）与多行调用形态；
- *    import / 注释提及 / 非字符串首参 / 函数定义不产出 key；
+ *    key 字面量接受单引号 / 双引号 / 无插值模板字面量。注释剥离只覆盖
+ *    整行 `//` 与块注释——行尾 `//` 注释里提及 `sharedState('x')` 会产出
+ *    假 key（安全方向：只会误红、不会漏放）；import 说明符 / 函数定义
+ *    形态不产出 key；
  * 7. 既有键稳定 + 登记反向锁：REQUIRED_SHARED_KEYS 登记的全部
  *    `sharedState('<key>')` 调用必须在其声明文件存在（**剥注释后**扫描——
  *    注释里提及 key 不算数，防止迁移时 key 被改掉）；`src/` 源码里出现的
- *    每个 `sharedState(...)` 调用 key 都必须在清单内（新增 key 必须登记，
- *    改 key / 挪文件都红）。
+ *    每个可静态识别的 `sharedState(...)` 调用 key 都必须在清单内（新增
+ *    key 必须登记，改 key / 挪文件都红）；**非规范用法一律违规**——非
+ *    字面量首参 / 含插值模板 key / 别名导入（`sharedState as ss`）/
+ *    别名赋值 / 属性重命名等，文本扫描对「别名后的调用」无法追踪，
+ *    从源头禁止（`src/utils/shared-state.ts` 本体的函数定义形态除外）。
  *
  * 运行方式: npx tsx tests/shared-module-state.test.ts
  */
@@ -386,78 +392,161 @@ await test('exempt 理由白名单：空 reason / 未知 reason 必红、合法 
 // ── 6. 调用扫描器自检（取代旧单行正则）──────────────────
 
 /**
- * 在源码文本里找出全部 `sharedState(...)` 调用并读出首个字符串字面量实参（即 key）。
- * 取代旧的单行正则 `sharedStateCallRe`——它匹配不了泛型里含圆括号的形态
- * （如 `sharedState<Map<string, () => void>>('key', …)`，src/adapter/webhook.ts 即此形态）。
- * 识别规则：
- * 1. 命中 `sharedState` 标识符；
- * 2. 紧跟 `<` 时按尖括号深度配平跳过泛型段（`=>` 的 `>` 不计深度、
+ * 解析源码文本里每个 `sharedState` 出现位置：调用形态读出首个字符串字面量
+ * 实参（即 key），其余形态 key 为 null。取代旧的单行正则 `sharedStateCallRe`
+ * ——它匹配不了泛型里含圆括号的形态（如
+ * `sharedState<Map<string, () => void>>('key', …)`，src/adapter/webhook.ts
+ * 即此形态）。识别规则：
+ * 1. 紧跟 `<` 时按尖括号深度配平跳过泛型段（`=>` 的 `>` 不计深度、
  *    字符串字面量整体跳过），再跳过空白找调用的 `(`（调用允许多行）；
- * 3. `(` 后首个实参必须是 `'…'` 单引号字符串字面量——即 key；
- *    否则（非调用 / 非字符串首参）不产出。
+ * 2. `(` 后首个实参接受 `'…'` / `"…"` / **不含插值**的 `` `…` ``——
+ *    字符串值即 key；非字面量首参（变量 / 函数调用）与含 `${` 插值的
+ *    模板 key 无法静态归一化，key 返回 null（由非规范用法反向锁接住）。
  */
-function collectSharedStateKeys(code: string): string[] {
-  const keys: string[] = [];
-  for (const m of code.matchAll(/\bsharedState\b/g)) {
-    let i = (m.index ?? 0) + m[0].length;
-    const skipSpace = () => {
-      while (i < code.length && /\s/.test(code[i] ?? '')) i++;
-    };
-    skipSpace();
-    if (code[i] === '<') {
-      let depth = 0;
-      while (i < code.length) {
-        const ch = code[i] ?? '';
-        if (ch === '\'' || ch === '"' || ch === '`') {
-          // 泛型内的字符串字面量（如 Record<'a', …>）整体跳过
-          const quote = ch;
-          i++;
-          while (i < code.length && code[i] !== quote) {
-            if (code[i] === '\\') i++;
-            i++;
-          }
-          i++;
-          continue;
-        }
-        if (ch === '=' && code[i + 1] === '>') {
-          i += 2; // 箭头函数 `=>` 的 `>` 不计尖括号深度
-          continue;
-        }
-        if (ch === '<') depth++;
-        if (ch === '>') {
-          depth--;
-          if (depth === 0) {
-            i++;
-            break;
-          }
-        }
+function parseSharedStateCallAt(code: string, start: number): string | null {
+  let i = start;
+  const skipSpace = () => {
+    while (i < code.length && /\s/.test(code[i] ?? '')) i++;
+  };
+  skipSpace();
+  if (code[i] === '<') {
+    let depth = 0;
+    while (i < code.length) {
+      const ch = code[i] ?? '';
+      if (ch === '\'' || ch === '"' || ch === '`') {
+        // 泛型内的字符串字面量（如 Record<'a', …>）整体跳过
+        const quote = ch;
         i++;
-      }
-      skipSpace();
-    }
-    if (code[i] !== '(') continue;
-    i++;
-    skipSpace();
-    if (code[i] !== '\'') continue;
-    i++;
-    let key = '';
-    while (i < code.length && code[i] !== '\'') {
-      if (code[i] === '\\') {
-        i++;
-        key += code[i] ?? '';
+        while (i < code.length && code[i] !== quote) {
+          if (code[i] === '\\') i++;
+          i++;
+        }
         i++;
         continue;
       }
-      key += code[i] ?? '';
+      if (ch === '=' && code[i + 1] === '>') {
+        i += 2; // 箭头函数 `=>` 的 `>` 不计尖括号深度
+        continue;
+      }
+      if (ch === '<') depth++;
+      if (ch === '>') {
+        depth--;
+        if (depth === 0) {
+          i++;
+          break;
+        }
+      }
       i++;
     }
-    if (code[i] !== '\'') continue; // 字符串未闭合
-    keys.push(key);
+    skipSpace();
+  }
+  if (code[i] !== '(') return null; // 非调用形态（import 说明符 / 别名赋值 / …）
+  i++;
+  skipSpace();
+  const quote = code[i] ?? '';
+  if (quote !== '\'' && quote !== '"' && quote !== '`') return null; // 首参不是字符串字面量
+  if (quote === '`') {
+    // 模板字面量只接受无插值形态：含 ${ 或未闭合 ⇒ key 为 null
+    let j = i + 1;
+    while (j < code.length && code[j] !== '`') {
+      if (code[j] === '\\') {
+        j += 2;
+        continue;
+      }
+      if (code[j] === '$' && code[j + 1] === '{') return null;
+      j++;
+    }
+    if (code[j] !== '`') return null;
+  }
+  i++;
+  let key = '';
+  while (i < code.length && code[i] !== quote) {
+    if (code[i] === '\\') {
+      i++;
+      key += code[i] ?? '';
+      i++;
+      continue;
+    }
+    key += code[i] ?? '';
+    i++;
+  }
+  if (code[i] !== quote) return null; // 字符串未闭合
+  return key;
+}
+
+/** 每个 `\bsharedState\b` 出现位置的解析结果：`key` 为 null 表示识别不了（非规范用法） */
+interface SharedStateCallInfo {
+  index: number;
+  key: string | null;
+}
+
+function parseSharedStateCalls(code: string): SharedStateCallInfo[] {
+  const out: SharedStateCallInfo[] = [];
+  for (const m of code.matchAll(/\bsharedState\b/g)) {
+    const index = m.index ?? 0;
+    out.push({ index, key: parseSharedStateCallAt(code, index + m[0].length) });
+  }
+  return out;
+}
+
+/** 全部产出 key 的 `sharedState(...)` 调用（剥注释后的源码用） */
+function collectSharedStateKeys(code: string): string[] {
+  const keys: string[] = [];
+  for (const c of parseSharedStateCalls(code)) {
+    if (c.key !== null) keys.push(c.key);
   }
   return keys;
 }
 
-group('调用扫描器自检：含圆括号泛型 / 多行调用形态必须识别');
+/** 单条非规范用法：`index` 为 `\bsharedState\b` 起始偏移，`reason` 描述形态 */
+interface NonCanonicalUsage {
+  index: number;
+  reason: string;
+}
+
+/**
+ * 找出剥注释后源码里 `sharedState` 的**非规范用法**——「白名单形态之外
+ * 一律违规」，不静默跳过（否则新 key 可借未知形态逃逸登记反向锁）。
+ * 按 `sharedState` 标识符后的下一个非空白字符判定：
+ * - `,` / `}` ⇒ import 说明符（`{ sharedState }` / `{ sharedState, x }` /
+ *   `{ x, sharedState }`）——合法；
+ * - `<` / `(` ⇒ 调用形态——必须能产出字符串字面量 key，否则违规
+ *   （非字面量首参 / 含插值模板 key / 认不出的泛型换行形态）；
+ * - 其余 ⇒ 违规：别名导入（`sharedState as ss`）/ 别名赋值 /
+ *   属性重命名 / 可选调用（`sharedState?.(`）/ 其他——文本扫描对「别名后
+ *   的调用」无法追踪，从源头禁止。
+ * `ssutil.sharedState('x', …)` 属性访问调用会被当调用处理并产出 key——
+ * 期望行为；`src/utils/shared-state.ts` 本体的函数定义形态由对账扫描
+ * 排除该文件兜住。
+ */
+function findNonCanonicalSharedStateUsages(code: string): NonCanonicalUsage[] {
+  const out: NonCanonicalUsage[] = [];
+  const keyAt = new Map<number, string | null>();
+  for (const c of parseSharedStateCalls(code)) keyAt.set(c.index, c.key);
+  for (const m of code.matchAll(/\bsharedState\b/g)) {
+    const index = m.index ?? 0;
+    let j = index + m[0].length;
+    while (j < code.length && /\s/.test(code[j] ?? '')) j++;
+    const next = code[j] ?? '';
+    if (next === ',' || next === '}') continue;
+    if (next === '<' || next === '(') {
+      if (keyAt.get(index) == null) {
+        out.push({
+          index,
+          reason: 'sharedState 调用首参不是可静态识别的字符串字面量 key（非字面量首参 / 含插值模板 key / 认不出的形态）',
+        });
+      }
+      continue;
+    }
+    out.push({
+      index,
+      reason: `sharedState 的非规范用法（标识符后接 "${next}"：别名导入 / 别名赋值 / 属性重命名 / 可选调用 / 其他），文本扫描无法追踪，守卫禁止`,
+    });
+  }
+  return out;
+}
+
+group('调用扫描器自检：含圆括号泛型 / 多行 / 多种引号形态 + 非规范用法');
 
 await test('含 () => void 泛型的调用形态被识别（旧单行正则的盲区）', () => {
   const synthetic = [
@@ -500,13 +589,69 @@ await test('多行无泛型 / 单行带泛型 / 单行无泛型 / 数组泛型�
   );
 });
 
-await test('import 语句 / 非字符串首参 / 函数定义形态不产出 key', () => {
-  assert.deepEqual(collectSharedStateKeys("import { sharedState } from '../utils/shared-state.js';\n"), []);
-  assert.deepEqual(collectSharedStateKeys('const v = sharedState(getKey(), () => ({}));\n'), []);
+await test('import 说明符 / 非字符串首参 / 函数定义形态的 keys 与非规范用法判定', () => {
+  const imports = [
+    "import { sharedState } from '../utils/shared-state.js';\n",
+    'import { sharedState, other } from "../utils/shared-state.js";\n',
+    "import { other, sharedState } from '../utils/shared-state.js';\n",
+  ];
+  for (const s of imports) {
+    assert.deepEqual(collectSharedStateKeys(s), [], 'import 说明符不产出 key');
+    assert.deepEqual(findNonCanonicalSharedStateUsages(s), [], 'import 说明符三种写法均不报非规范用法');
+  }
+  const nonLiteral = 'const v = sharedState(getKey(), () => ({}));\n';
+  assert.deepEqual(collectSharedStateKeys(nonLiteral), [], '非字面量首参不产出 key');
+  const nonLiteralUsages = findNonCanonicalSharedStateUsages(nonLiteral);
+  assert.equal(nonLiteralUsages.length, 1, '非字面量首参必须报 1 条非规范用法（不再静默跳过）');
+  assert.match(nonLiteralUsages[0]?.reason ?? '', /首参不是可静态识别的字符串字面量/);
+  const def = 'export function sharedState<T>(key: string, init: () => T): T {\n  return init();\n}\n';
   assert.deepEqual(
-    collectSharedStateKeys('export function sharedState<T>(key: string, init: () => T): T {\n  return init();\n}\n'),
+    collectSharedStateKeys(def),
     [],
-    'shared-state.ts 本体的函数定义不是调用，不产出 key',
+    'shared-state.ts 本体的函数定义不产出 key（该文件在对账扫描中被排除）',
+  );
+});
+
+await test('双引号 / 无插值模板字面量 key 被识别；含插值的模板 key 不产出', () => {
+  assert.deepEqual(
+    collectSharedStateKeys('const a = sharedState("zzz.dq", () => new Map());\n'),
+    ['zzz.dq'],
+    '双引号 key 必须被识别（src/ 现实存在非注释双引号行，仓库无 formatter 统一引号）',
+  );
+  assert.deepEqual(
+    collectSharedStateKeys('const b = sharedState(`zzz.tpl`, () => new Map());\n'),
+    ['zzz.tpl'],
+    '无插值模板字面量 key 必须被识别',
+  );
+  assert.deepEqual(
+    collectSharedStateKeys('const c = sharedState(`zzz.${name}`, () => new Map());\n'),
+    [],
+    '含插值的模板 key 无法静态归一化，必须不产出（由非规范用法反向锁接住）',
+  );
+  const interpUsages = findNonCanonicalSharedStateUsages('const c = sharedState(`zzz.${name}`, () => new Map());\n');
+  assert.equal(interpUsages.length, 1, '含插值模板 key 必报非规范用法');
+  assert.match(interpUsages[0]?.reason ?? '', /首参不是可静态识别的字符串字面量/);
+});
+
+await test('别名导入 / 别名赋值 / 可选调用 / 重命名导入一律报非规范用法', () => {
+  const aliasImport = "import { sharedState as ss } from '../utils/shared-state.js';\n";
+  const aliasImportUsages = findNonCanonicalSharedStateUsages(aliasImport);
+  assert.equal(aliasImportUsages.length, 1, 'sharedState as ss 必报非规范用法');
+  assert.match(aliasImportUsages[0]?.reason ?? '', /非规范用法/);
+  assert.equal(
+    findNonCanonicalSharedStateUsages('const ss = sharedState;\n').length,
+    1,
+    '别名赋值（const ss = sharedState）必报',
+  );
+  assert.equal(
+    findNonCanonicalSharedStateUsages("const v = sharedState?.('k', () => ({}));\n").length,
+    1,
+    '?. 可选调用必报',
+  );
+  assert.equal(
+    findNonCanonicalSharedStateUsages('import { sharedState: renamed } from "../utils/shared-state.js";\n').length,
+    1,
+    '重命名导入（sharedState: renamed）必报',
   );
 });
 
@@ -603,6 +748,11 @@ await test('反向锁：源码里全部 sharedState 调用 key 都已登记（�
     const k = `${rel}\u0000${key}`;
     declaredEntries.set(k, (declaredEntries.get(k) ?? 0) + 1);
   }
+  assert.equal(
+    declaredEntries.size,
+    REQUIRED_SHARED_KEYS.length,
+    'REQUIRED_SHARED_KEYS 存在重复登记（同 [文件, key] 登记多条）——先去重再对账',
+  );
   const extra: string[] = [];
   for (const [k, n] of srcEntries) {
     if (!declaredEntries.has(k)) {
@@ -622,6 +772,35 @@ await test('反向锁：源码里全部 sharedState 调用 key 都已登记（�
     0,
     `sharedState key 对账失败（新增 key 必须登记、改 key / 挪文件必红）：\n多出来的（源码有、清单无）：\n${extra.map((s) => `  - ${s}`).join('\n') || '  （无）'}\n缺失的（清单有、源码无）：\n${missing.map((s) => `  - ${s}`).join('\n') || '  （无）'}`,
   );
+});
+
+await test('反向锁：src/ 内 sharedState 非规范用法必须为 0（别名 / 非字面量 key / 认不出形态一律红）', () => {
+  const bad: string[] = [];
+  for (const file of collectSrcFiles()) {
+    if (file === SHARED_STATE_HOME) continue;
+    const rel = file.slice(ROOT.length + 1);
+    const code = stripComments(readFileSync(file, 'utf8'));
+    for (const u of findNonCanonicalSharedStateUsages(code)) {
+      const line = code.slice(0, u.index).split('\n').length;
+      bad.push(`${rel}:${line} ${u.reason}`);
+    }
+  }
+  assert.equal(
+    bad.length,
+    0,
+    `src/ 内发现 sharedState 非规范用法（扫描器只认白名单形态，其余一律违规——别名会让 key 逃逸登记反向锁）：\n${bad.map((s) => `  - ${s}`).join('\n')}`,
+  );
+});
+
+await test('自检：清单重复登记会被 size === length 断言抓住', () => {
+  const entries: Array<[string, string]> = [['a.ts', 'k'], ['a.ts', 'k'], ['b.ts', 'k2']];
+  const m = new Map<string, number>();
+  for (const [rel, key] of entries) {
+    const k = `${rel}\u0000${key}`;
+    m.set(k, (m.get(k) ?? 0) + 1);
+  }
+  assert.notEqual(m.size, entries.length, '重复登记使 Map.size 小于数组长度（对账用例前置断言的机制）');
+  assert.equal(m.get('a.ts\u0000k'), 2, '重复条目计数正确');
 });
 
 await test('反向锁：注释含正确 key、代码含错误 key ⇒ 剥注释后必红', () => {
