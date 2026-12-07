@@ -52,6 +52,25 @@ function readSrc(rel: string): string {
 }
 
 /**
+ * 剥离注释（块注释逐字替换为空白、保留换行结构；整行 // 注释剔除），
+ * 供源码级断言只在「纯代码」上匹配——被注释掉的同形文本不再让用例假绿。
+ */
+function stripComments(src: string): string {
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, (m) => m.replace(/[^\n]/g, ' '))
+    .split('\n')
+    .filter((l) => !l.trim().startsWith('//'))
+    .join('\n');
+}
+
+/**
+ * #183 评审补强：群分支的 else 直发块必须是「裸的」`await dispatchNow();`——
+ * 与 `tests/group-ingress-degraded-dispatch.test.ts` 共用同一正则口径
+ * （两处守卫不漂移）。计数断言可被「包进永假条件」绕过，故需形态断言兜底。
+ */
+const BARE_ELSE_DIRECT_DISPATCH_RE = /else\s*\{\s*await\s+dispatchNow\(\)\s*;?\s*\}/;
+
+/**
  * 取 `event-handlers.ts` 的 c2c 分支源码片段。
  *
  * ⚠️ 切片必须**以 `} else {` 收尾**——c2c 分支只有 3 行，按固定长度切会把
@@ -118,6 +137,12 @@ await test('群路径没有"绕过队列直接 dispatch"的分支', () => {
   assert.ok(groupBranch.includes("outcome === 'handled'"));
   assert.ok(!groupBranch.includes("'unavailable'"), '不得再按 unavailable 分流（#153）');
   assert.ok(!groupBranch.includes('enqueueGroupInboundMessage'), '不得回落内存合批（#153）');
+  // #183 评审补强：else 直发块必须是裸的 await dispatchNow()（剥注释后）——
+  // 防「只打日志不派发」或「包进永假条件」绕过计数断言（变异 D / D'）
+  assert.ok(
+    BARE_ELSE_DIRECT_DISPATCH_RE.test(stripComments(groupBranch)),
+    'else 直发块必须只含 await dispatchNow()（除注释与空白外不得有其它语句）',
+  );
 });
 
 await test('"已持久化"分支绝不直发（handled ⇒ 只由 drain 派发）', () => {

@@ -164,6 +164,22 @@ async function driveEnqueue(params: {
   });
 }
 
+/**
+ * #183 评审补强：群分支的 else 直发块必须是「裸的」`await dispatchNow();`——
+ * 剥注释后 `{` 与 `await` 之间、调用与闭合 `}` 之间不得出现任何其它语句
+ * （特别是不得出现 `if` / `return` / `throw` / 日志调用）。
+ *
+ * 为什么：`await dispatchNow()` 恰好一处的**计数断言可被绕过**——把调用包进
+ * `if (false) {…}`、或改成「只打日志不派发」再加一句日志，计数与位置断言
+ * 仍可能全绿（评审变异 D / D' 实测漏网）。本判定与
+ * `tests/ingress-boundary.test.ts` 共用同一正则口径，两处守卫不漂移。
+ */
+const BARE_ELSE_DIRECT_DISPATCH_RE = /else\s*\{\s*await\s+dispatchNow\(\)\s*;?\s*\}/;
+
+function groupElseBlockIsBareDirectDispatch(src: string): boolean {
+  return BARE_ELSE_DIRECT_DISPATCH_RE.test(stripComments(src));
+}
+
 group('四种不可用成因 ⇒ not_applicable（直发交框架队列，#153）');
 
 await test('能力缺失（runtime 无 openChannelIngressQueue）⇒ not_applicable', async () => {
@@ -280,6 +296,12 @@ await test("群分支只判 'handled'，其余一律 dispatchNow()", () => {
   assert.ok(dispatchIdx > handledIdx, '直发点必须位于 handled 判定之后（else 分支）');
   const handledSegment = groupBranch.slice(handledIdx, dispatchIdx);
   assert.ok(!/dispatchNow/.test(handledSegment), 'handled 分支不得直发（只由 drain 派发）');
+  // #183 评审补强：else 直发块必须是裸的 await dispatchNow()（剥注释后）——
+  // 防「只打日志不派发」或「包进永假条件」绕过计数断言（变异 D / D'）
+  assert.ok(
+    groupElseBlockIsBareDirectDispatch(groupBranch),
+    'else 直发块必须只含 await dispatchNow()（除注释与空白外不得有其它语句）：\n' + groupBranch,
+  );
 });
 
 await test("DurableGroupInboundResult 的定义恰为 'handled' | 'not_applicable'（两态）", () => {
@@ -331,6 +353,42 @@ await test('合成源码只在注释里出现 enqueueGroupInboundMessage 必绿'
     "if (outcome === 'handled') { /* drain 派发 */ } else { await dispatchNow(); }",
   ].join('\n');
   assert.ok(!memoryMergeReferenceLeaked(ok), '注释里的同形文本不得误报');
+});
+
+await test('合成源码 else 块内 dispatchNow 被包进永假条件（if (false)）必红（变异 D\'）', () => {
+  // else 块里夹了 if (false) { … } ⇒ { 与 await 之间出现其它语句 ⇒ 判定必须不通过
+  const bad = [
+    "if (outcome === 'handled') {",
+    '} else {',
+    '  if (false) {',
+    '    await dispatchNow();',
+    '  }',
+    '}',
+  ].join('\n');
+  assert.ok(!groupElseBlockIsBareDirectDispatch(bad), '永假条件包裹必须被裸 else 判定命中');
+});
+
+await test('合成源码 else 块只打日志不派发必红（变异 D）', () => {
+  const bad = [
+    "if (outcome === 'handled') {",
+    '} else {',
+    "  hlog.debug('[group] degraded: skip dispatch');",
+    '}',
+  ].join('\n');
+  assert.ok(!groupElseBlockIsBareDirectDispatch(bad), '「只打日志不派发」必须被裸 else 判定命中');
+});
+
+await test('合成源码 else 块为注释 + await dispatchNow() 必绿', () => {
+  const ok = [
+    "if (outcome === 'handled') {",
+    '  // 已持久化，后续由 drain 派发',
+    '} else {',
+    "  // not_applicable（非群消息 / strategy:'framework'）或持久化不可用",
+    '  // ⇒ 直发交框架会话队列',
+    '  await dispatchNow();',
+    '}',
+  ].join('\n');
+  assert.ok(groupElseBlockIsBareDirectDispatch(ok), '注释 + 裸调用必须通过（剥注释后恰为 await dispatchNow()）');
 });
 
 resetIngressStateForTest();
