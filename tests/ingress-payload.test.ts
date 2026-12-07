@@ -7,7 +7,7 @@
  * 3. ctx 重建：dispatch 与正文装配器读到的字段与原 ctx 一致
  *    （assembledBody / mention / nameMentioned / mentionPatterns /
  *     processedAttachments / quote / history / roomEventPolicy）；
- * 4. **排序键 = 本地到达时刻**（不是平台 timestamp——RFC3339 精度只到秒、
+ * 4. **排序键 = 本地到达时刻**（不是平台 timestamp——RFC3339、官方示例精度只到秒、
  *    官方不保证投递顺序，同秒多条无法用它定序）。
  *
  * 运行方式: npx tsx tests/ingress-payload.test.ts
@@ -232,6 +232,7 @@ await test('旁路判定：斜杠命令被标记为 bypass', () => {
     msg: makeMsg({ content: '/stop' }),
     accountId: 'acc1',
     groupOpenid: 'g1',
+    receivedAtMs: 1000,
     cfg: {},
   });
   assert.equal(payload.bypass, true);
@@ -244,6 +245,7 @@ await test('旁路判定：普通文本不是 bypass', () => {
     msg: makeMsg({ content: '今天天气不错' }),
     accountId: 'acc1',
     groupOpenid: 'g1',
+    receivedAtMs: 2000,
     cfg: {},
   });
   assert.equal(payload.bypass, false);
