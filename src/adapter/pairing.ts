@@ -1,7 +1,15 @@
 /**
  * Pairing Runtime — openclaw/plugin-sdk/conversation-runtime
  *
- * readAllowFromStore / issueChallenge / buildReply 直接来自稳定 subpath。
+ * readAllowFromStore / issueChallenge / buildReply 直接来自 `conversation-runtime`。
+ *
+ * ⚠️ 该子路径在钉版 2026.11.12 的 `docs/plugins/sdk-subpaths.md` 里标为
+ * **Deprecated broad barrel**（"prefer focused binding subpaths"）——**仍导出、
+ * 仍可用、无公告移除日**，但**不是「稳定 subpath」**。聚焦子路径
+ * `plugin-sdk/channel-pairing` 目前只 re-export `readChannelAllowFromStore` /
+ * `readChannelAllowFromStoreSync`，**没有** `upsertChannelPairingRequest` /
+ * `buildPairingReply` 的等价直接导出（它走 `createChannelPairingController` +
+ * `PluginRuntime` 注入形态）⇒ 迁移需重新设计，跟踪 issue #98。
  *
  * approveCode 例外：`approveChannelPairingCode` 至今未从任何 plugin-sdk
  * 子路径导出（逐版核对 9.1 / 9.2 / 10.5 均无；只存在于内部 pairing-store
@@ -44,7 +52,7 @@ function loadMod(): NonNullable<typeof _mod> {
   return _mod!;
 }
 
-/** 获取 Pairing API（conversation-runtime 为稳定导出，加载失败即抛错） */
+/** 获取 Pairing API（conversation-runtime 为已弃用的 broad barrel，11.12 仍导出；加载失败即抛错） */
 export function getPairingApi(): PairingApi {
   const mod = loadMod();
   return {
