@@ -55,6 +55,7 @@ import { runWithRequestContext } from '../request-context.js';
 import { dispatchToOpenClaw } from '../dispatch/index.js';
 import { resolveGroupConfigFromAccount } from '../config.js';
 import { shortId } from '../utils/redaction.js';
+import { sharedState } from '../utils/shared-state.js';
 import { captureLocalArrivalMs, localArrivalMs } from './arrival-stamp.js';
 import { findPendingMultiQuestionByConversation } from './question-helpers.js';
 import { isGroupBusy, onGroupIdle } from './group-session-busy.js';
@@ -111,14 +112,21 @@ export interface GroupMergeItem {
 
 type Debouncer = ReturnType<typeof createInboundDebouncer<GroupMergeItem>>;
 
-/** accountId → { debouncer, 活跃 key 集, 每 key 的空闲订阅 } */
-const debouncers = new Map<string, { // shared-state:todo(#147-B2-C3)
-  debouncer: Debouncer;
-  keys: Set<string>;
-  unsubscribes: Map<string, () => void>;
-}>();
+/** accountId → { debouncer, 活跃 key 集, 每 key 的空闲订阅 }（进程级共享，issue #147 B2 C3） */
+const debouncers = sharedState(
+  'groupMerge.debouncers',
+  () =>
+    new Map<
+      string,
+      {
+        debouncer: Debouncer;
+        keys: Set<string>;
+        unsubscribes: Map<string, () => void>;
+      }
+    >(),
+);
 /** 在途 flush 的 completion（已 catch，永不 reject）。退出冲刷第二段等待用 */
-const activeCompletions = new Set<Promise<void>>(); // shared-state:todo(#147-B2-C3)
+const activeCompletions = sharedState('groupMerge.activeCompletions', () => new Set<Promise<void>>());
 
 /** 合批 key：账号 + 群（**按群**，不同发言人可同批） */
 function buildGroupMergeKey(item: GroupMergeItem): string {

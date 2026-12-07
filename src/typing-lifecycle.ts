@@ -11,8 +11,10 @@
 
 import type { TypingParams, TypingState } from './types-plugin.js';
 import { checkPassiveReplyQuota, inferQQBotScope } from './features/quota-manager.js';
+import { sharedState } from './utils/shared-state.js';
 
-const activeTypingSessions = new Map<string, TypingState>(); // shared-state:todo(#147-B2-C3)
+/** 活跃 typing 会话（进程级共享：双模块实例同一份，issue #147 B2 C3） */
+const activeTypingSessions = sharedState('typingLifecycle.activeTypingSessions', () => new Map<string, TypingState>());
 
 const TYPING_RENEWAL_MS = 50 * 1000;
 const MAX_RENEWALS = 10;

@@ -10,9 +10,12 @@
  * 任务已完成的会话已取消订阅，notify 自然不产生任何效果。
  */
 
+import { sharedState } from '../utils/shared-state.js';
+
 type Listener = () => void;
 
-const listeners = new Map<string, Set<Listener>>(); // shared-state:todo(#147-B2-C3)
+/** accountId:scope:targetId → 监听器集合（进程级共享，issue #147 B2 C3） */
+const listeners = sharedState('typingRefresh.listeners', () => new Map<string, Set<Listener>>());
 
 function key(accountId: string, scope: string, targetId: string): string {
   return `${accountId}:${scope}:${targetId}`;

@@ -21,12 +21,14 @@
  */
 import type { Middleware } from '@tencent-connect/qqbot-nodejs';
 import { isOutboundEcho } from '../features/outbound-echo-store.js';
+import { sharedState } from '../utils/shared-state.js';
 
 const DEDUP_TTL_MS = 30 * 60 * 1000; // 覆盖 c2c msg_id 30 分钟被动回复有效期
 const DEDUP_MAX = 5000;
 const PAYLOAD_PREVIEW_CHARS = 300;
 
-const dedupSeen = new Map<string, number>(); // dedupKey -> 首次见到的时间 // shared-state:todo(#147-B2-C3)
+// dedupKey -> 首次见到的时间（进程级共享：双模块实例去重不分裂，issue #147 B2 C3）
+const dedupSeen = sharedState('inboundGuard.dedupSeen', () => new Map<string, number>());
 
 function truncateText(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max)}…` : text;
