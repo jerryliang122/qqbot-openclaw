@@ -12,7 +12,7 @@ import { getPackageVersion } from './utils/pkg-version.js';
 
 
 const PLUGIN_VERSION = getPackageVersion();
-let _openclawVersion = 'unknown'; // shared-state:exempt(lazy-cache)
+let _openclawVersion = 'unknown'; // shared-state:todo(#147-B2-C3)
 
 export function setOpenClawVersion(version: string): void {
   if (version) _openclawVersion = version;
