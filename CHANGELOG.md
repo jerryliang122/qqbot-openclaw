@@ -39,6 +39,10 @@
 
 ### 修复
 
+- **群 durable 入站改用链前本地到达戳，并更正平台 `timestamp` 的排序归因**（issue #159）：群聊持久化路径（`src/features/ingress-queue.ts` 的 `enqueueDurableGroupInbound`）此前**没有**把本地到达戳传给 `buildIngressPayload`，载荷回落 `?? Date.now()` 取的是**中间件链末尾**时刻——而附件下载发生在链内（`src/middleware/attachment.ts`，单次 `timeoutMs: 120_000`）⇒ 带大附件的早到消息可能比后到的纯文本消息更晚到链尾、到达序被拖后。现改为与群内存回落 / c2c 防抖**同源共用** `captureLocalArrivalMs(ctx)`（链前 `ctx.receivedAt`），三条路径同一份实现。**排序权威不变**（本地到达戳为主、平台 `timestamp` 仅最后回落）。
+  - ⚠️ **归因更正**：此前代码与文档把「平台 `timestamp` 是**客户端发送时间**、群成员**设备时钟不一致**」当作事实，**QQ Bot 官方文档（c2c / 群事件两页）与 SDK 均无此说明**（文档只写「消息发送时间，RFC3339 格式」，示例精度只到秒，且不保证投递顺序）。现行理由改为两条已核实事实：① 官方**示例**精度只到秒 + 文档不保证投递顺序 ⇒ 同秒多条无法用它定序；② 链尾时刻会被附件下载耗时污染 ⇒ 必须在链前同步捕获。
+  - **删除死回落**：`buildIngressPayload` 的 `receivedAtMs` 由可选改**必填**、删掉 `?? Date.now()`（唯一生产调用方已显式传参，缺省回落无任何生产路径）。该函数**不是**公开 API 面（`index.ts` / `package.json` exports / manifest 均未导出），改签名不构成 breaking change；漏传由 typecheck 拦下。`arrival-stamp.ts` 的排序键三级回落（本地戳 ⇒ 平台 `timestamp` ⇒ 0）保持不变。
+  - 新增守卫 `tests/durable-arrival-capture.test.ts`（9 例：源码级捕获位置 / 禁链尾打戳 / 必填三重反向锁 / 零依赖反向锁含动态 `import(` 形态 / 行为级载荷透传）。**无需改配置。**
 - **准入白名单「空名单」语义全量对齐（不改行为）**（issue #132 选项 B）：`openclaw.plugin.json` 的 `dmPolicy` / `groupPolicy` / `allowFrom` / `groupAllowFrom` 文案、`README.md` / `README.zh.md`、`docs/agents/` 全部对齐到 `src/middleware/access-control.ts` 的真实裁决链。**行为零变化**——`src/**/*.ts` 的判定逻辑一行未动。
   - ⚠️ **修正一处与实现相反的文案**：此前 `dmPolicy` 的 UI help 写「open=开放（**需** `allowFrom=["*"]`）」，而实现里 `open` 分支**无条件放行**、根本不读名单 ⇒ 按旧文案理解会误以为必须配 `*`。现已改为「open=无条件开放（无需配置 allowFrom）」。
   - **空名单 = 不施加限制**：默认模式是 `allowlist`，但 `allowFrom` / `groupAllowFrom` **没有任何条目**（或含 `"*"` / `"qqbot:*"` 变体）时不施加限制 ⇒ **默认安装即开放**（任何人可私聊、所有群可响应）。**想收紧**：显式配**非空**名单——`"pairing"` 也**必须**配非空 `allowFrom`（否则同样 fail-open、**配对码永不发起**），或改用 `"disabled"`。
@@ -46,7 +50,7 @@
   - **群侧语义**：`groupAllowFrom` 匹配的是**群 openid 本身**，不是群内某个成员（与 core 的群 sender 白名单语义错向）。
   - 新增守卫 `tests/empty-allowlist-fail-open.test.ts`（16 例：c2c × 群 × 空名单 / `open` / 名单命中 / 名单外拒绝 + 反向锁）——锁住当前行为，防止被无意改回 fail-closed。**默认行为不变，无需改配置。**
 - **群准入策略 `groupPolicy` 默认值统一为 `allowlist`**（issue #160）：`src/config.ts` 的 `DEFAULT_GROUP_POLICY` 由 `open` 改为 `allowlist`，与 manifest（顶层 + `accounts.<id>` 两处 schema `default`）、`src/middleware/access-policy.ts` 兜底同值。**入站准入行为不变**——该常量只喂互动事件 ack 的 `claw_cfg.group_policy` 遥测字段（`src/gateway/event-handlers.ts`），**不是准入闸门**；改后默认安装上报给 QQ 平台的策略模式由 `open` 变为 `allowlist`，与闸门实际使用的模式一致。`src/middleware/access-control.ts` 群分支兜底同步由 `?? 'open'` 改为 `?? 'allowlist'`（零行为回归：该兜底只在 `ctx.state.policy` 整体缺失时生效，此时名单必为空、按空名单 fail-open 放行，与 `open` 分支同效）。`README.md` / `README.zh.md` 的默认值标注同步更正（此前误标 `open`）。**空名单 fail-open 语义不变**——`groupAllowFrom` 没有任何条目或含 `"*"` 时仍不施加限制（issue #132）。新增守卫 `tests/group-policy-default.test.ts`（含反向锁：`allowlist` + 非空名单未命中必须照常拦截）。**无需改配置。**
-- **c2c 私聊防抖合并改用本地到达戳排序**（issue #156）：QQ 平台 `timestamp` 是**客户端发送时间**，设备时钟不一致 ⇒ 窗口内合并正文的 `[消息 i/N]` 分节顺序可能错乱、被动回复锚点（载体 `messageId`）可能挂到并非最后到达的消息上（与 #144 群路径同款缺陷）。排序权威改为**本地到达时刻**——优先 SDK `ctx.receivedAt`、缺失回落构造时刻、平台 timestamp 仅最后回落；到达戳在构造 item 时**同步捕获**（任何 await 之前），与群路径共用同一实现（新增无环共享模块 `src/features/arrival-stamp.ts`，`group-merge.ts` 保留 `groupMergeArrivalMs` 导出名）。单条 flush、防抖窗口解析、旁路判定、admission/completion 解耦零行为变化；`inbound-debounce` 的合并 INFO 日志按 `shortId()` 脱敏。**无需改配置。**
+- **c2c 私聊防抖合并改用本地到达戳排序**（issue #156）：QQ 平台 `timestamp` 是**客户端发送时间**，设备时钟不一致（⚠️ 该归因已于 issue #159 更正：官方文档与 SDK 均未说明 `timestamp` 取自客户端设备时钟，现行理由见本文件 #159 条目） ⇒ 窗口内合并正文的 `[消息 i/N]` 分节顺序可能错乱、被动回复锚点（载体 `messageId`）可能挂到并非最后到达的消息上（与 #144 群路径同款缺陷）。排序权威改为**本地到达时刻**——优先 SDK `ctx.receivedAt`、缺失回落构造时刻、平台 timestamp 仅最后回落；到达戳在构造 item 时**同步捕获**（任何 await 之前），与群路径共用同一实现（新增无环共享模块 `src/features/arrival-stamp.ts`，`group-merge.ts` 保留 `groupMergeArrivalMs` 导出名）。单条 flush、防抖窗口解析、旁路判定、admission/completion 解耦零行为变化；`inbound-debounce` 的合并 INFO 日志按 `shortId()` 脱敏。**无需改配置。**
 - **账号解析热路径不再同步读盘**（issue #140）：`resolveQQBotAccount` / `resolveDefaultQQBotAccountId` / `inspectQQBotAccount` 全部改为纯内存判定，新增 `tests/hotpath-no-disk-io.test.ts` 锁定「零同步 FS 调用」。
 - **proactive 已知用户记账不再每条消息同步全量写盘**（issue #133）：`recordKnownUser` 只更新内存表并攒增量，落盘改为 5s 去抖（leading-edge，不重排）+ 异步原子写（tmp + rename）；新增条数上限 5000（按 `lastInteractionAt` 淘汰最旧）与 30 天 TTL；修复「在途加载覆盖新记录」的竞态（加载代次守卫）；该文件的 `Recorded user:` 等 INFO 日志改走 `shortId()`（issue #131 的站点）。运维脚本契约（文件路径与 `KnownUser[]` 形状）不变，仅 JSON 改为紧凑格式。
 - **持久化入站队列不再「一次初始化失败即永久降级」**（issue #144）：区分「框架未提供队列 API」（永久不可用）与「本次初始化失败」（瞬时）——后者按指数退避（1s → 3s → 9s …，上限 5 分钟）重试，退避窗口内不探测（不热循环、不刷屏），探测成功即清零并打「已恢复」日志。**内存回落路径的排序与合批窗口来源由另一 PR 修正**（`group-merge.ts`）。
@@ -74,7 +78,7 @@
   - **不受影响**：群合批窗口走另一条链（`resolveInboundDebounceMs(cfg,'qqbot')`），c2c 入站防抖走 `channels.qqbot.inboundDebounce`——两者都不读 `defaults.queue`。
 
 - **内存回落合批与持久化路径对齐：排序改本地到达时刻、合批窗口改用框架旋钮**（issue #144 criteria 3/4）。持久化入站不可用时的**内存回落路径**（`src/features/group-merge.ts`）此前有两处与主路径不一致的隐性缺陷，现已对齐：
-  - **排序权威改为本地到达时刻**（入队构造时捕获，优先取 SDK `ctx.receivedAt`）。此前按平台 `timestamp` 排序——那是**客户端发送时间**，群成员设备时钟不一致就会把批次排错；平台 timestamp 仅作最后回落。
+  - **排序权威改为本地到达时刻**（入队构造时捕获，优先取 SDK `ctx.receivedAt`）。此前按平台 `timestamp` 排序——那是**客户端发送时间**，群成员设备时钟不一致就会把批次排错（⚠️ 该归因已于 issue #159 更正：官方文档与 SDK 均未说明 `timestamp` 取自客户端设备时钟，现行理由见本文件 #159 条目）；平台 timestamp 仅作最后回落。
   - **合批窗口改用框架 `resolveInboundDebounceMs(cfg,'qqbot')`**，插件内硬编码的 `DEFAULT_GROUP_MERGE_WINDOW_MS = 3000` 已删除（根 `AGENTS.md` 红线：不得硬编码、不得新增群专属配置键）。
   - ⚠️ **行为变化**：框架该原语**默认返回 0** ⇒ 未配置 `messages.inbound.*` 的部署，在**降级期间（持久化入站不可用时）不再合批**，改为逐条直发——与持久化路径的既有语义一致。若希望降级期间仍按窗口收集，显式配置 `messages.inbound.byChannel.qqbot.debounceMs`（或 `messages.inbound.debounceMs`），两条路径都会按该旋钮收集。
   - **不受影响**：持久化路径（主路径）的行为一字未变；c2c 私聊防抖零改动。
@@ -215,7 +219,7 @@ v5.0.0 = **修复 ask_user 在 openclaw 2026.11.5 的静默降级**（issue #113
 ### 变更
 
 - **群聊消息「先落盘再派发」**（PR #107）。群消息不再直接进内存合批缓冲，而是先写进框架的持久化入站队列（SQLite），再由 drain 协程认领（claim）→ 组批 → 派发。**崩溃/重启后未派发的群消息不丢**：队列里的行会在恢复后重新认领；**认领失败可重投**（租约到期自动回收 stale claim）。这是本版本最大的语义变化：**群消息的送达不再依赖插件进程存活**。
-- **排序权威改为「本地到达时刻」**。原先按 QQ 平台 `timestamp` 排序——那是**客户端发送时间**，群成员设备时钟不一致 ⇒ 排出来的是错的。现在按插件本地收到消息的时刻（`receivedAtMs`）排序，**与实际到达顺序一致**。
+- **排序权威改为「本地到达时刻」**。原先按 QQ 平台 `timestamp` 排序——那是**客户端发送时间**，群成员设备时钟不一致 ⇒ 排出来的是错的（⚠️ 该归因已于 issue #159 更正：官方文档与 SDK 均未说明 `timestamp` 取自客户端设备时钟，现行理由见本文件 #159 条目）。现在按插件本地收到消息的时刻（`receivedAtMs`）排序，**与实际到达顺序一致**。
 - **忙闲判据改为「durable lane claim」**。原先用 dispatch promise 生命周期判忙闲，但框架把 turn 挂起时 promise 就会 resolve ⇒ 旧口径会提前把 lane 判成空闲、导致合批散架。现在以**队列里的 lane 占用状态**为准（`deferredLaneOccupancy: 'hold'`），claim 租约 5 分钟、adoption stall 5 分钟。
 - **合批 = durable 行 + lane backlog 组批**（可重建）。合批窗口内的消息以持久化行存在，进程崩了重建后仍能组成同样的批次。**合批窗口时长来源改为框架 `resolveInboundDebounceMs(cfg, 'qqbot')`**（默认返回 0 ⇒ 零延迟，用户旋钮直接生效，上限 60s）——不再用插件内硬编码常量。
 - **幂等落持久化**。批次指纹走框架 `createIngressEffectOnce`（跨进程持久化），**崩溃重放不会重复派发同一批次**。已知限制：指纹按「min/max/条数」构造，崩溃点落在「副作用已提交、claim 未结算」之间、且重启间隙有新消息到达时，重组批次的裁剪边界会移动 ⇒ 极端边界下已派发消息可能随新批重复一次（框架侧自承 at-least-once，属已声明的已知限制）。
