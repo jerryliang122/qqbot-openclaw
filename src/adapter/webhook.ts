@@ -28,8 +28,8 @@ interface WebhookTarget {
   clientSecret: string;
   handler: WebhookRequestHandler;
 }
-const sharedTargets = new Map<string, WebhookTarget[]>();
-const _routeUnregisters = new Map<string, () => void>();
+const sharedTargets = new Map<string, WebhookTarget[]>(); // shared-state:todo(#147-B2-C3)
+const _routeUnregisters = new Map<string, () => void>(); // shared-state:todo(#147-B2-C3)
 
 export function createPluginWebhookAdapter(params: {
   account: ResolvedQQBotAccount;
@@ -238,7 +238,7 @@ function resolveWebhookDispatchHoldMs(): number {
 }
 
 /** 会派生入站派发（消息 / 互动）的事件类型——tripwire 判定用 */
-const DISPATCH_PRODUCING_EVENT_TYPES = new Set<string>([
+const DISPATCH_PRODUCING_EVENT_TYPES = new Set<string>([ // shared-state:exempt(constant)
   GatewayEvent.C2C_MESSAGE_CREATE,
   GatewayEvent.AT_MESSAGE_CREATE,
   GatewayEvent.DIRECT_MESSAGE_CREATE,

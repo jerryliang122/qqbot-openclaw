@@ -9,8 +9,8 @@ import { setOpenClawVersion } from "./bot-instance.js";
 import { flushAllRefIndexStores } from "./features/ref-index-store.js";
 import { getOpenclawVersion } from "./utils/pkg-version.js";
 
-let runtime: PluginRuntime | null = null;
-let exitHooksInstalled = false;
+let runtime: PluginRuntime | null = null; // shared-state:exempt(lazy-cache)
+let exitHooksInstalled = false; // shared-state:todo(#147-B2-C3)
 
 export function setQQBotRuntime(next: PluginRuntime) {
   runtime = next;

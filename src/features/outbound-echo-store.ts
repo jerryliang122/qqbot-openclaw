@@ -13,7 +13,7 @@
 const TTL_MS = 30 * 60 * 1000; // 与 msgid-cache 的 c2c TTL 对齐
 const MAX_ENTRIES = 2000;
 
-const seen = new Map<string, number>(); // `${accountId}:${messageId}` -> 记录时间
+const seen = new Map<string, number>(); // `${accountId}:${messageId}` -> 记录时间 // shared-state:todo(#147-B2-C3)
 
 function prune(now: number): void {
   for (const [key, ts] of seen) {

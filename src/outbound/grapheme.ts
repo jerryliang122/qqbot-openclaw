@@ -41,7 +41,7 @@ export type FindGraphemeChunkEnd = (
   allowPartial?: boolean,
 ) => number;
 
-let cachedResolver: FindGraphemeChunkEnd | null | undefined;
+let cachedResolver: FindGraphemeChunkEnd | null | undefined; // shared-state:exempt(lazy-cache)
 
 /**
  * 解析字形簇切点函数
@@ -72,7 +72,7 @@ export function resolveFindGraphemeChunkEnd(): FindGraphemeChunkEnd {
 }
 
 /** 本地字形簇切分器（与官方实现语义一致） */
-let segmenter: Intl.Segmenter | null = null;
+let segmenter: Intl.Segmenter | null = null; // shared-state:exempt(lazy-cache)
 function getSegmenter(): Intl.Segmenter | null {
   if (segmenter) return segmenter;
   if (typeof Intl === 'undefined' || typeof (Intl as { Segmenter?: unknown }).Segmenter !== 'function') {

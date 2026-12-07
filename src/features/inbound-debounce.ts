@@ -152,15 +152,15 @@ export interface C2CInboundDebounceItem {
 type Debouncer = ReturnType<typeof createInboundDebouncer<C2CInboundDebounceItem>>;
 
 /** accountId → { debouncer, 活跃 key 集 }（key 含 senderId 隔离不同用户） */
-const debouncers = new Map<string, { debouncer: Debouncer; keys: Set<string> }>();
+const debouncers = new Map<string, { debouncer: Debouncer; keys: Set<string> }>(); // shared-state:todo(#147-B2-C3)
 /** 每账号只打一次「防抖已接管」INFO（对齐 [queue] 接管留痕惯例） */
-const announced = new Set<string>();
+const announced = new Set<string>(); // shared-state:todo(#147-B2-C3)
 /**
  * 在途 flush 的 completion（已 catch，永不 reject）。退出冲刷第二段等待
  * 用（见 flushAllC2CInboundDebouncers）：pending buffer 冲到「lane 已决策」
  * 只是第一段，turn 本身还要跑完——宽限期内能完成的 turn 应把回复发完。
  */
-const activeCompletions = new Set<Promise<void>>();
+const activeCompletions = new Set<Promise<void>>(); // shared-state:todo(#147-B2-C3)
 
 /** 防抖 key：账号 + 发送者（与 buildKey 回调同一实现，退出冲刷时复用） */
 function buildC2CDebounceKey(item: C2CInboundDebounceItem): string {

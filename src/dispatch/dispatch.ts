@@ -65,7 +65,7 @@ import {
 const FAILURE_FALLBACK_TEXT = 'Something went wrong while processing your request. Please try again.';
 
 /** 每进程只打一次「框架排队已接管线」INFO（排障锚点，确认 collect 真实生效） */
-let frameworkQueueAnnounced = false;
+let frameworkQueueAnnounced = false; // shared-state:todo(#147-B2-C3)
 
 /**
  * room_event 降级告警去重集合（account+group 维度）。
@@ -73,7 +73,7 @@ let frameworkQueueAnnounced = false;
  * 降级是配置级问题（工具面缺 message），每条消息都 WARN 会刷屏——
  * 每个群只报一次，修复配置后重启即恢复。
  */
-const roomEventDegradedGroups = new Set<string>();
+const roomEventDegradedGroups = new Set<string>(); // shared-state:todo(#147-B2-C3)
 
 function warnRoomEventDegraded(
   dlog: PluginLogger | undefined,

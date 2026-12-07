@@ -28,6 +28,7 @@
 import type { InlineKeyboard, KeyboardButton } from '../types.js';
 import { KEYBOARD_PERMISSION_EVERYONE } from '../types.js';
 import type { QuestionDef } from './question-card.js';
+import { sharedState } from '../utils/shared-state.js';
 // 确认卡正文按题展示已选内容时仍要用到这两个原语（再导出不产生本地绑定）
 import { splitOptionLabel, stripRecommendedSuffix } from './question-card.js';
 
@@ -103,7 +104,7 @@ export interface QuestionGatewayRuntime {
   }) => Promise<{ status: string }>;
 }
 
-let questionRuntimePromise: Promise<QuestionGatewayRuntime> | undefined;
+let questionRuntimePromise: Promise<QuestionGatewayRuntime> | undefined; // shared-state:exempt(lazy-cache)
 
 /**
  * question gateway runtime（openclaw/plugin-sdk/question-gateway-runtime，
@@ -443,29 +444,21 @@ interface PendingMultiQuestion {
 
 // ── 待答问题状态桥（issue #147 B2）──
 //
-// 进程级共享（outbound-service.ts 的 gateway 注册表同款教训，issue #15）：
-// 插件在一个进程里可能被加载两次（jiti / 二次加载产生**另一个模块实例**），
-// 模块级 Map 在两个实例里各持一份——实例 A 发出 ask_user 问题卡并登记
-// pending，用户点按钮 / 回文字答案的回调进了实例 B ⇒ 查不到 pending ⇒
-// **用户作答丢失**。pending 是进程级状态，挂到 globalThis（Symbol.for 跨
-// 副本共享）让所有模块实例看到同一份。
-const PENDING_MULTI_QUESTIONS_KEY = Symbol.for('openclaw-qqbot.pendingMultiQuestions');
-const PENDING_BY_CONVERSATION_KEY = Symbol.for('openclaw-qqbot.pendingByConversation');
-
-const globalPendingStore = globalThis as unknown as Record<symbol, unknown>;
-const pendingMultiQuestions: Map<string, PendingMultiQuestion> =
-  (globalPendingStore[PENDING_MULTI_QUESTIONS_KEY] as Map<string, PendingMultiQuestion> | undefined) ??
-  new Map();
-globalPendingStore[PENDING_MULTI_QUESTIONS_KEY] = pendingMultiQuestions;
+// 进程级共享（sharedState，机制统一收口到 src/utils/shared-state.ts；
+// outbound-service.ts 的 gateway 注册表同款教训，issue #15）：插件在一个
+// 进程里可能被加载两次（jiti / 二次加载产生**另一个模块实例**），模块级 Map
+// 在两个实例里各持一份——实例 A 发出 ask_user 问题卡并登记 pending，用户点
+// 按钮 / 回文字答案的回调进了实例 B ⇒ 查不到 pending ⇒ **用户作答丢失**。
+// pending 是进程级状态，所有模块实例必须看到同一份（Symbol key
+// `openclaw-qqbot.pending*` 不变）。
+const pendingMultiQuestions = sharedState<Map<string, PendingMultiQuestion>>('pendingMultiQuestions', () => new Map());
 /**
  * `${accountId}:${scope}:${targetId}` -> questionId，供入站文字答案按会话定位。
  * accountId 必须入键：QQ openid 是 per-account 的（bot A 与 bot B 的同字符串
  * targetId 指向不同用户），不带账号维度会让 A 账号的 pending 误命中 B 账号
  * 同 targetId 的会话（2026-10-14 Sourcery 评审发现，防抖 keyed 旁路受此影响）。
  */
-const pendingByConversation: Map<string, string> =
-  (globalPendingStore[PENDING_BY_CONVERSATION_KEY] as Map<string, string> | undefined) ?? new Map();
-globalPendingStore[PENDING_BY_CONVERSATION_KEY] = pendingByConversation;
+const pendingByConversation = sharedState<Map<string, string>>('pendingByConversation', () => new Map());
 
 function conversationKey(accountId: string, scope: 'c2c' | 'group', targetId: string): string {
   return `${accountId}:${scope}:${targetId}`;
@@ -1143,26 +1136,16 @@ interface PendingSingleQuestion {
 /** gateway 默认问题超时 15min，这里留 10min 余量兜住投递延迟 */
 const DEFAULT_SINGLE_QUESTION_TTL_MS = 25 * 60 * 1000;
 
-// 待答状态桥（issue #147 B2）：与上方多问题 store 同款 globalThis 共享——
+// 待答状态桥（issue #147 B2）：与上方多问题 store 同款 sharedState 共享——
 // 双模块实例下登记与查询落在不同副本 ⇒ 用户作答丢失（原因详见上方注释）。
-const PENDING_SINGLE_QUESTIONS_KEY = Symbol.for('openclaw-qqbot.pendingSingleQuestions');
-const PENDING_SINGLE_BY_CONVERSATION_KEY = Symbol.for('openclaw-qqbot.pendingSingleByConversation');
-
-const globalSinglePendingStore = globalThis as unknown as Record<symbol, unknown>;
-const pendingSingleQuestions: Map<string, PendingSingleQuestion> =
-  (globalSinglePendingStore[PENDING_SINGLE_QUESTIONS_KEY] as Map<string, PendingSingleQuestion> | undefined) ??
-  new Map();
-globalSinglePendingStore[PENDING_SINGLE_QUESTIONS_KEY] = pendingSingleQuestions;
+const pendingSingleQuestions = sharedState<Map<string, PendingSingleQuestion>>('pendingSingleQuestions', () => new Map());
 /**
  * `${accountId}:${scope}:${targetId}` -> questionId（与多问题同款会话键）。
  * accountId 必须入键：QQ openid 是 per-account 的（bot A 与 bot B 的同
  * 字符串 targetId 指向不同用户），不带账号维度会让 A 账号的 pending 误命中
  * B 账号同 targetId 的会话。
  */
-const pendingSingleByConversation: Map<string, string> =
-  (globalSinglePendingStore[PENDING_SINGLE_BY_CONVERSATION_KEY] as Map<string, string> | undefined) ??
-  new Map();
-globalSinglePendingStore[PENDING_SINGLE_BY_CONVERSATION_KEY] = pendingSingleByConversation;
+const pendingSingleByConversation = sharedState<Map<string, string>>('pendingSingleByConversation', () => new Map());
 
 /**
  * 登记一次单问题 ask_user 投递（供 c2c 旁路识别）。

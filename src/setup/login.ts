@@ -29,7 +29,7 @@ interface PendingSession {
   dispose: () => void;
 }
 
-const pendingSessions = new Map<string, PendingSession>();
+const pendingSessions = new Map<string, PendingSession>(); // shared-state:todo(#147-B2-C3)
 
 // ── 启动 QR 登录 ──
 

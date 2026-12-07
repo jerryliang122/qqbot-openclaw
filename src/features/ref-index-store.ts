@@ -22,7 +22,7 @@ import { createPluginLogger, type PluginLogger } from '../utils/plugin-logger.js
 // 惰性初始化：plugin-logger → runtime → 本模块 → plugin-logger 存在循环导入，
 // 顶层直接 createPluginLogger 会在部分求值顺序下踩到未初始化的 tsx helper
 // （__name is not a function，2026-09-09 群聊架构改造触发）。首次使用时再建。
-let _log: PluginLogger | undefined;
+let _log: PluginLogger | undefined; // shared-state:exempt(lazy-cache)
 function log(): PluginLogger {
   return (_log ??= createPluginLogger({ prefix: '[ref-index]' }));
 }
@@ -261,7 +261,7 @@ export class PersistedRefIndexStore implements RefIndexStore {
 
 // ── 默认单例（按 accountId 隔离） ──
 
-const stores = new Map<string, PersistedRefIndexStore>();
+const stores = new Map<string, PersistedRefIndexStore>(); // shared-state:todo(#147-B2-C3)
 
 /**
  * 获取按 accountId 隔离的持久化 RefIndexStore 单例。

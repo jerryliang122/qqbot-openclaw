@@ -10,7 +10,7 @@ const __file = typeof __filename !== 'undefined'
   : fileURLToPath(import.meta.url);
 const req = createRequire(__file);
 
-let health: {
+let health: { // shared-state:exempt(lazy-cache)
   resolveAgentWorkspaceDir: (cfg: any, agentId: string) => string;
   resolveDefaultAgentId: (cfg: any) => string;
 } | undefined;

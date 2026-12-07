@@ -14,7 +14,8 @@
  *    否则后续检查无意义）——实例 A 登记 pending（多题 + 单题），实例 B 的
  *    查询函数必须能查到；实例 B 清理后实例 A 也查不到。
  * 3. 源码级反向锁（剥离注释后断言）：不得再出现这 4 个名字的裸
- *    `new Map` 声明；必须出现对应的 4 个 `Symbol.for(`。
+ *    `new Map` 声明；必须出现对应的 4 个 `sharedState('<key>'` 调用
+ *    （#147 B2 C3 起桥接统一收口到 src/utils/shared-state.ts，Symbol key 不变）。
  *
  * 运行方式: npx tsx tests/question-pending-shared.test.ts
  */
@@ -172,11 +173,14 @@ await test('4 个待答 Map 不得回退为裸模块级 new Map 声明', () => {
   }
 });
 
-await test('4 个 Symbol.for 桥接键必须存在', () => {
-  for (const key of PENDING_KEY_NAMES) {
-    assert.ok(
-      HELPERS_SRC.includes(`Symbol.for('${key}')`),
-      `question-helpers.ts 必须包含 Symbol.for('${key}')`,
+await test('4 个 sharedState 待答状态键必须存在（Symbol key 经 shared-state.ts 挂载）', () => {
+  // #147 B2 C3：桥接统一收口到 src/utils/shared-state.ts——源码里不再直接写
+  // Symbol.for，改为 sharedState('<key>', …)（Symbol key openclaw-qqbot.pending* 不变）。
+  for (const key of ['pendingMultiQuestions', 'pendingByConversation', 'pendingSingleQuestions', 'pendingSingleByConversation'] as const) {
+    assert.match(
+      HELPERS_SRC,
+      new RegExp(`sharedState\\s*(?:<[^()]*>)?\\s*\\(\\s*'${key}'`),
+      `question-helpers.ts 必须包含 sharedState('${key}') 调用`,
     );
   }
 });

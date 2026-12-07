@@ -232,7 +232,7 @@ async function withTimeout<T, V>(promise: Promise<T>, ms: number, timeoutValue: 
 }
 
 /** 每进程只打一次「evidence 已挂载」的可观测性 INFO（运维信号，见叙事「生效前提」） */
-let custodyAttachedNoticeLogged = false;
+let custodyAttachedNoticeLogged = false; // shared-state:todo(#147-B2-C3)
 
 /**
  * 为本轮 turn resolve 出 channelIngress admission evidence。

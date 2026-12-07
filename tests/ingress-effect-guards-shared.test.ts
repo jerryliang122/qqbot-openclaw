@@ -14,7 +14,8 @@
  *    对象必须不同，否则检查无意义），两个实例对同一账号经
  *    `_getEffectGuardForTest`（仅测试观察入口）拿到的是**同一守卫对象**；
  * 3. 源码级反向锁（剥离注释后）：不得再出现裸 `const effectGuards = new Map`；
- *    必须出现 `Symbol.for('openclaw-qqbot.ingressEffectGuards')`。
+ *    必须出现 `sharedState('ingressEffectGuards'` 调用（#147 B2 C3 起桥接
+ *    统一收口到 src/utils/shared-state.ts，Symbol key 不变）。
  *
  * ⚠️ 刻意不放进 `tests/ingress-batch.test.ts`——该文件有已知环境性失败
  * （plugin state DB），会掩盖本文件的信号（与 `tests/group-batch-shared.test.ts`
@@ -126,11 +127,13 @@ await test('不得再出现裸模块级 const effectGuards = new Map', () => {
   assert.doesNotMatch(SRC, BARE_MODULE_LEVEL_MAP_RE, '幂等守卫注册表不得是裸模块级 Map（双加载即分裂）');
 });
 
-await test('必须挂 Symbol.for(\'openclaw-qqbot.ingressEffectGuards\')（globalThis 桥）', () => {
+await test('必须经 sharedState(\'ingressEffectGuards\') 挂进程级共享（globalThis 桥）', () => {
+  // #147 B2 C3：桥接统一收口到 src/utils/shared-state.ts——源码里不再直接写
+  // Symbol.for，改为 sharedState('ingressEffectGuards', …)（Symbol key 不变）。
   assert.match(
     SRC,
-    /Symbol\.for\(\s*['"]openclaw-qqbot\.ingressEffectGuards['"]\s*\)/,
-    '守卫注册表必须挂 globalThis（Symbol.for 跨副本共享，与 outbound-service.ts 的 gateway 注册表同款）',
+    /sharedState\s*(?:<[^()]*>)?\s*\(\s*'ingressEffectGuards'/,
+    '守卫注册表必须经 sharedState 挂进程级共享（globalThis 跨副本，Symbol key openclaw-qqbot.ingressEffectGuards 不变）',
   );
 });
 

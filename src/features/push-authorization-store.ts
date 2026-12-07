@@ -41,7 +41,7 @@ export interface PushAuthorizeFacts {
 
 const MAX_TRACKED_PEERS = 1000;
 
-const store = new Map<string, PushAuthorizeFacts>();
+const store = new Map<string, PushAuthorizeFacts>(); // shared-state:todo(#147-B2-C3)
 
 function storeKey(accountId: string, peerOpenid: string): string {
   return `${accountId}:${peerOpenid}`;

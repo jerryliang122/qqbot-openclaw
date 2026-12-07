@@ -112,13 +112,13 @@ export interface GroupMergeItem {
 type Debouncer = ReturnType<typeof createInboundDebouncer<GroupMergeItem>>;
 
 /** accountId → { debouncer, 活跃 key 集, 每 key 的空闲订阅 } */
-const debouncers = new Map<string, {
+const debouncers = new Map<string, { // shared-state:todo(#147-B2-C3)
   debouncer: Debouncer;
   keys: Set<string>;
   unsubscribes: Map<string, () => void>;
 }>();
 /** 在途 flush 的 completion（已 catch，永不 reject）。退出冲刷第二段等待用 */
-const activeCompletions = new Set<Promise<void>>();
+const activeCompletions = new Set<Promise<void>>(); // shared-state:todo(#147-B2-C3)
 
 /** 合批 key：账号 + 群（**按群**，不同发言人可同批） */
 function buildGroupMergeKey(item: GroupMergeItem): string {

@@ -304,7 +304,7 @@ function createQQBotApprovalCapability(): ChannelApprovalCapability {
   });
 }
 
-let cachedCapability: ChannelApprovalCapability | undefined;
+let cachedCapability: ChannelApprovalCapability | undefined; // shared-state:exempt(lazy-cache)
 
 export function getQQBotApprovalCapability(): ChannelApprovalCapability {
   cachedCapability ??= createQQBotApprovalCapability();

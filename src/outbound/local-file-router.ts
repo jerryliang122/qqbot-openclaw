@@ -73,7 +73,7 @@ export function getFileSize(filePath: string): number {
 
 // ── 扩展名 → MediaKind 映射 ──
 
-const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.svg', '.ico']);
+const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.svg', '.ico']); // shared-state:exempt(constant)
 /**
  * 语音扩展名——**只保留 QQ 平台明确支持的格式**
  *
@@ -84,8 +84,8 @@ const IMAGE_EXTS = new Set(['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.
  * 我们却按语音（file_type=3）上传，平台会把它降级成文件卡片（且拿不到我们设的文件名）。
  * 与其依赖平台的隐式降级，不如直接按文件投递：结果一致、行为可预期。
  */
-const VOICE_EXTS = new Set(['.silk', '.mp3', '.wav', '.ogg']);
-const VIDEO_EXTS = new Set(['.mp4', '.avi', '.mov', '.mkv', '.webm', '.flv', '.wmv']);
+const VOICE_EXTS = new Set(['.silk', '.mp3', '.wav', '.ogg']); // shared-state:exempt(constant)
+const VIDEO_EXTS = new Set(['.mp4', '.avi', '.mov', '.mkv', '.webm', '.flv', '.wmv']); // shared-state:exempt(constant)
 
 /**
  * 根据文件扩展名推断 MediaKind

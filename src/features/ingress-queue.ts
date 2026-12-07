@@ -123,7 +123,7 @@ export interface IngressAccountHandle {
 }
 
 /** accountId → 句柄 */
-const handles = new Map<string, IngressAccountHandle>();
+const handles = new Map<string, IngressAccountHandle>(); // shared-state:todo(#147-B2-C3)
 
 /**
  * **永久**不可用（框架未提供队列 API）——重试无意义，进程期内不再探测。
@@ -131,7 +131,7 @@ const handles = new Map<string, IngressAccountHandle>();
  * ⚠️ 与「本次初始化失败」严格区分（issue #144）：后者可能只是瞬时的
  * （SQLite busy / 文件锁 / 临时 IO 错误），**不得**永久拉黑。
  */
-const permanentlyUnavailableAccounts = new Set<string>();
+const permanentlyUnavailableAccounts = new Set<string>(); // shared-state:todo(#147-B2-C3)
 
 /** 瞬时初始化失败的退避状态（accountId → 连续失败次数 + 下次可重试时刻） */
 interface InitRetryState {
@@ -141,7 +141,7 @@ interface InitRetryState {
   nextAttemptAt: number;
 }
 
-const initRetryStates = new Map<string, InitRetryState>();
+const initRetryStates = new Map<string, InitRetryState>(); // shared-state:todo(#147-B2-C3)
 
 /** 退避基数（毫秒）——首次重试的等待 */
 const INIT_RETRY_BASE_MS = 1_000;
@@ -188,7 +188,7 @@ export interface IngressDispatchHandlers {
   resolveNonRetryableFailure?: (err: unknown) => { reason: string; message: string } | null;
 }
 
-let handlers: IngressDispatchHandlers | null = null;
+let handlers: IngressDispatchHandlers | null = null; // shared-state:todo(#147-B2-C3)
 
 /** 注册派发回调（由 ingress-batcher 在初始化时调用） */
 export function setIngressDispatchHandlers(next: IngressDispatchHandlers): void {

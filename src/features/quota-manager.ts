@@ -32,7 +32,7 @@
 
 import type { QuotaState, QuotaCheckParams } from '../types-plugin.js';
 
-const quotaCache = new Map<string, QuotaState>();
+const quotaCache = new Map<string, QuotaState>(); // shared-state:todo(#147-B2-C3)
 const MAX_CACHE_SIZE = 10000;
 
 const QUOTA_LIMITS = {
@@ -53,7 +53,7 @@ const QUOTA_LIMITS = {
  * 命中 ⇒ 该 msg_id 本轮**不再能走被动回复**：网关剔除死锚点并置 dead 标记，
  * 后续发送一律转主动；typing 侧据此本轮停发（不降级主动形态）。
  */
-export const ANCHOR_DEAD_CODES: ReadonlySet<number> = new Set([40034005, 40034128]);
+export const ANCHOR_DEAD_CODES: ReadonlySet<number> = new Set([40034005, 40034128]); // shared-state:exempt(constant)
 
 /**
  * 错误对象是否携带「锚点已死」业务码。

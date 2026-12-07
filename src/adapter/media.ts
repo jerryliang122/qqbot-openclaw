@@ -6,7 +6,7 @@
 import { createRequire } from 'node:module';
 import * as path from 'node:path';
 
-let _req: NodeRequire | undefined;
+let _req: NodeRequire | undefined; // shared-state:exempt(lazy-cache)
 
 /**
  * 惰性 require 工厂。
