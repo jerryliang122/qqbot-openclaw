@@ -1,5 +1,6 @@
 /**
- * 裸模块级状态守卫（issue #147 B2 C3）
+ * 裸模块级状态守卫（issue #147 B2 C3 引入；#147-B2-C3 迁移全部完成后收紧——
+ * todo 白名单已移除该 id，再引入该标记必红）
  *
  * 插件可能在一个进程里被加载两次（jiti / 二次加载产生**另一个模块实例**），
  * 文件顶层的 `Map` / `Set` / 可变 `let` 在两个实例里各持一份、互相看不见。
@@ -9,25 +10,33 @@
  * `sharedState`（src/utils/shared-state.ts）把状态挂到
  * `globalThis[Symbol.for('openclaw-qqbot.<key>')]`——所有模块实例同一份。
  *
- * 本文件锁定（issue #147 B2 C3 验收标准）：
+ * 本文件锁定：
  * 1. 全量标记：`src/` 全部 `.ts`（排除 `*.d.ts`）每个列 0 的顶层
  *    `const|let|var … new Map|Set|WeakMap|WeakSet` 与可变 `let|var` 声明，
  *    其**原始声明行**必须带 `// shared-state:todo(<id>)` 或
  *    `// shared-state:exempt(<reason>)` 行尾标记（迁移完成的
  *    `sharedState(...)` 调用形态不要求标记）；
- * 2. 双白名单：`shared-state:todo(` 的编号只允许 ALLOWED_TODO_IDS、
- *    `shared-state:exempt(` 的理由只允许 ALLOWED_EXEMPT_REASONS（后续收紧
- *    时只改测试顶部这两处数组）；
+ * 2. 双白名单：`shared-state:todo(` 的编号只允许 ALLOWED_TODO_IDS
+ *    （`#147-B2-C3` 已全部迁移并移出白名单——再引入必红；后续收紧
+ *    只改测试顶部这两处数组）、`shared-state:exempt(` 的理由只允许
+ *    ALLOWED_EXEMPT_REASONS；
  * 3. 单一实现家：`Symbol.for('openclaw-qqbot…')` 与
  *    `globalThis as unknown as Record<symbol` 在 `src/` 内只允许出现在
  *    `src/utils/shared-state.ts`（其余模块一律走 `sharedState`）；
  * 4. 工具行为：同 key 同对象、`init` 只调一次、不同 key 不同对象；
  *    `?instance=2` 双模块实例仍拿到同一对象（先断言确是不同 namespace）；
  * 5. 扫描器自检（反向锁）：合成源码验证——未标记裸 `new Map` 必红、
- *    `exempt`/`todo` 标记必绿、函数体内缩进的 `new Map` 不误报、
- *    非白名单编号必红、`sharedState(...)` 迁移形态不误报；
- * 6. 既有键稳定：6 处已迁桥的 `sharedState('<key>'` 调用必须存在
- *    （**剥注释后**扫描——注释里提及 key 不算数，防止迁移时 key 被改掉）。
+ *    白名单内 `exempt`/`todo` 标记必绿、函数体内缩进的 `new Map` 不误报、
+ *    非白名单编号（含已移除的 `#147-B2-C3`）必红、`sharedState(...)`
+ *    迁移形态不误报；
+ * 6. 调用扫描器（collectSharedStateKeys，取代旧单行正则）：能识别泛型含
+ *    圆括号（如 `sharedState<Map<string, () => void>>`）与多行调用形态；
+ *    import / 注释提及 / 非字符串首参 / 函数定义不产出 key；
+ * 7. 既有键稳定 + 登记反向锁：REQUIRED_SHARED_KEYS 登记的全部
+ *    `sharedState('<key>')` 调用必须在其声明文件存在（**剥注释后**扫描——
+ *    注释里提及 key 不算数，防止迁移时 key 被改掉）；`src/` 源码里出现的
+ *    每个 `sharedState(...)` 调用 key 都必须在清单内（新增 key 必须登记，
+ *    改 key / 挪文件都红）。
  *
  * 运行方式: npx tsx tests/shared-module-state.test.ts
  */
@@ -62,7 +71,7 @@ async function test(name: string, fn: () => Promise<void> | void) {
 
 // ── 规则 2：todo 编号白名单（收紧时只改这一处）──────────
 
-const ALLOWED_TODO_IDS = ['#147-B2-C3', '#172'] as const;
+const ALLOWED_TODO_IDS = ['#172'] as const;
 
 /** exempt 理由白名单（#173 评审 S1）：`exempt(<reason>)` 的 reason 必须取约定关键词 */
 const ALLOWED_EXEMPT_REASONS = ['constant', 'lazy-cache', 'test-hook', 'read-only-cache'] as const;
@@ -299,7 +308,7 @@ await test('带 exempt / todo 标记的声明必绿', () => {
     'exempt 标记应放行',
   );
   assert.equal(
-    scanSource('synthetic.ts', 'const okB = new Set<string>(); // shared-state:todo(#147-B2-C3)\n').length,
+    scanSource('synthetic.ts', 'const okB = new Set<string>(); // shared-state:todo(#172)\n').length,
     0,
     '白名单内 todo 标记应放行',
   );
@@ -307,6 +316,17 @@ await test('带 exempt / todo 标记的声明必绿', () => {
     scanSource('synthetic.ts', 'let okC = 0; // shared-state:exempt(test-hook)\n').length,
     0,
     'let + exempt 标记应放行',
+  );
+});
+
+await test('todo(#147-B2-C3) 收紧后必红（#147 B2 C3 已全部迁移，白名单已移除该 id）', () => {
+  const v = scanSource(
+    'synthetic.ts',
+    'const bare = new Map<string, number>(); // shared-state:todo(#147-B2-C3)\n',
+  );
+  assert.ok(
+    v.some((x) => x.reason.includes('不在 todo 白名单')),
+    'todo(#147-B2-C3) 已从白名单移除，必须报违规',
   );
 });
 
@@ -363,31 +383,245 @@ await test('exempt 理由白名单：空 reason / 未知 reason 必红、合法 
   );
 });
 
-// ── 6. 既有键稳定 ────────────────────────────────────────
+// ── 6. 调用扫描器自检（取代旧单行正则）──────────────────
 
-group('既有键稳定：6 处已迁桥的 sharedState key 不得改动');
+/**
+ * 在源码文本里找出全部 `sharedState(...)` 调用并读出首个字符串字面量实参（即 key）。
+ * 取代旧的单行正则 `sharedStateCallRe`——它匹配不了泛型里含圆括号的形态
+ * （如 `sharedState<Map<string, () => void>>('key', …)`，src/adapter/webhook.ts 即此形态）。
+ * 识别规则：
+ * 1. 命中 `sharedState` 标识符；
+ * 2. 紧跟 `<` 时按尖括号深度配平跳过泛型段（`=>` 的 `>` 不计深度、
+ *    字符串字面量整体跳过），再跳过空白找调用的 `(`（调用允许多行）；
+ * 3. `(` 后首个实参必须是 `'…'` 单引号字符串字面量——即 key；
+ *    否则（非调用 / 非字符串首参）不产出。
+ */
+function collectSharedStateKeys(code: string): string[] {
+  const keys: string[] = [];
+  for (const m of code.matchAll(/\bsharedState\b/g)) {
+    let i = (m.index ?? 0) + m[0].length;
+    const skipSpace = () => {
+      while (i < code.length && /\s/.test(code[i] ?? '')) i++;
+    };
+    skipSpace();
+    if (code[i] === '<') {
+      let depth = 0;
+      while (i < code.length) {
+        const ch = code[i] ?? '';
+        if (ch === '\'' || ch === '"' || ch === '`') {
+          // 泛型内的字符串字面量（如 Record<'a', …>）整体跳过
+          const quote = ch;
+          i++;
+          while (i < code.length && code[i] !== quote) {
+            if (code[i] === '\\') i++;
+            i++;
+          }
+          i++;
+          continue;
+        }
+        if (ch === '=' && code[i + 1] === '>') {
+          i += 2; // 箭头函数 `=>` 的 `>` 不计尖括号深度
+          continue;
+        }
+        if (ch === '<') depth++;
+        if (ch === '>') {
+          depth--;
+          if (depth === 0) {
+            i++;
+            break;
+          }
+        }
+        i++;
+      }
+      skipSpace();
+    }
+    if (code[i] !== '(') continue;
+    i++;
+    skipSpace();
+    if (code[i] !== '\'') continue;
+    i++;
+    let key = '';
+    while (i < code.length && code[i] !== '\'') {
+      if (code[i] === '\\') {
+        i++;
+        key += code[i] ?? '';
+        i++;
+        continue;
+      }
+      key += code[i] ?? '';
+      i++;
+    }
+    if (code[i] !== '\'') continue; // 字符串未闭合
+    keys.push(key);
+  }
+  return keys;
+}
 
+group('调用扫描器自检：含圆括号泛型 / 多行调用形态必须识别');
+
+await test('含 () => void 泛型的调用形态被识别（旧单行正则的盲区）', () => {
+  const synthetic = [
+    'const routeUnregisters = sharedState<Map<string, () => void>>(',
+    "  'webhook.routeUnregisters',",
+    '  () => new Map<string, () => void>(),',
+    ');',
+    '',
+  ].join('\n');
+  assert.deepEqual(collectSharedStateKeys(synthetic), ['webhook.routeUnregisters']);
+  // 前提自检：旧单行正则（泛型段不含圆括号）对该形态命不中——这正是要修的盲区
+  const legacyRe = /sharedState\s*(?:<[^()]*>)?\s*\(\s*'webhook.routeUnregisters'/;
+  assert.ok(!legacyRe.test(synthetic), '旧正则应命不中含圆括号泛型的形态（盲区前提）');
+});
+
+await test('多行无泛型 / 单行带泛型 / 单行无泛型 / 数组泛型形态被识别', () => {
+  assert.deepEqual(
+    collectSharedStateKeys("const debouncers = sharedState(\n  'groupMerge.debouncers',\n  () => new Map(),\n);\n"),
+    ['groupMerge.debouncers'],
+    '多行无泛型形态必须被识别',
+  );
+  assert.deepEqual(
+    collectSharedStateKeys(
+      "const pending = sharedState<Map<string, PendingMultiQuestion>>('pendingMultiQuestions', () => new Map());\n",
+    ),
+    ['pendingMultiQuestions'],
+    '单行带泛型形态必须被识别',
+  );
+  assert.deepEqual(
+    collectSharedStateKeys("const gateways = sharedState('gateways', () => new Map());\n"),
+    ['gateways'],
+    '单行无泛型形态必须被识别',
+  );
+  assert.deepEqual(
+    collectSharedStateKeys(
+      "const targets = sharedState<Map<string, WebhookTarget[]>>(\n  'webhook.sharedTargets',\n  () => new Map(),\n);\n",
+    ),
+    ['webhook.sharedTargets'],
+    '多行带数组泛型形态必须被识别',
+  );
+});
+
+await test('import 语句 / 非字符串首参 / 函数定义形态不产出 key', () => {
+  assert.deepEqual(collectSharedStateKeys("import { sharedState } from '../utils/shared-state.js';\n"), []);
+  assert.deepEqual(collectSharedStateKeys('const v = sharedState(getKey(), () => ({}));\n'), []);
+  assert.deepEqual(
+    collectSharedStateKeys('export function sharedState<T>(key: string, init: () => T): T {\n  return init();\n}\n'),
+    [],
+    'shared-state.ts 本体的函数定义不是调用，不产出 key',
+  );
+});
+
+// ── 7. 既有键稳定 + 登记反向锁 ──────────────────────────
+
+group('既有键稳定 + 登记反向锁：sharedState key 全量登记（REQUIRED_SHARED_KEYS）');
+
+/**
+ * 全部 sharedState key 的登记清单（按文件分组）。
+ * - `src/` 源码里新增 `sharedState(...)` 调用必须在此登记（下方对账反向锁，否则必红）；
+ * - 改 key = 换一份新状态（双加载修复失效）、挪文件破坏按文件锁定，都必红。
+ */
 const REQUIRED_SHARED_KEYS: Array<[string, string]> = [
-  ['src/outbound/outbound-service.ts', 'gateways'],
+  // src/adapter
+  ['src/adapter/webhook.ts', 'webhook.sharedTargets'],
+  ['src/adapter/webhook.ts', 'webhook.routeUnregisters'],
+  // src/ 根
+  ['src/bot-instance.ts', 'botInstance.openclawVersion'],
+  ['src/runtime.ts', 'runtime'],
+  ['src/runtime.ts', 'runtime.flags'],
+  ['src/typing-lifecycle.ts', 'typingLifecycle.activeTypingSessions'],
+  // src/dispatch
+  ['src/dispatch/dispatch.ts', 'dispatch.flags'],
+  ['src/dispatch/dispatch.ts', 'dispatch.roomEventDegradedGroups'],
+  ['src/dispatch/ingress-evidence.ts', 'ingressEvidence.flags'],
+  // src/features
+  ['src/features/access-notice.ts', 'accessNotice.lastSentAt'],
+  ['src/features/access-notice.ts', 'accessNotice.dailyCounters'],
+  ['src/features/access-notice.ts', 'accessNotice.tokenSeq'],
+  ['src/features/group-merge.ts', 'groupMerge.debouncers'],
+  ['src/features/group-merge.ts', 'groupMerge.activeCompletions'],
+  ['src/features/group-mode-store.ts', 'groupModeStore.store'],
+  ['src/features/group-session-busy.ts', 'groupSessionBusy.inflight'],
+  ['src/features/group-session-busy.ts', 'groupSessionBusy.idleListeners'],
+  ['src/features/history-store.ts', 'historyStore'],
+  ['src/features/inbound-debounce.ts', 'inboundDebounce.debouncers'],
+  ['src/features/inbound-debounce.ts', 'inboundDebounce.announced'],
+  ['src/features/inbound-debounce.ts', 'inboundDebounce.activeCompletions'],
   ['src/features/ingress-batcher.ts', 'ingressEffectGuards'],
+  ['src/features/ingress-queue.ts', 'ingressQueue.handles'],
+  ['src/features/ingress-queue.ts', 'ingressQueue.permanentlyUnavailableAccounts'],
+  ['src/features/ingress-queue.ts', 'ingressQueue.initRetryStates'],
+  ['src/features/ingress-queue.ts', 'ingressQueue.handlers'],
+  ['src/features/msgid-cache.ts', 'msgidCache.cache'],
+  ['src/features/outbound-echo-store.ts', 'outboundEchoStore.seen'],
+  ['src/features/proactive-budget.ts', 'proactiveBudget.counters'],
+  ['src/features/push-authorization-store.ts', 'pushAuthorizationStore.store'],
   ['src/features/question-helpers.ts', 'pendingMultiQuestions'],
   ['src/features/question-helpers.ts', 'pendingByConversation'],
   ['src/features/question-helpers.ts', 'pendingSingleQuestions'],
   ['src/features/question-helpers.ts', 'pendingSingleByConversation'],
+  ['src/features/quota-manager.ts', 'quotaManager.quotaCache'],
+  ['src/features/ref-index-store.ts', 'refIndexStore.stores'],
+  ['src/features/typing-refresh.ts', 'typingRefresh.listeners'],
+  ['src/features/webhook-dispatch-tracker.ts', 'webhookDispatchTracker.nextDispatchId'],
+  ['src/features/webhook-dispatch-tracker.ts', 'webhookDispatchTracker.byAccount'],
+  ['src/features/webhook-dispatch-tracker.ts', 'webhookDispatchTracker.currentDispatchScope'],
+  // src/middleware
+  ['src/middleware/attachment.ts', 'attachment.flags'],
+  ['src/middleware/inbound-guard.ts', 'inboundGuard.dedupSeen'],
+  // src/outbound
+  ['src/outbound/outbound-service.ts', 'gateways'],
+  ['src/outbound/outbound-service.ts', 'outboundService.gatewayFallbackLogged'],
+  // src/setup
+  ['src/setup/login.ts', 'login.pendingSessions'],
 ];
 
-/** 匹配 `sharedState('key'` 与 `sharedState<T…>('key'` 两种调用形态（泛型参数内不含圆括号） */
-function sharedStateCallRe(key: string): RegExp {
-  return new RegExp(`sharedState\\s*(?:<[^()]*>)?\\s*\\(\\s*'${key}'`);
-}
-
-await test('6 个既有 Symbol key 的 sharedState 调用逐一存在（剥注释后扫描，#173 评审 N1）', () => {
+await test('REQUIRED_SHARED_KEYS 全部条目在其声明文件逐一命中（剥注释后扫描，#173 评审 N1）', () => {
   const missing: string[] = [];
   for (const [rel, key] of REQUIRED_SHARED_KEYS) {
-    const code = stripComments(readFileSync(join(ROOT, rel), 'utf8'));
-    if (!sharedStateCallRe(key).test(code)) missing.push(`${rel} 缺少 sharedState('${key}') 调用`);
+    const keys = collectSharedStateKeys(stripComments(readFileSync(join(ROOT, rel), 'utf8')));
+    if (!keys.includes(key)) missing.push(`${rel} 缺少 sharedState('${key}') 调用`);
   }
-  assert.equal(missing.length, 0, `既有共享键被改动（改 key = 换新状态，双加载修复失效）：\n${missing.join('\n')}`);
+  assert.equal(
+    missing.length,
+    0,
+    `登记的共享 key 失配（改 key = 换新状态、双加载修复失效；挪文件同样破坏锁定）：\n${missing.map((s) => `  - ${s}`).join('\n')}`,
+  );
+});
+
+await test('反向锁：源码里全部 sharedState 调用 key 都已登记（多出来 / 缺失分别列出）', () => {
+  // shared-state.ts 本体是函数定义（`sharedState<T>(key: string, …)`），不是调用——排除
+  const srcEntries = new Map<string, number>(); // `${rel}\u0000${key}` → 源码出现次数
+  for (const file of collectSrcFiles()) {
+    if (file === SHARED_STATE_HOME) continue;
+    const rel = file.slice(ROOT.length + 1);
+    for (const key of collectSharedStateKeys(stripComments(readFileSync(file, 'utf8')))) {
+      const k = `${rel}\u0000${key}`;
+      srcEntries.set(k, (srcEntries.get(k) ?? 0) + 1);
+    }
+  }
+  const declaredEntries = new Map<string, number>(); // `${rel}\u0000${key}` → 登记条数
+  for (const [rel, key] of REQUIRED_SHARED_KEYS) {
+    const k = `${rel}\u0000${key}`;
+    declaredEntries.set(k, (declaredEntries.get(k) ?? 0) + 1);
+  }
+  const extra: string[] = [];
+  for (const [k, n] of srcEntries) {
+    if (!declaredEntries.has(k)) {
+      const sep = k.indexOf('\u0000');
+      extra.push(`${k.slice(0, sep)} 里的 sharedState('${k.slice(sep + 1)}')（源码 ${n} 处）未登记进 REQUIRED_SHARED_KEYS`);
+    }
+  }
+  const missing: string[] = [];
+  for (const [k, n] of declaredEntries) {
+    if (!srcEntries.has(k)) {
+      const sep = k.indexOf('\u0000');
+      missing.push(`${k.slice(0, sep)} 缺少 sharedState('${k.slice(sep + 1)}') 调用（清单登记 ${n} 条）`);
+    }
+  }
+  assert.equal(
+    extra.length + missing.length,
+    0,
+    `sharedState key 对账失败（新增 key 必须登记、改 key / 挪文件必红）：\n多出来的（源码有、清单无）：\n${extra.map((s) => `  - ${s}`).join('\n') || '  （无）'}\n缺失的（清单有、源码无）：\n${missing.map((s) => `  - ${s}`).join('\n') || '  （无）'}`,
+  );
 });
 
 await test('反向锁：注释含正确 key、代码含错误 key ⇒ 剥注释后必红', () => {
@@ -397,11 +631,11 @@ await test('反向锁：注释含正确 key、代码含错误 key ⇒ 剥注释�
     '',
   ].join('\n');
   assert.ok(
-    sharedStateCallRe('gateways').test(synthetic),
+    collectSharedStateKeys(synthetic).includes('gateways'),
     '前提自检：不剥注释的旧写法在该源码上会假绿（这正是要修的盲区）',
   );
   assert.ok(
-    !sharedStateCallRe('gateways').test(stripComments(synthetic)),
+    !collectSharedStateKeys(stripComments(synthetic)).includes('gateways'),
     '剥注释后必须命不中错误 key ⇒ key 稳定断言必红',
   );
 });

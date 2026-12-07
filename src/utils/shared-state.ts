@@ -33,9 +33,13 @@
  *
  * - 同一 key 返回同一个对象（跨模块实例亦然）；
  * - `init` 只在该 key 尚无共享值时执行一次；
- * - key 命名用短横线小写描述（如 `'gateways'` / `'pendingMultiQuestions'`），
- *   实际 Symbol key 为 `openclaw-qqbot.<key>`，**改 key 等于换一份新状态**，
- *   既有 key 受 tests/shared-module-state.test.ts 锁定。
+ * - key 命名：新 key 用 `<module>.<name>` 小驼峰（如
+ *   `'webhookDispatchTracker.nextDispatchId'`）；既有扁平 key（`'gateways'` /
+ *   `'runtime'` / `'historyStore'` / `'ingressEffectGuards'` /
+ *   `'pendingMultiQuestions'` 等）保留不改。实际 Symbol key 为
+ *   `openclaw-qqbot.<key>`，**改 key 等于换一份新状态**——全部 key 由
+ *   tests/shared-module-state.test.ts 的 REQUIRED_SHARED_KEYS 锁定
+ *   （改 key / 新增未登记都必红）。
  */
 export function sharedState<T>(key: string, init: () => T): T {
   const symbol = Symbol.for(`openclaw-qqbot.${key}`);
