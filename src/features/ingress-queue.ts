@@ -297,7 +297,7 @@ export function getIngressAccount(
     // 能力缺失 ⇒ **永久**不可用（重试无意义），只打一次 WARN
     permanentlyUnavailableAccounts.add(accountId);
     log?.warn(
-      '[ingress] 持久化入站不可用（openclaw 未提供 openChannelIngressQueue/openChannelIngressDrain）——永久回落内存合批路径',
+      '[ingress] 持久化入站永久不可用（openclaw 未提供 openChannelIngressQueue/openChannelIngressDrain）——群消息将直发交框架会话队列（无跨发言人合批）',
     );
     return null;
   }
@@ -338,7 +338,7 @@ export function getIngressAccount(
       permanentlyUnavailableAccounts.add(accountId);
       initRetryStates.delete(accountId);
       log?.warn(
-        '[ingress] 持久化入站不可用（openclaw unavailable stub，非 proxy runtime）——永久回落内存合批路径',
+        '[ingress] 持久化入站永久不可用（openclaw unavailable stub，非 proxy runtime）——群消息将直发交框架会话队列（无跨发言人合批）',
       );
       return null;
     }
@@ -352,7 +352,7 @@ export function getIngressAccount(
     );
     initRetryStates.set(accountId, { failures, nextAttemptAt: Date.now() + delay });
     log?.warn(
-      `[ingress] 持久化入站初始化失败（可重试，${delay}ms 后重试，本次回落内存合批路径）：${err instanceof Error ? err.message : String(err)}`,
+      `[ingress] 持久化入站初始化失败（可重试，${delay}ms 后重试，期间群消息直发交框架会话队列）：${err instanceof Error ? err.message : String(err)}`,
     );
     return null;
   }
@@ -433,7 +433,7 @@ export function getIngressAccount(
 
   log?.info(`[ingress] 持久化入站已就绪 account=${accountId}`);
   if (recovered) {
-    // 恢复信号：此前初始化失败过（已回落内存合批），此刻重新探测成功
+    // 恢复信号：此前初始化失败过（期间消息直发交框架队列），此刻重新探测成功
     log?.info(`[ingress] 持久化入站已恢复（此前初始化失败，已回到持久化路径）account=${accountId}`);
   }
   return handle;
