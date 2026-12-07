@@ -92,7 +92,7 @@ const shouldSteer = !M && ye && !l && resolvedQueue.mode === 'steer';
 
 ⚠️ **「独立 turn」不是「逐条消息一一对应」，有三条限定**：
 
-1. **abort 类命令不排队**：只有**非 abort 类**的消息/命令会排队等独立 turn。`/stop` 等控制命令是**旁路项**（`isBypassGroupItem`，`src/features/group-merge.ts`）⇒ 不参与合批、**不排队**，走框架 dispatch 层的 fast-abort **立即**处理（历史实测：忙碌会话下 `/stop` 秒级中止活动 turn）。所以「群里任务跑着发消息没反应」不适用于 `/stop`。
+1. **abort 类命令不排队**：只有**非 abort 类**的消息/命令会排队等独立 turn。`/stop` 等控制命令是**旁路项**（`isBypassGroupItem`，`src/features/group-inbound-shared.ts`——历史上在 group-merge.ts，该路径已按 #153 删除）⇒ 不参与合批、**不排队**，走框架 dispatch 层的 fast-abort **立即**处理（历史实测：忙碌会话下 `/stop` 秒级中止活动 turn）。所以「群里任务跑着发消息没反应」不适用于 `/stop`。
 2. **插件侧被合批的多条消息共享同一个 turn**：合批是**插件侧**行为（`src/features/ingress-batcher.ts` 的 `dispatchClaimedGroupEvent` 一次 `dispatchToOpenClaw` 派发整批）⇒ 同批的多条消息在 core 侧是**一个** turn，不是多个独立 turn。详见 [`durable-group-ingress.md`](durable-group-ingress.md)。
 3. **core 队列有上限，溢出会被摘要**：11.12 默认 `cap:20` + `drop:'summarize'` ⇒ 同一会话排队超过 20 条时，**最旧的条目被摘要汇总**（每个被摘要的条目保留自己的发送者与会话上下文），不是逐条独立处理 ⇒ 「每条消息都有独立回应」这个保证在队列溢出时不成立。
 | **Q3** 插件层持久化队列的**到达序**是否仍成立（第二条是否被塞进第一轮）？ | **成立**——第二条不会被塞进第一轮 | 插件层：lane 按群不按人 + 排序权威 = 本地到达时刻 `receivedAtMs` + lane 串行（守卫 `tests/ingress-queue.test.ts`、`tests/ingress-batch.test.ts`）；core 层：即便第二条已 dispatch，mode=`collect` + exclusive admission ⇒ core 不与上一轮合并成同一 turn |

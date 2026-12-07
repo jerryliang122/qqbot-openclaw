@@ -35,7 +35,7 @@
 
 | 功能 | 说明 |
 |------|------|
-| 🔄 **群消息排队** | 群空闲时即时进入框架；agent 忙时到达的群消息（含不同发言人）在插件侧攒成一批，turn 结束后一次性发出——正在处理的任务绝不被打断 |
+| 🔄 **群消息排队** | 群空闲时即时进入框架；agent 忙时到达的群消息（含不同发言人）在插件侧持久化队列攒成一批合并投递——正在处理的任务绝不被打断 |
 | 👁️ **房间事件（可选）** | 全量模式群里，bot 像普通群成员一样读到每条消息；未 @ 的消息作为被动房间事件（只读，AI 想发言走主动 `message` 工具） |
 | 🔔 **三种唤醒方式** | @提及、称呼唤醒（`mentionPatterns`，如「沈处」）、引用 bot 消息，均触发正常回复 |
 | 📤 **被动优先出站** | 所有发送优先走被动回复（msg_id）以节省每天约 1000 条主动消息预算；配额感知降级，绝不硬失败 |
@@ -446,11 +446,11 @@ openclaw message send --channel "qqbot" \
 | `unmentionedInbound` | `"user_request" \| "room_event"` | `"user_request"` | `room_event`：像普通群成员一样读到所有消息，未 @ 的作为被动房间事件（详见下文；需群主开启全量推送模式）。也可在 `agents.entries.<id>.groupChat.unmentionedInbound`（按 agent）或 `messages.groupChat.unmentionedInbound`（全局）声明 |
 | `roomEventRequireMessageTool` | `boolean` | `true` | room_event 下是否强制要求 `message` 工具可用。`true`（默认）：工具确定不可用时该群**自动降级为 `user_request`**（恢复正常回复权）并打一条 WARN；`false`：不降级，保持严格静默语义（由用户自行保证工具面） |
 | `tools` | `object` | — | 群级工具白名单（`allow` / `alsoAllow` / `deny`），显式声明时原样透传给框架，优先级高于 `toolPolicy`。⚠️ room_event 群若在此排除 `message`，该群将失去唯一发声通道（插件会自动降级并告警） |
-| `coalesce` | `object` | `{enabled: true, strategy: "plugin", maxBatchSize: 10, maxHoldMs: 300000}` | 群消息排队与合批配置（详见下文「群消息排队与合批」）。`enabled=false`→排队但不合并（followup） |
+| `coalesce` | `object` | `{enabled: true, strategy: "plugin", maxBatchSize: 10}` | 群消息排队与合批配置（详见下文「群消息排队与合批」）。`enabled=false`→排队但不合并（followup） |
 
 #### 群消息排队与合批（插件侧）
 
-群消息的排队与合并由**插件自己**完成：当某个群的 agent 正在工作时，到达的消息会攒进一个批次，**turn 结束后一次性**作为一个 turn 发给框架。
+群消息的排队与合并由**插件自己**完成（持久化入站队列）：当某个群的 agent 正在工作时，到达的消息会按群攒成一批、合并为一个 turn 交给框架；合批窗口时长取框架 `messages.inbound.byChannel.qqbot.debounceMs` 旋钮（默认 0 = 领到队首行即刻派发）。
 
 > **为什么不用框架的 collect 队列**：框架 followup 队列的 collect 模式按 `senderId` 分组，且分组时遇到第一个 key 不同的消息就断开 ⇒ **同一群里不同发言人发的消息永远合并不了**。而「群里几个人同时问、bot 忙完一次性回」恰恰是群聊最常见的诉求。插件侧合批按**群**为键，因此可以跨发言人合并。
 
@@ -459,7 +459,6 @@ openclaw message send --channel "qqbot" \
 | `enabled` | `boolean` | `true` | `false` → 只排队不合并（followup），不打断正在处理的 turn |
 | `strategy` | `"plugin"` \| `"framework"` | `"plugin"` | `plugin`=插件侧合批（可跨发言人）；`framework`=交回框架 collect 队列（仅同发言人的连续消息可合并） |
 | `maxBatchSize` | `integer` | `10` | 单批最多合并多少条群消息。超出时丢弃**较早**的消息，并在合并正文里留一行丢弃说明（模型不会静默缺内容） |
-| `maxHoldMs` | `integer` | `300000` | 单批最长持有时长（毫秒）。兜底用：turn 永久挂起时批次会滞留内存且随进程重启丢失。`0`=永不强制冲刷 |
 
 回落链与其他群配置项一致：群级 `coalesce` > 账号级 `groupCoalesce` > 默认值。
 

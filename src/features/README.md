@@ -24,13 +24,13 @@
 
 | 文件 | 作用 |
 |---|---|
-| `group-merge.ts` | 内存合批回落路径——**已不再被调用**（#153 决策：持久化不可用改为直发交框架队列，代码与 `maxHoldMs` 键随 PR-B 删除）；`isBypassGroupItem` 等共享件仍被 durable 路径使用 |
-| `group-batch-shared.ts` | 群合批的容量裁剪与唤醒判定——durable（`ingress-batcher.ts`）/ 内存回落（`group-merge.ts`）两条路径**同一份实现**（无环共享模块；canonical 口径 = durable 快照侧：正文体量取平台原始正文、mention 状态读载荷快照） |
-| `arrival-stamp.ts` | 本地到达戳（捕获 + 排序键）——群 durable / 群内存回落 / c2c 防抖**三条路径**的排序权威**单一事实源**（无环共享模块，不 import 任何 ingress 模块） |
+| `group-inbound-shared.ts` | 群入站共享判定与容量常量（`isBypassGroupItem` / `buildIngressParticipants` / 批次上限常量）——durable 路径（`ingress-payload.ts` / `ingress-batcher.ts`）的**唯一事实源**（无环模块；历史上曾与内存合批路径共用，该路径已按 #153 删除） |
+| `group-batch-shared.ts` | 群合批的容量裁剪与唤醒判定——durable（`ingress-batcher.ts`）的单一实现（无环共享模块；canonical 口径 = durable 快照侧：正文体量取平台原始正文、mention 状态读载荷快照） |
+| `arrival-stamp.ts` | 本地到达戳（捕获 + 排序键）——群 durable 与 c2c 防抖**两条路径**的排序权威**单一事实源**（无环共享模块，不 import 任何 ingress 模块；内存合批曾是第三个消费方，已按 #153 删除） |
 | `ingress-payload.ts` | 持久化入站载荷（schema v1）：活上下文 → 纯数据快照 / 反向重建 ctx·msg / `receivedAtMs` 排序键 |
 | `ingress-queue.ts` | 持久化入站队列：per-account queue+drain 单例、lane 键、两态入队入口（`handled`/`not_applicable`——不进 durable 路径与持久化不可用统一直发交框架队列，#153）、退出冲刷 |
 | `ingress-batcher.ts` | 持久化入站组批：lane backlog 组批、容量裁剪、批次指纹、`createIngressEffectOnce` 幂等、派发 |
-| `group-session-busy.ts` | 群 turn 忙碌信号（`markGroupTurnStarted` / `onGroupIdle`） |
+| `group-session-busy.ts` | 群 turn 忙碌信号（`markGroupTurnStarted` / `markGroupTurnFinished`）——**只写不读**（消费方 group-merge.ts 已按 #153 删除；dispatch 仍照常打点，清理见 #178） |
 | `group-mode-store.ts` | `recordGroupEvent` / `getGroupModeFacts`——群三模式推断 |
 | `room-event.ts` | room_event 策略结论：`resolveGroupRoomEventPolicy` 的那一份 |
 | `inbound-debounce.ts` | c2c 防抖（`resolveC2CInboundDebounceMs` / `mergeAssembledBodies`） |
@@ -64,7 +64,7 @@
 ## 相关红线
 
 - **出站锚点模型 / 反应式配额**（根级）→ 根 [`AGENTS.md`](../../AGENTS.md) §「出站锚点与配额」
-- **群合批必须在载体 ctx.state 写 `ingressParticipants`**（到达序去重、载体 sender 末位；`group-merge.ts` / `ingress-batcher.ts` 两个组批路径同构，单成员批不写）——那是 channelIngress 多参与者证据的唯一来源 → [`docs/agents/ingress-custody.md`](../../docs/agents/ingress-custody.md) §「插件实现」
+- **群合批必须在载体 ctx.state 写 `ingressParticipants`**（到达序去重、载体 sender 末位；唯一写入侧是 `ingress-batcher.ts`，实现在 `group-inbound-shared.ts`，单成员批不写）——那是 channelIngress 多参与者证据的唯一来源 → [`docs/agents/ingress-custody.md`](../../docs/agents/ingress-custody.md) §「插件实现」
 - **多题问答进行中的入站文本本地暂存、不转发框架** → [`docs/agents/interaction.md`](../../docs/agents/interaction.md) §「多题问答进行中」
 - **`customInlineButtonHint` 必须与 `messageToolHints` 成对存在**（按钮指导自供，core 省略通用 callback 示例）→ [`docs/agents/interaction.md`](../../docs/agents/interaction.md) §「`agentPrompt.customInlineButtonHint`」
 - **`readDisplayMentions` 是读取期展示投影，不是入站清洗**——不改路由 / 授权 / 模型文本，不产生提及通知；与 `src/utils/mention.ts` 的 `stripMentions` 职责不同、**不要合并** → [`docs/agents/interaction.md`](../../docs/agents/interaction.md) §「`mentions.readDisplayMentions`」
@@ -84,15 +84,15 @@
 - **可见回复模式按 turn 判定、且按会话类型隔离**——群/频道读 `messages.groupChat.visibleReplies`，非群只读 `messages.visibleReplies`。**群级 `message` 工具守卫的 allow 缺失/为空 + alsoAllow 非空 = 不限制**（core `unionAllow` 会合成 `["*", ...]` 隐式全放行，按排他白名单判会误降级）。确定不可用时该群降级回 user_request + 每群一条 WARN。
 - **agent profile 不是阻塞项**——core 在 `message_tool_only` / `room_event` turn 会把 `message` 强制并入 profile 允许集。
 - **群工具策略红线**：`resolveToolPolicy` 返回 `{allow: []}` = 什么都不允许（连 message 工具都被过滤）→ room_event 群彻底沉默。框架回调的 groupId 派生自 session key（**小写**），QQ openid 配置键原生**大写**——`lookupGroupEntry` 必须大小写不敏感查找，否则 adapter 路径永远落默认值。
-- **群消息合并在插件侧做**——框架 collect 合批对「同群不同人」无效（分组键含 `senderId`，遇第一个不同 key 就 break）。**当前实现是持久化入站队列**（`ingress-queue.ts` + `ingress-batcher.ts`）；内存合批回落路径已按 #153 移除（持久化不可用改为直发交框架队列，`group-merge.ts` 代码随 PR-B 删）。合并内容不能直接拼 N 条 agentBody（history 块会重复 N 份），历史必须取**批前基线**（最早成员的快照）。
-- **排序权威 = 本地到达时刻 `receivedAtMs`，不是平台 timestamp**——平台 timestamp 是 RFC3339、官方示例精度只到秒且不保证投递顺序 ⇒ 同秒多条无法用它定序；且附件下载在中间件链内（单次 `timeoutMs: 120_000`），链尾时刻被下载耗时污染（旧实现的真缺陷：群路径 #144、c2c 防抖路径 #156、durable 路径漏传戳 #159）。**三条路径同一份实现**（群 durable、群内存回落、c2c 防抖——无环共享模块 `arrival-stamp.ts`，禁止各写一份）；到达戳必须在构造 item / 构建载荷时**同步捕获**（任何 await 之前），否则并发入队按「恢复顺序」打戳。
-- **两条合批路径的容量裁剪与唤醒判定共用同一份实现**（无环共享模块 `group-batch-shared.ts`，durable / 内存回落各自只留适配映射）——canonical 口径 = durable 快照侧：正文体量取**平台原始正文**（`msg.content` / 载荷 `rawContent`，**不是**清洗后正文），mention 状态读**载荷快照**口径；唤醒布尔管线与 `resolveWakeDecision` 的逐输入一致性由 `tests/group-batch-shared.test.ts` 的全组合矩阵锁定。禁止在任一路径内另写裁剪循环、体量公式或唤醒判定。
+- **群消息合并在插件侧做**——框架 collect 合批对「同群不同人」无效（分组键含 `senderId`，遇第一个不同 key 就 break）。**当前实现是持久化入站队列**（`ingress-queue.ts` + `ingress-batcher.ts`）；内存合批回落路径已按 #153 PR-B 移除（持久化不可用改为直发交框架队列，`group-merge.ts` 代码与 `coalesce.maxHoldMs` 键已删）。合并内容不能直接拼 N 条 agentBody（history 块会重复 N 份），历史必须取**批前基线**（最早成员的快照）。
+- **排序权威 = 本地到达时刻 `receivedAtMs`，不是平台 timestamp**——平台 timestamp 是 RFC3339、官方示例精度只到秒且不保证投递顺序 ⇒ 同秒多条无法用它定序；且附件下载在中间件链内（单次 `timeoutMs: 120_000`），链尾时刻被下载耗时污染（旧实现的真缺陷：群路径 #144、c2c 防抖路径 #156、durable 路径漏传戳 #159）。**两条路径同一份实现**（群 durable、c2c 防抖——无环共享模块 `arrival-stamp.ts`，禁止各写一份；群内存合批曾是第三个消费方，已按 #153 删除）；到达戳必须在构造 item / 构建载荷时**同步捕获**（任何 await 之前），否则并发入队按「恢复顺序」打戳。
+- **容量裁剪与唤醒判定的实现只有一家**（无环共享模块 `group-batch-shared.ts`，durable 快照侧是唯一消费者与 canonical 口径——历史上曾与内存合批路径共用、各自只留适配映射，该路径已按 #153 删除）：正文体量取**平台原始正文**（`msg.content` / 载荷 `rawContent`，**不是**清洗后正文），mention 状态读**载荷快照**口径；唤醒布尔管线与 `resolveWakeDecision` 的逐输入一致性由 `tests/group-batch-shared.test.ts` 的全组合矩阵锁定。禁止在任一路径内另写裁剪循环、体量公式或唤醒判定。
 - **合批窗口时长来源 = 框架 `resolveInboundDebounceMs(cfg,'qqbot')`**（用户拍板 D-c）——**默认返回 0** ⇒ 领到队首行即刻派发（零延迟）；用户配了 `messages.inbound.byChannel.qqbot.debounceMs` 才进入窗口收集。**不得改回插件内硬编码常量**（会让该旋钮对群聊再次失效），**不得新增群专属配置键**。
 - **忙闲判据 = durable lane claim，不是 dispatch promise 生命周期**——框架把 turn **defer**（仅入队）时 promise 就 resolve ⇒ 旧 busy 口径提前归零 ⇒ 合批散架。
 - **drain 钩子抛错必须隔离**——框架 `await turnAdoptionLifecycle?.onAdopted()`，钩子抛错会冒泡成 turn 失败。
-- **旁路判定必须入队时冻结**（`payload.bypass`）——合批发生在 claim 之后，那时读不到活状态（pending question store 是进程内的、附件是活对象）；口径共用 `group-merge.ts` 的 `isBypassGroupItem`，**禁止另写一份**。
+- **旁路判定必须入队时冻结**（`payload.bypass`）——合批发生在 claim 之后，那时读不到活状态（pending question store 是进程内的、附件是活对象）；口径唯一实现在 `group-inbound-shared.ts` 的 `isBypassGroupItem`（历史上曾与内存合批路径共用，该路径已按 #153 删除），**禁止另写一份**。
 - **批次指纹的命名空间跨版本必须稳定**——`qqbot-group-batch` 改了等于放过一次重复回复。
-- **单条批次必须走「不合并」特判**（`kept.length === 1 && dropped === 0`）——否则正文多出 `[消息 1/1]` 分节头、webBody 的 from 从发送者变成群 openid（内存路径 `group-merge.ts` 有同条件特判，durable 路径必须对齐）。
+- **单条批次必须走「不合并」特判**（`kept.length === 1 && dropped === 0`）——否则正文多出 `[消息 1/1]` 分节头、webBody 的 from 从发送者变成群 openid（初代内存路径有同条件特判，已随 #153 删除；durable 语义保持）。
 - **日志里的群标识一律走 `shortId()`**（唯一事实源 `src/utils/redaction.ts`）——core 的 drain 内部日志还会内嵌 lane key（含群 openid）⇒ `onLog` 桥接处必须过 `redactIngressLog()`。
 - **群历史模式 `historyMode`**：默认 `clear`（回复后整清）；`rolling`——bot 出站也记入 historyBuffer，回复后裁剪到最后一条 bot 发言之后。
 

@@ -40,7 +40,7 @@ sessions_spawn（带 requester）
 | `src/dispatch/ctx-builder.ts` | 把 `channelIngress` 与 `message.inboundEventKind` 透传进 `buildInboundContext` 入参 |
 | `src/dispatch/dispatch.ts` | 编排：只**启动** evidence promise（不 await）→ 群 busy 标记 → try 内 await + `buildCtxPayload` |
 
-**写入侧**（跨发言人合批的参与者清单）：`src/features/group-merge.ts` 的 `buildMergedCarrier` 与 `src/features/ingress-batcher.ts` 的多成员分支在**载体 ctx.state** 写 `ingressParticipants`（`buildIngressParticipants`：到达序去重、载体 sender 强制末位）；单成员批不写，dispatch 侧缺省回退 `[envelope.senderId]`。
+**写入侧**（跨发言人合批的参与者清单）：`src/features/ingress-batcher.ts` 的多成员分支在**载体 ctx.state** 写 `ingressParticipants`（实现在 `src/features/group-inbound-shared.ts` 的 `buildIngressParticipants`：到达序去重、载体 sender 强制末位；历史第二写入侧——group-merge.ts 的 `buildMergedCarrier`——已随内存合批路径按 #153 删除）；单成员批不写，dispatch 侧缺省回退 `[envelope.senderId]`。
 
 ### 红线：群 busy 不变量（评审 #4 的教训）
 
