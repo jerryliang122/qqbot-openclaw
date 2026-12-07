@@ -83,6 +83,10 @@
   - ⚠️ **行为变化**：框架该原语**默认返回 0** ⇒ 未配置 `messages.inbound.*` 的部署，在**降级期间（持久化入站不可用时）不再合批**，改为逐条直发——与持久化路径的既有语义一致。若希望降级期间仍按窗口收集，显式配置 `messages.inbound.byChannel.qqbot.debounceMs`（或 `messages.inbound.debounceMs`），两条路径都会按该旋钮收集。
   - **不受影响**：持久化路径（主路径）的行为一字未变；c2c 私聊防抖零改动。
 
+- **群合批的「容量裁剪 + 唤醒判定」两条路径收敛到同一份实现**（issue #147 B1）：持久化路径（`src/features/ingress-batcher.ts`）与内存回落路径（`src/features/group-merge.ts`）此前**各写了一份**裁剪循环、正文体量公式与唤醒布尔管线——**逐输入等价，但两份拷贝会漂移**。现抽成零依赖共享模块 `src/features/group-batch-shared.ts`，两条路径只留适配映射（canonical 口径 = durable 快照侧：正文体量取**平台原始正文**、mention 状态读**载荷快照**）。
+  - **零行为变化**：两份原实现本就逐输入等价（已逐行核对 + 双向变异验证），任何消息的「被裁 / 不被裁」「唤醒 / 不唤醒」结果不变。**无需改配置。**
+  - 新增守卫 `tests/group-batch-shared.test.ts`：实现唯一家 / 旧拷贝不得回潮 / 适配器必须委托共享实现 / 共享模块零依赖（含相对 import、`require(`、动态 `import(` 三形态反向锁）/ 两条路径裁剪与唤醒逐条等价（含「清洗后正文 ≠ 原始正文」陷阱消息）/ 唤醒全组合矩阵 ≡ `resolveWakeDecision`。内存侧等价性用例**直接调用生产适配器**（`groupMergeItemBodySize` / `groupMergeItemIsExplicitlyWoken`，为此加 `export`，实现未动）——入参映射改坏必须当场变红。
+
 ---
 
 ## [7.0.0] - 2026-11-29
