@@ -24,7 +24,7 @@ import {
   listKnownUsers, 
   getKnownUsersStats,
   broadcastMessage,
-} from "../src/proactive.js";
+} from "../src/features/proactive.js";
 import type { ResolvedQQBotAccount } from "../src/types.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -228,18 +228,32 @@ QQBot 主动消息 CLI 工具
       }
     } catch {}
     
+    // Ctrl-C 接到 AbortController：广播循环在当前条完成后立即停止
+    // （issue #147 B4）。第二次 Ctrl-C 走默认终止。
+    const controller = new AbortController();
+    const onSigint = () => controller.abort();
+    process.once("SIGINT", onSigint);
+
     console.log(`\n开始广播消息...\n`);
     const result = await broadcastMessage(args.text as string, cfg as any, {
       type,
       accountId,
       limit,
+      signal: controller.signal,
     });
-    
+    process.removeListener("SIGINT", onSigint);
+
     console.log(`\n广播完成:`);
     console.log(`  发送总数: ${result.total}`);
     console.log(`  成功: ${result.success}`);
     console.log(`  失败: ${result.failed}`);
-    
+
+    if (result.aborted) {
+      const attempted = result.success + result.failed;
+      console.log(`\n已发送 ${attempted} / 共 ${result.total}，被中断（剩余 ${result.skipped} 条未发送）`);
+      process.exit(130);
+    }
+
     if (result.failed > 0) {
       console.log(`\n失败详情:`);
       for (const r of result.results) {

@@ -26,7 +26,7 @@ import {
   getKnownUsersStats,
   getKnownUser,
   broadcastMessage,
-} from "../src/proactive.js";
+} from "../src/features/proactive.js";
 import type { ResolvedQQBotAccount } from "../src/types.js";
 
 // 默认端口
@@ -239,20 +239,26 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
     // POST /broadcast - 广播消息
     if (pathname === "/broadcast" && method === "POST") {
       const body = await parseBody(req);
-      const { text, type = "c2c", accountId, limit } = body as {
+      const { text, type = "c2c", accountId, limit, maxDurationMs } = body as {
         text?: string;
         type?: "c2c" | "group";
         accountId?: string;
         limit?: number;
+        maxDurationMs?: number;
       };
-      
+
       if (!text) {
         sendJson(res, 400, { error: "Missing required field: text" });
         return;
       }
-      
+
+      // 可选透传总时长预算（毫秒）；非法值一律忽略，走库内默认（600_000）
+      const budget = typeof maxDurationMs === "number" && Number.isFinite(maxDurationMs) && maxDurationMs > 0
+        ? { maxDurationMs }
+        : {};
+
       const cfg = loadConfig();
-      const result = await broadcastMessage(text, cfg as any, { type, accountId, limit });
+      const result = await broadcastMessage(text, cfg as any, { type, accountId, limit, ...budget });
       sendJson(res, 200, result);
       return;
     }
@@ -300,6 +306,7 @@ async function handleRequest(req: http.IncomingMessage, res: http.ServerResponse
               type: "消息类型: c2c | group (默认 c2c)",
               accountId: "账户 ID",
               limit: "限制发送数量",
+              maxDurationMs: "总时长预算毫秒 (可选，默认 600000；超时截断并返回 aborted/abortedReason/skipped)",
             },
           },
         },

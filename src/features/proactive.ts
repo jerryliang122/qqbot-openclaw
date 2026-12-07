@@ -594,67 +594,181 @@ export async function sendProactive(
   }
 }
 
+// ============ 广播 ============
+
+/** 广播节流的抖动区间下界（毫秒）：固定 500ms 改为 [400, 600) 均匀抖动（issue #147 B4） */
+const BROADCAST_JITTER_MIN_MS = 400;
+/** 广播节流的抖动区间跨度（毫秒）：delay = MIN + random() * SPREAD */
+const BROADCAST_JITTER_SPREAD_MS = 200;
+/** 广播总时长预算默认值（毫秒，10 分钟）：超过即停止，返回值标 `abortedReason: 'budget'` */
+const BROADCAST_MAX_DURATION_MS = 600_000;
+
+/**
+ * 广播消息选项（issue #147 B4）：除 `type` / `accountId` / `limit` 外全部是
+ * 新增可选参数，缺省时行为 = 旧版（固定节奏逐条串行发送）。
+ */
+export interface BroadcastMessageOptions {
+  /** 过滤用户类型 */
+  type?: "c2c" | "group";
+  /** 过滤账户 */
+  accountId?: string;
+  /** 限制数量 */
+  limit?: number;
+  /**
+   * 中止信号：每条发送**之前**与等待期间都会检查。中止后立即停止并返回
+   * 已有的部分结果（不抛错；正在飞的那一条让它发完再停）。
+   */
+  signal?: AbortSignal;
+  /** 抖动随机源（默认 `Math.random`）；返回值应落在 [0, 1)，注入 0/1 可测抖动边界 */
+  random?: () => number;
+  /** 可注入等待（默认真实定时器，可被 `signal` 中断）；测试注入假 sleep 以免真实耗时 */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  /** 总时长预算（毫秒），默认 600_000；每条发送前检查已耗时，超过即停止 */
+  maxDurationMs?: number;
+}
+
+/**
+ * 广播结果统计
+ *
+ * `total / success / failed / results` 口径与旧版一致（`total` = 选中的
+ * 收件人数）；`aborted` / `abortedReason` / `skipped` 为新增字段（向后兼容）。
+ */
+export interface BroadcastMessageResult {
+  /** 选中的收件人数（含未尝试的） */
+  total: number;
+  /** 发送成功条数 */
+  success: number;
+  /** 发送失败条数 */
+  failed: number;
+  /** 逐条结果（只含已尝试的目标） */
+  results: Array<{ to: string; result: ProactiveSendResult }>;
+  /** 是否被中断（信号中止或预算耗尽） */
+  aborted: boolean;
+  /** 中断原因：`signal` = AbortSignal 触发；`budget` = 总时长预算耗尽 */
+  abortedReason?: "signal" | "budget";
+  /** 未尝试发送的条数（`total - results.length`） */
+  skipped: number;
+}
+
+/**
+ * 默认等待实现：真实定时器，等待期间可被 `signal` 中断（提前 resolve，
+ * 由发送循环的下一次前置检查接管停止）。
+ */
+function defaultBroadcastSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+    const done = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    };
+    const onAbort = () => done();
+    const timer = setTimeout(done, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 /**
  * 发送消息给所有已知用户
  *
+ * 逐条串行发送，条间等待 400–600ms 均匀抖动（替代旧固定 500ms，降低撞
+ * 平台频控的概率）。两个停止条件：`options.signal` 中止、总耗时超过
+ * `options.maxDurationMs`（默认 10 分钟）。停止时返回已有部分结果并标出
+ * `aborted` / `abortedReason` / `skipped`，绝不静默截断。
+ *
  * @param text - 消息内容
  * @param cfg - OpenClaw 配置
- * @param options - 过滤选项
+ * @param options - 过滤与中断 / 抖动 / 预算选项
  * @returns 发送结果统计
  */
 export async function broadcastMessage(
   text: string,
   cfg: OpenClawConfig,
-  options?: {
-    type?: "c2c" | "group";
-    accountId?: string;
-    limit?: number;
-  }
-): Promise<{
-  total: number;
-  success: number;
-  failed: number;
-  results: Array<{ to: string; result: ProactiveSendResult }>;
-}> {
+  options?: BroadcastMessageOptions
+): Promise<BroadcastMessageResult> {
   const users = listKnownUsers({
     type: options?.type,
     accountId: options?.accountId,
     limit: options?.limit,
     sortByLastInteraction: true,
   });
-  
+
   // 过滤掉频道用户（不支持主动发送）
   const validUsers = users.filter(u => u.type === "c2c" || u.type === "group");
-  
+
   const results: Array<{ to: string; result: ProactiveSendResult }> = [];
   let success = 0;
   let failed = 0;
-  
+  let attempts = 0;
+  let aborted = false;
+  let abortedReason: BroadcastMessageResult["abortedReason"];
+
+  const maxDurationMs = options?.maxDurationMs ?? BROADCAST_MAX_DURATION_MS;
+  const random = options?.random ?? Math.random;
+  const sleep = options?.sleep ?? defaultBroadcastSleep;
+  const startedAt = Date.now();
+
+  // 开始前已中止 ⇒ 零发送（空名单 + 预中止也要如实标出 aborted）
+  if (options?.signal?.aborted) {
+    return {
+      total: validUsers.length,
+      success: 0,
+      failed: 0,
+      results,
+      aborted: true,
+      abortedReason: "signal",
+      skipped: validUsers.length,
+    };
+  }
+
   for (const user of validUsers) {
+    // 每条发送前检查：先看中止信号，再看总时长预算
+    if (options?.signal?.aborted) {
+      aborted = true;
+      abortedReason = "signal";
+      break;
+    }
+    if (Date.now() - startedAt >= maxDurationMs) {
+      aborted = true;
+      abortedReason = "budget";
+      break;
+    }
+
     const result = await sendProactive({
       to: user.openid,
       text,
       type: user.type as "c2c" | "group",
       accountId: user.accountId,
     }, cfg);
-    
+
     results.push({ to: user.openid, result });
-    
+    attempts++;
+
     if (result.success) {
       success++;
     } else {
       failed++;
     }
-    
-    // 添加延迟，避免频率限制
-    await new Promise(resolve => setTimeout(resolve, 500));
+
+    // 最后一条之后不再等待（行为变化：旧实现会白等一次固定间隔）
+    if (attempts >= validUsers.length) break;
+
+    // 添加抖动延迟，避免频率限制；等待期间可被 signal 中断
+    const delay = BROADCAST_JITTER_MIN_MS + random() * BROADCAST_JITTER_SPREAD_MS;
+    await sleep(delay, options?.signal);
   }
-  
+
   return {
     total: validUsers.length,
     success,
     failed,
     results,
+    aborted,
+    abortedReason,
+    skipped: validUsers.length - attempts,
   };
 }
 
