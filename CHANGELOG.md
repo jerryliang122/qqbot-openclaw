@@ -35,7 +35,17 @@
 - **移除配置键 `channels.qqbot.urlDirectUpload`（含 `accounts.<id>.urlDirectUpload`）**（issue #141）：该键此前在配置面被完整声明（TS 类型 + manifest schema 三处 + Control UI 提示），UI 帮助文案还承诺「失败自动回退为下载后 Base64 上传」——但插件侧**从未实现**（`src/` 内除类型声明外零引用；`src/outbound/media-send.ts` 只在**调用方本来就给** base64 / data URL 时才走 base64，**没有**「公网 URL 失败 → 下载后转 Base64 上传」这条回退路径）。用户按 manifest / UI 配置该键**完全无效**，是一句假承诺。
   - **升级指引（必须执行）**：升级前从 `openclaw.json` **删除** `urlDirectUpload` 键——顶层 `channels.qqbot.urlDirectUpload` 与 `channels.qqbot.accounts.<id>.urlDirectUpload` **两处都要删**。该键此前从未生效，删除后**运行行为不变**（公网 URL 仍按原路径交给 SDK 直传）；但**残留该键会被框架拒收**：框架把插件 manifest 的 `channelConfigs.<id>.schema` 登记为该通道的校验 schema 并强制校验未知键（钉版 2026.11.12 实测）——`openclaw config validate` 报 `channels.qqbot: invalid config for plugin qqbot: must not have additional properties: "urlDirectUpload"`，网关启动路径 `loadConfig` 直接抛 `InvalidConfigError` ⇒ **网关起不来**。
   - **配置面同步**：`src/types.ts` 与 `openclaw.plugin.json` 的三处（顶层 schema / `accounts.<id>` schema / `uiHints`）已全部移除。
-- **新增通用守卫：manifest 声明的每个配置键必须在插件实现内有对应读取**（`tests/manifest-config-schema.test.ts`）：键集合取 manifest schema **递归全量**（顶层 + `accounts.<id>` + `groups.<id>` + 各嵌套块），扫描面为 `src/**` 实现文件 + 仓库根 `*.ts`（排除 `*.d.ts`），判定前按语法边界剥离注释 / 字符串 / 正则字面量与 `interface`·`type` **声明体**（模板字面量 `${}` 插值保留）——因此「键只躲在类型声明里」会被判为**未实现**，正是 #141 的形态。豁免清单显式且被锁死（当前仅 `defaultAccount` 与 `mediaMaxMb`：都是框架侧消费、插件零读取，证据路径见测试内注释）。
+- **新增通用守卫：manifest 声明的每个配置键必须在插件实现内有对应读取**（`tests/manifest-config-schema.test.ts`）：键集合取 manifest schema **递归全量**（顶层 + `accounts.<id>` + `groups.<id>` + 各嵌套块），扫描面为 `src/**` 实现文件 + 仓库根 `*.ts`（排除 `.d.ts`），判定前按语法边界剥离注释 / 字符串 / 正则字面量与 `interface`·`type` **声明体**（模板字面量 `${}` 插值保留）——因此「键只躲在类型声明里」会被判为**未实现**，正是 #141 的形态。豁免清单显式且被锁死（当前仅 `defaultAccount` 与 `mediaMaxMb`：都是框架侧消费、插件零读取，证据路径见测试内注释）。
+
+### ⚠️ 破坏性变更（Breaking）：移除上游遗留的主动发送 / 广播面（两个运维脚本 + 读账本 / 发送导出）
+
+按 issue #172 方案 A 移除 fork 前上游遗留的「读账本 + 发送」半边——仓库主人已核实本仓库不使用主动发送 / 广播整套能力（#147 B4 因此不适用，PR #171 已关闭）。
+
+- **移除两个运维脚本**：`scripts/send-proactive.ts`（主动消息 CLI）与 `scripts/proactive-api-server.ts`（主动消息 HTTP API）。两者在 main 上本就起不来——它们 import 的 `../src/proactive.js` 早在 `7a59a2c`（模块迁往 `src/features/proactive.ts`）就已不存在，运行即 `ERR_MODULE_NOT_FOUND`，属纯死代码。
+- **移除 6 个导出函数**：`src/features/proactive.ts` 的 `sendProactive` / `sendProactiveMessageDirect` / `broadcastMessage`（主动发送 / 广播）与 `listKnownUsers` / `getKnownUser` / `getKnownUsersStats`（账本查询），以及只被它们使用的 3 个类型 `ProactiveSendOptions` / `ProactiveSendResult` / `ListKnownUsersOptions`。随删的还有只服务于查询面的内部同步读盘 helper（`ensureLoadedSync` / `readKnownUsersSyncBestEffort`）——模块自此**零同步文件 IO**。
+- **影响面：运行时无行为变化**。写账本半边完整保留：`recordKnownUser` 仍逐条入站记账（`src/gateway/event-handlers.ts`）、去抖落盘 `known-users.json` 继续维护（`src/runtime.ts` 退出冲刷不变）；无配置键变化；每日主动预算观测 `proactive-budget.ts` 是独立模块，不受影响（网关无锚点发送的预算记账照旧）。新增守卫 `tests/proactive-send-removed.test.ts` 防上游 re-sync 回潮。
+- **升级指引**：若你此前依赖这两个脚本或导出函数做主动发送 / 广播，需自行实现（本仓库不再提供；QQ 平台侧「无锚点主动发送」的框架能力不受本条影响——那是网关出站路径，与被删的运维面无关）。
+- 关联：#172（方案 A；写账本半边 11 处 `shared-state:todo(#172)` 的迁移由后续 PR 处理）、#147 B4（不适用）、#171（已关闭）、#149。
 
 ### 修复
 
