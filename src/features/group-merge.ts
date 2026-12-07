@@ -139,9 +139,10 @@ function groupOpenidOf(item: GroupMergeItem): string {
  * （middleware-setup 的 buildMentionGateResolveConfig），flush 时与 durable
  * 载荷快照同值（缓冲期间无人改写）；称呼唤醒 `ctx.state.nameMentioned`
  * 同理。事件级 @ 判定走 `utils/mention.ts` 的 `detectEventMention`
- * （单一实现）。
+ * （单一实现）。导出仅供 `tests/group-batch-shared.test.ts` 的行为级
+ * 等价守卫直接调用（入参映射改坏必须当场变红）。
  */
-function groupMergeItemIsExplicitlyWoken(item: GroupMergeItem): boolean {
+export function groupMergeItemIsExplicitlyWoken(item: GroupMergeItem): boolean {
   return isGroupBatchExplicitlyWoken({
     mentionState: item.ctx.state.mention as { wasMentioned?: boolean; implicit?: boolean } | undefined,
     nameMentioned: (item.ctx.state as { nameMentioned?: boolean }).nameMentioned,
@@ -363,9 +364,10 @@ async function dispatchItem(
  * `ctx.message.content`。语音转写全文与附件描述随 buildUserContent 进
  * 合并正文，必须计入上限——ASR 语音参与合批后（2026-11-01）转写可达
  * 数百上千字，漏计会让批次超过 maxBodyChars 上限。（Images 等
- * dynamicCtx 元数据行沿现状不计。）
+ * dynamicCtx 元数据行沿现状不计。）导出仅供
+ * `tests/group-batch-shared.test.ts` 的行为级等价守卫直接调用。
  */
-function groupMergeItemBodySize(item: GroupMergeItem): number {
+export function groupMergeItemBodySize(item: GroupMergeItem): number {
   const processed = item.ctx.state.processedAttachments as ProcessedAttachments | undefined;
   return groupBatchBodySizeOf({
     rawContent: item.msg.content,
