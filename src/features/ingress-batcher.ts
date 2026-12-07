@@ -89,8 +89,20 @@ export class NonRetryableIngressError extends Error {
   }
 }
 
-/** 幂等守卫（per-account 一个就够：eventId 内含 laneKey，天然跨账号不撞） */
-const effectGuards = new Map<string, ReturnType<typeof createIngressEffectOnce>>();
+/**
+ * 幂等守卫（per-account 一个就够：eventId 内含 laneKey，天然跨账号不撞）。
+ *
+ * 挂 globalThis（Symbol.for 跨副本共享）——与 outbound-service.ts 的 gateway
+ * 注册表同款教训（issue #15）：框架在部分执行上下文会经 jiti / 二次加载产生
+ * 插件的**另一个模块实例**，模块级 Map 在两个实例里各持一份 ⇒ 幂等守卫分裂，
+ * 同一批群消息会被判「未派发过」⇒ **重复派发**（用户看到重复回复）。守卫是
+ * 进程级状态，挂 globalThis 让所有模块实例看到同一份。
+ */
+const EFFECT_GUARDS_KEY = Symbol.for('openclaw-qqbot.ingressEffectGuards');
+
+const globalRegistry = globalThis as unknown as Record<symbol, unknown>;
+const effectGuards = (globalRegistry[EFFECT_GUARDS_KEY] as Map<string, ReturnType<typeof createIngressEffectOnce>> | undefined) ?? new Map();
+globalRegistry[EFFECT_GUARDS_KEY] = effectGuards;
 
 function getEffectGuard(accountId: string): ReturnType<typeof createIngressEffectOnce> {
   const existing = effectGuards.get(accountId);
@@ -103,6 +115,11 @@ function getEffectGuard(accountId: string): ReturnType<typeof createIngressEffec
   });
   effectGuards.set(accountId, guard);
   return guard;
+}
+
+/** 仅供测试观察：返回某账号的幂等守卫（验证 globalThis 桥跨模块实例共享用；照 `_resetAdaptersCache` 先例） */
+export function _getEffectGuardForTest(accountId: string): ReturnType<typeof createIngressEffectOnce> {
+  return getEffectGuard(accountId);
 }
 
 /** 批次成员（一条待派发的群消息） */
