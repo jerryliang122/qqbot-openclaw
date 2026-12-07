@@ -30,13 +30,16 @@
  * 3. 源码级反向锁（剥离注释后）：10 个 `sharedState('<key>'` 调用逐一存在
  *    （key 改名 = 换新状态 = 双加载修复失效）。
  *
- * 本文件不创建定时器（所用出口都不含 setTimeout），结束后清掉全部 10 个
- * globalThis 键，避免残留状态。
+ * 本文件不创建定时器（所用出口都不含 setTimeout）；结束后清掉全部 10 个
+ * globalThis 键。ref-index 出口在首次 get 时会建数据目录（getQQBotDataDir
+ * mkdirSync），测试期把 HOME 挪进 tmpdir、收尾恢复并删除——不碰真实
+ * ~/.openclaw（照 tests/access-notice.test.ts 同款做法）。
  *
  * 运行方式: npx tsx tests/outbound-quota-stores-shared.test.ts
  */
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as historyA from '../src/features/history-store.js';
@@ -47,6 +50,14 @@ import * as proactiveBudgetA from '../src/features/proactive-budget.js';
 import * as groupModeA from '../src/features/group-mode-store.js';
 import * as pushAuthorizeA from '../src/features/push-authorization-store.js';
 import * as refIndexA from '../src/features/ref-index-store.js';
+
+// ref-index 单例在首次 get 时按 ~/.openclaw 建数据目录（getQQBotDataDir 会
+// mkdirSync），测试期先把 HOME 挪进 tmpdir——本文件不得在真实 ~/.openclaw 下
+// 留下任何产物。getHomeDir() 每次调用时才读 HOME，静态 import 不触发落盘
+// （落盘调用都在 test() 回调内），收尾恢复并删掉临时 HOME。
+const fakeHome = mkdtempSync(join(tmpdir(), 'qqbot-s2-home-'));
+const realHome = process.env.HOME;
+process.env.HOME = fakeHome;
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -350,9 +361,14 @@ await test('8 个文件不得残留裸模块级声明形态（迁移不回潮）
   }
 });
 
-// ── 收尾：清掉 globalThis 状态（本文件所用出口都不含定时器）──
+// ── 收尾：清掉 globalThis 状态，恢复 HOME 并删除临时目录 ──
+// （本文件所用出口都不含定时器；ref-index 未调 set()、无异步写链，直接删安全。）
 
 cleanGlobal();
+
+if (realHome === undefined) delete process.env.HOME;
+else process.env.HOME = realHome;
+rmSync(fakeHome, { recursive: true, force: true });
 
 console.log(`\n—— 结果：${passed} 通过, ${failed} 失败 ——`);
 if (failed > 0) {
