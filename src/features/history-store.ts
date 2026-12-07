@@ -4,7 +4,7 @@ import type { HistoryStore, HistoryEntry } from '@tencent-connect/qqbot-nodejs';
 /** 出站历史条目（在 HistoryEntry 上附加 isBot 标记，rolling 模式裁剪用） */
 export type OutboundHistoryEntry = HistoryEntry & { isBot: true };
 
-let _store: HistoryStore | null = null; // shared-state:exempt(lazy-cache)
+let _store: HistoryStore | null = null; // shared-state:todo(#147-B2-C3)
 
 export function getHistoryStore(): HistoryStore {
   if (!_store) _store = new MemoryHistoryStore();
