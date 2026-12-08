@@ -62,9 +62,7 @@
  * ⇒ 前提 1（owner 面门禁）仍开放：在 core 向非 bundled/trusted 安装开放
  * owner 面之前，本模块是「上游依赖下的插件侧预备」：机制、契约、策略映射、
  * 降级语义全部就位且被测试锁定；core 侧前提落地后即生效。上游对齐方案见
- * docs/agents/ingress-custody.md「生效前提与上游依赖」。
- *
- * 完整叙事见 docs/agents/ingress-custody.md。
+ * CHANGELOG「已知限制（上游依赖）」。
  */
 import { defineStableChannelIngressIdentity } from 'openclaw/plugin-sdk/channel-ingress-runtime';
 import type { RuntimeAdapters } from '../adapter/resolve.js';
@@ -395,13 +393,13 @@ export async function resolveIngressEvidence(
 
   // 一次性运维信号：evidence「已生成并挂到 buildContext」≠「custody 已生效」——
   // 生效还依赖 core 侧前提（owner 绑定面：bundled/trusted-official 安装 + plugin id
-  // 与 channel id 一致），插件侧无法探测（binding 是私有字段）。见叙事「生效前提」。
+  // 与 channel id 一致），插件侧无法探测（binding 是私有字段）。见 CHANGELOG「已知限制（上游依赖）」。
   if (!ingressEvidenceFlags.custodyAttachedNoticeLogged) {
     ingressEvidenceFlags.custodyAttachedNoticeLogged = true;
     params.log?.info(
       `[ingress-evidence] admission evidence attached (participants=${resolved.length}) — `
       + 'custody 仅在 core 提供 owner 绑定面时生效（bundled/trusted-official 安装且 plugin id === channel id），'
-      + '若 sessions_spawn 仍被拒见 docs/agents/ingress-custody.md「生效前提」',
+      + '若 sessions_spawn 仍被拒见 CHANGELOG「已知限制（上游依赖）」',
     );
   }
 

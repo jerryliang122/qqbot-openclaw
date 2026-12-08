@@ -15,7 +15,7 @@
  * 以及反向锁：allowlist + 非空名单未命中必须照常拦截——证明上面两条
  * 「放行」断言不是恒真。
  *
- * 叙事层见 docs/agents/config-and-credentials.md；结论层见 src/middleware/README.md。
+ * 结论层见 src/middleware/README.md。
  *
  * 运行方式: npx tsx tests/group-policy-default.test.ts
  */

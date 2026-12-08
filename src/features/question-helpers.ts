@@ -420,7 +420,7 @@ interface PendingMultiQuestion {
    * 状态回执复用它走被动回复。
    *
    * 取值只来自 dispatch 当轮的 `envelope.messageId`（**不是** msgid-cache
-   * 池化选取：挂错引用等于把回复挂到错误的消息上，见 AGENTS.md 红线）。
+   * 池化选取：挂错引用等于把回复挂到错误的消息上，见 src/outbound/README.md §「相关红线」）。
    * 锚点过期（群聊 5min / c2c 60min）或被平台判死时，发送侧降级为主动。
    */
   anchorMsgId?: string;

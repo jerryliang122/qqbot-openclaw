@@ -1,6 +1,6 @@
 # `src/` 根级文件 — 编排、配置与框架适配
 
-> **模块速查**：本文件只写「做什么 / 关键文件 / 相关红线在哪 / 本目录特有的坑」。跨模块概念的完整叙事在 [`docs/agents/`](../docs/agents/) 对应文件里，**改这些文件前先读那篇**——本文件不复制正文，只做指针。
+> **模块速查**：本文件只写「做什么 / 关键文件 / 相关红线 / 本目录特有的坑」。本仓库不维护独立设计文档——**为什么这样改、走过什么弯路，查 CHANGELOG、commit 与 PR**。
 >
 > 这里的文件都不属于任何子目录，但它们是**框架契约与配置面**的落点——改配置类型、改能力声明、改账号解析都从这几个文件进。
 
@@ -27,25 +27,23 @@
 
 ## 相关红线
 
-- **改配置类型必须同步 manifest schema，否则用户配置被直接拒收** → [`docs/agents/config-and-credentials.md`](../docs/agents/config-and-credentials.md) §「改配置面必须同步 manifest」
-- **`config.inspectAccount` 是只读巡检面，不 materialize 凭据** → [`docs/agents/config-and-credentials.md`](../docs/agents/config-and-credentials.md) §「`config.inspectAccount` 是只读巡检面」
-- **`capabilities.tts.voice` 必须声明；`capabilities.nativeCommands` 刻意不声明** → [`docs/agents/config-and-credentials.md`](../docs/agents/config-and-credentials.md) §「`capabilities.tts.voice` 必须声明」
-- **`messaging.inferTargetChatType` 必须实现** → [`docs/agents/config-and-credentials.md`](../docs/agents/config-and-credentials.md) §「`messaging.inferTargetChatType` 必须实现」
-- **群消息优先级链** → [`docs/agents/config-and-credentials.md`](../docs/agents/config-and-credentials.md) §「Group message priority chain」
-- **SDK 子路径被删 = 插件整体加载失败** → [`docs/agents/sdk-compat.md`](../docs/agents/sdk-compat.md)
-- **ambient stub 会遮蔽包内真实类型** → [`docs/agents/sdk-compat.md`](../docs/agents/sdk-compat.md) §「`src/openclaw-plugin-sdk.d.ts`」
-- **`agentPrompt.questionInputMode` 必须声明 `"buttons"`** → [`docs/agents/interaction.md`](../docs/agents/interaction.md) §「`agentPrompt.questionInputMode` 必须声明为 `"buttons"`」
-- **`agentPrompt.customInlineButtonHint` 必须与 `messageToolHints` 成对存在**（issue #123）→ [`docs/agents/interaction.md`](../docs/agents/interaction.md) §「`agentPrompt.customInlineButtonHint`」
-- **内联按钮作用域 `capabilities.inlineButtons`**（账号级，提示词侧与出站侧同源）→ [`docs/agents/interaction.md`](../docs/agents/interaction.md) §「内联按钮作用域」
-- **`mentions.readDisplayMentions` 是读取期展示投影**（不是入站清洗，不改路由 / 授权 / 模型文本）→ [`docs/agents/interaction.md`](../docs/agents/interaction.md) §「`mentions.readDisplayMentions`」
-- **凭据互斥 / 热路径不读盘 / 只读巡检** → 根 [`AGENTS.md`](../AGENTS.md) § Security
+改错了会出线上事故的结论，只留判据；为什么这样做查 CHANGELOG 与对应 commit / PR。
+
+- **改配置类型必须同步 manifest schema，否则用户配置被拒收**——守卫 `tests/manifest-config-schema.test.ts`；反向同样受守卫：schema 声明的键须有实现引用（豁免须显式），残留键会被框架拒收。
+- **`capabilities.tts.voice` 必须声明**（`captionedFinalText: false`），否则 TTS 被当普通音频发。
+- **`capabilities.nativeCommands` 刻意不声明**——无测试守卫，判据在根 [`AGENTS.md`](../AGENTS.md) § Key gotchas。
+- **`messaging.inferTargetChatType` 必须实现**——否则 Gateway 报 `waiting for route`；其余一律 `undefined`。
+- **凭据口径**（热路径不读盘 / 内联与文件互斥 / 只读巡检）→ 根 [`AGENTS.md`](../AGENTS.md) § Security。
+- **`agentPrompt.questionInputMode` 必须声明 `"buttons"`，不能删；`customInlineButtonHint` 与 `messageToolHints` 必须成对**——两条都没有编译 / 运行期信号，只有线上静默降级；详见下文「本目录特有的坑」。
+- **SDK 子路径被删 = 插件整体加载失败；ambient stub 不得新增段** → [`src/adapter/README.md`](adapter/README.md) §「相关红线」
+- **内联按钮作用域只有一处结论**、**群消息优先级链**——见下文「本目录特有的坑」。
 
 ## 本目录特有的坑
 
 - **改 `types.ts` 前先看 manifest**——唯一来源是 `openclaw.plugin.json` 的 `channelConfigs.qqbot.schema`（顶层 + `accounts.<id>` 两处逐字一致）。框架走 `validatePluginSchemaValue`（`applyDefaults: true`，对 `additionalProperties:false` 和 `enum` 都做值校验），**typecheck 不设防**——`tests/manifest-config-schema.test.ts` 是唯一防线，且是**双向**的：除 TS ↔ schema 逐字一致外，manifest 声明的每个键还须在 `src/` 内有实现引用（豁免显式才可缺）；TS→schema 方向红了先补 manifest，**反向（schema 有键、src 无实现）红了则实现它或从 manifest 删键**，不要绕过守卫。
 - **`capabilities.tts.voice` 的 `captionedFinalText` 必须是 `false`**——QQ 语音不带文字说明，声明 true 会让终稿正文永不到达。声明整个形态：`{ synthesisTarget: "voice-note", transcodesAudio: true, captionedFinalText: false }`（走 SILK 语音气泡；不声明则 TTS 被当普通音频文件发）。
 - **`capabilities.nativeCommands` 刻意不声明**——声明它会与框架 `commands.text=false` 的文本斜杠指令路由语义冲突（QQ 无结构化调用事件；原「指令面板」同步已移除）。
-- **`agentPrompt.questionInputMode` 必须声明 `"buttons"`，且不能删**——openclaw 2026.11.5 起 core 按频道能力发放 `ask_user`（读 `questionInputMode`，缺省 `"none"` ⇒ `ask_user` 不进工具目录 ⇒ agent 静默改用纯文本提问，issue #113）。**删掉不会有任何编译 / 运行期信号**，只有线上静默降级 ⇒ 声明处有类型层断言，守卫测试见 [`tests/message-adapter-capabilities.test.ts`](../tests/message-adapter-capabilities.test.ts)。叙事见 [`docs/agents/interaction.md`](../docs/agents/interaction.md)。
+- **`agentPrompt.questionInputMode` 必须声明 `"buttons"`，且不能删**——openclaw 2026.11.5 起 core 按频道能力发放 `ask_user`（读 `questionInputMode`，缺省 `"none"` ⇒ `ask_user` 不进工具目录 ⇒ agent 静默改用纯文本提问，issue #113）。**删掉不会有任何编译 / 运行期信号**，只有线上静默降级 ⇒ 声明处有类型层断言，守卫测试见 [`tests/message-adapter-capabilities.test.ts`](../tests/message-adapter-capabilities.test.ts)。
 - **`agentPrompt.customInlineButtonHint` 与 `messageToolHints` 是一对**——core 看到 `customInlineButtonHint: true` 就**省略**它的通用 callback 示例与能力配置提示（QQ 当前无法承载 callback 型按钮——插件侧还没接「按钮点击回流到会话」这条通道），改读本频道的 `messageToolHints`。只置前者不实现后者 ⇒ **模型完全不知道按钮怎么用**（比现状更差）。声明处有类型层断言，配对守卫见 [`tests/message-adapter-capabilities.test.ts`](../tests/message-adapter-capabilities.test.ts)。
 - **内联按钮作用域只有一处结论**——`resolveQQBotInlineButtonsScope`（`config.ts`）是提示词侧（`messageToolCapabilities` / `messageToolHints`）与出站侧（`resolvePresentationCapabilities` / `renderPresentation`）的**共同事实源**；两处各算各的必然出现「提示词说有按钮、实际发不出去」。
 - **`messaging.inferTargetChatType` 必须实现**——否则宿主只能走通用路由搜索，Gateway 一直报 `waiting for route`。其余能力一律 `undefined`（不猜）。

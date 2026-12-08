@@ -65,7 +65,7 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /**
  * 框架 debouncer 的 flush timer 是 unref() 的：裸测试环境里若无其他
  * ref'd 定时器，事件循环会在 flush 前空转退出。依赖 flush timer 的
- * await 一律用本 helper 保活（见 docs/agents/inbound.md 测试红线）。
+ * await 一律用本 helper 保活（见 src/features/README.md §「入站防抖与回告」）。
  */
 async function keepAlive<T>(p: Promise<T>): Promise<T> {
   const heartbeat = setInterval(() => {}, 50);

@@ -1,6 +1,6 @@
 # `src/features/` — 会话状态与交互功能
 
-> **模块速查**：本文件只写「做什么 / 关键文件 / 相关红线在哪 / 本目录特有的坑」。跨模块概念的完整叙事在 [`docs/agents/`](../../docs/agents/) 对应文件里，**改这个目录前先读那篇**——本文件不复制正文，只做指针。
+> **模块速查**：本文件只写「做什么 / 关键文件 / 相关红线 / 本目录特有的坑」。本仓库不维护独立设计文档——**为什么这样改、走过什么弯路，查 CHANGELOG、commit 与 PR**。
 >
 > 本目录文件按职能分四簇。**先看簇，再看文件。**
 
@@ -11,7 +11,7 @@
 
 ## 关键文件
 
-**配额与锚点**（根级「出站锚点与配额」红线的实现层）
+**配额与锚点**（红线判据见 [`src/outbound/README.md`](../outbound/README.md) §「相关红线」；本目录是实现层）
 
 | 文件 | 作用 |
 |---|---|
@@ -63,16 +63,23 @@
 
 ## 相关红线
 
-- **出站锚点模型 / 反应式配额**（根级）→ 根 [`AGENTS.md`](../../AGENTS.md) §「出站锚点与配额」
-- **群合批必须在载体 ctx.state 写 `ingressParticipants`**（到达序去重、载体 sender 末位；唯一写入侧是 `ingress-batcher.ts`，实现在 `group-inbound-shared.ts`，单成员批不写）——那是 channelIngress 多参与者证据的唯一来源 → [`docs/agents/ingress-custody.md`](../../docs/agents/ingress-custody.md) §「插件实现」
-- **多题问答进行中的入站文本本地暂存、不转发框架** → [`docs/agents/interaction.md`](../../docs/agents/interaction.md) §「多题问答进行中」
-- **`customInlineButtonHint` 必须与 `messageToolHints` 成对存在**（按钮指导自供，core 省略通用 callback 示例）→ [`docs/agents/interaction.md`](../../docs/agents/interaction.md) §「`agentPrompt.customInlineButtonHint`」
-- **`readDisplayMentions` 是读取期展示投影，不是入站清洗**——不改路由 / 授权 / 模型文本，不产生提及通知；与 `src/utils/mention.ts` 的 `stripMentions` 职责不同、**不要合并** → [`docs/agents/interaction.md`](../../docs/agents/interaction.md) §「`mentions.readDisplayMentions`」
-- **群消息合并在插件侧做** → [`docs/agents/group-and-room-event.md`](../../docs/agents/group-and-room-event.md) §「群消息合并在插件侧做」
-- **room_event 完整支持** → [`docs/agents/group-and-room-event.md`](../../docs/agents/group-and-room-event.md)
-- **群历史模式 historyMode** → [`docs/agents/group-and-room-event.md`](../../docs/agents/group-and-room-event.md) §「群历史模式 historyMode」
-- **c2c 入站防抖合并 + 三类旁路** → [`docs/agents/inbound.md`](../../docs/agents/inbound.md) §「c2c 入站防抖合并」
-- **群聊持久化入站（排序 / 忙闲 / 幂等 / 降级）** → [`docs/agents/durable-group-ingress.md`](../../docs/agents/durable-group-ingress.md)
+改错了会出线上事故的结论，只留判据；为什么这样做查 CHANGELOG 与对应 commit / PR。
+
+- **群聊三模式由平台决定，插件不可控**——**无需也不应按模式分流**。
+- **room_event 的三处裁决必须同源**——门控 / 入站分类 / 历史缓冲跳过共用一份结论。
+- **群合批在插件侧做，批次键按群不按人**——框架 collect 对「同群不同人」无效。
+- **群入站是持久化队列**——**不得改回按平台 timestamp 排序 / 不得换回 promise 生命周期 busy 判据 / 不得绕过队列直发（仅持久化不可用时可降级直发，不得再引入第二套内存合批）**。
+- **合批窗口来源 = 框架 `resolveInboundDebounceMs(cfg,'qqbot')`**——不得硬编码、不得新增群专属键。
+- **单条批次必须走「不合并」特判**——否则正文多出 `[消息 1/1]` 分节头、from 变群 openid。
+- **日志里的群标识一律走 `shortId()`**——core drain 日志内嵌 lane key，桥接处须脱敏。
+- **插件层合批不变量 ≠ core 层 turn 归并**——后者由 core 决定。
+- **`mentions.readDisplayMentions` 是读取期展示投影，不是入站清洗**——不改路由 / 授权 / 模型文本；与 `src/utils/mention.ts` 的 `stripMentions` 职责不同、**不要合并**。
+- **`callback` 回流通道未接**——**不得把 `callback` 映射成 QQ `action.type=1`**。
+- **多题问答红线**——**禁止代替用户作答**、**禁止合成入站消息**；c2c 顺序发题期间入站文本暂存不转发。
+- **群合批必须在载体 ctx.state 写 `ingressParticipants`**（到达序去重、载体 sender 末位；唯一写入侧是 `ingress-batcher.ts`，实现在 `group-inbound-shared.ts`，单成员批不写）——那是 channelIngress 多参与者证据的唯一来源。
+- **出站锚点模型 / 反应式配额** → [`src/outbound/README.md`](../outbound/README.md) §「相关红线」
+- **`agentPrompt.customInlineButtonHint` 必须与 `messageToolHints` 成对存在** → [`src/README.md`](../README.md) §「相关红线」
+- 其余（多题问答 / 群合批 / room_event / historyMode / 持久化入站）见下文「本目录特有的坑」各小节。
 
 ## 本目录特有的坑
 
@@ -95,10 +102,12 @@
 - **单条批次必须走「不合并」特判**（`kept.length === 1 && dropped === 0`）——否则正文多出 `[消息 1/1]` 分节头、webBody 的 from 从发送者变成群 openid（初代内存路径有同条件特判，已随 #153 删除；durable 语义保持）。
 - **日志里的群标识一律走 `shortId()`**（唯一事实源 `src/utils/redaction.ts`）——core 的 drain 内部日志还会内嵌 lane key（含群 openid）⇒ `onLog` 桥接处必须过 `redactIngressLog()`。
 - **群历史模式 `historyMode`**：默认 `clear`（回复后整清）；`rolling`——bot 出站也记入 historyBuffer，回复后裁剪到最后一条 bot 发言之后。
+- **已知限制（持久化入站）**——副作用仍可能重复一次（core 契约）；退出只保证「宽限内能跑完的 turn 把回复发完」（deferred 的 turn 由框架队列在后台继续，无界等待会让 Ctrl+C 卡死）；claim 租约 / adoption stall 各 5 分钟，超时由 core 回收并重投（批次指纹相同 ⇒ 不重复回复）；载荷版本不认识的行判为不可重试（`NonRetryableIngressError`）。
 
 ### 入站防抖与回告
 
 - **c2c 入站防抖合并**——配置优先级 `channels.qqbot.inboundDebounce.debounceMs`（0=关闭）→ 框架 `messages.inbound.byChannel.qqbot` → 默认 3000。**三类旁路必须在 `shouldDebounce` 内返回 false**（而非 enqueue 早退）：控制命令、斜杠命令、ask_user keyed 答案。**旁路不能被运行中的 turn 阻塞**——框架 enqueue 对旁路项会排队等 in-flight 任务链 settle，插嘴语义完全失效。
+- **入队 await 语义（typing 续命）**——`enqueueC2CInboundMessage` 阻塞至该项所在 batch 的 dispatch 完成才 resolve（SDK `handleInboundMessage` 并发执行，held-open 的中间件链不阻塞其他消息），typing 中间件的续期 timer 据此活到 turn 结束；非载体项在 flush 开始时先 resolve（只留载体一个 typing 续期源）；**deferred 在 onError/onCancel 也必须 resolve，否则 handleMessage 永久挂起**。测试里的 await 一律用 `tests/inbound-debounce.test.ts` 的保活 helper（框架 flush timer 是 unref() 的，裸测试环境会在 flush 前退出）。
 - **白名单拒绝必须回告，不能静默丢弃**——c2c 恒回告（带被拒者自己的 OpenID + 配置路径），群仅在被 @ / 引用 bot 时回告（群提示是公开广播）。**`disabled` 是管理员显式拉下的总闸，此时保持静默**。@/引用判定必须与 mentionGate 同源（`isQuoteOfBotMessage` 共用）。发送锚点取自 `ctx.replyTarget.msgId`（被拒消息自身，SDK 直发不占配额记账）——**保持 SDK 直发、不改走网关**（历史上池化时代网关会挑到更早的缓存锚点；池化已移除，但直发语义依旧正确）。
 - **单题作答不得被防抖合并污染**——单题卡发出后登记单问题 pending（**仅 c2c**），c2c 防抖在 pending 期间放行该会话文本（原一并放行的 secret-capture 中间件已随 secret-input 移除）；pending 清理：按钮 resolve 成功 / 卡片发送失败 / 该会话下一条入站消息 / TTL 兜底。
 
@@ -119,5 +128,5 @@
 - **`msgid-cache.ts` 不是锚点池**——它只登记「接收时刻」，供诚实重建窗口与死锚点簿记。**禁止重新引入「从缓存挑 msg_id」的池化选取**。
 - **`quota-manager.ts` 的观测计数只升不降**——判死时不得回截 count（证据保全）。
 - **`approval-capability.ts` 的日志一律 `shortId()`**——审批路径曾把点击者 openid 原样落盘（PR #102 修）。
-- **`approval-capability.ts` 只用 `*Async` 审批工厂，且适配器必须挂 `nativeRuntimeAsync` 槽位**——两个同步工厂（`createChannelApprovalNativeRuntimeAdapter` / `createLazyChannelApprovalNativeRuntimeAdapter`）上游已弃用（最终兼容日 2026-12-31，移除随首个 2027.1 stable），且弃用期是**静默降级**（doctor 报 `Uses older OpenClaw APIs`，不影响运行），到期后是**加载期**炸（插件整个不加载、审批全灭）。框架侧读的是 `nativeRuntimeAsync ?? nativeRuntime` ⇒ **挂错槽位（挂 `nativeRuntime`）类型上不报错、运行时适配器静默不被使用**。守卫 `tests/sdk-deprecated-approval-api.test.ts`。→ 叙事见 [`docs/agents/sdk-compat.md`](../../docs/agents/sdk-compat.md) §「审批 native runtime 的同步工厂已弃用」
+- **`approval-capability.ts` 只用 `*Async` 审批工厂，且适配器必须挂 `nativeRuntimeAsync` 槽位**——两个同步工厂（`createChannelApprovalNativeRuntimeAdapter` / `createLazyChannelApprovalNativeRuntimeAdapter`）上游已弃用（最终兼容日 2026-12-31，移除随首个 2027.1 stable），且弃用期是**静默降级**（doctor 报 `Uses older OpenClaw APIs`，不影响运行），到期后是**加载期**炸（插件整个不加载、审批全灭）。框架侧读的是 `nativeRuntimeAsync ?? nativeRuntime` ⇒ **挂错槽位（挂 `nativeRuntime`）类型上不报错、运行时适配器静默不被使用**。守卫 `tests/sdk-deprecated-approval-api.test.ts`。
 - **`access-notice.ts` 只在 allowlist 拒绝分支回话**——`dmPolicy/groupPolicy: "disabled"` 是管理员显式拉下的总闸，此时保持静默。

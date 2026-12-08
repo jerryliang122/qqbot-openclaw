@@ -18,7 +18,7 @@
  * 初代内存合批路径靠「busy 计数归零」触发冲刷（busy 挂在 dispatch promise
  * 上，turn 被框架 defer 时提前归零）；本模块靠 **durable lane claim** 判定
  * 忙闲——turn 被 defer 时 claim 仍持有。内存路径已按 #153 删除，claim
- * 口径是现行唯一实现（叙事见 docs/agents/durable-group-ingress.md §3）。
+ * 口径是现行唯一实现。
  *
  * @see features/ingress-queue.ts 队列与 drain 生命周期
  * @see features/ingress-payload.ts 载荷编解码与 ctx 重建

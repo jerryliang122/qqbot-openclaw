@@ -10,6 +10,10 @@
 
 ## [Unreleased]
 
+### 文档
+
+- **文档体系收敛：根 `AGENTS.md` 瘦身（16KB → 9KB）+ 移除独立设计文档层**。① 根文件只留「上手必需」（构建 / 测试 / 提交 / 安全）与**没有测试守卫**的几条红线（`preload.cjs` 不可删改名、tsup `sanitizeDist()` 不可剥、`capabilities.nativeCommands` 刻意不声明、别拿 Telegram 直觉套 QQ）；原「Key gotchas」其余红线的判据改由各模块 `README.md` 的「相关红线」小节**自含**承接（只有判据，一两行一条）。② 删除 `docs/agents/`（13 篇）、`docs/` 根下 4 份历史报告与 `docs/superpowers/`（3 份）——**历史与决策一律以 CHANGELOG、commit 与 PR 为准**，不再维护平行叙事；删除前的完整内容在 git 历史（提交 `d519151`）。删除前已把其中仅有的「现行 / 未决」内容接走：c2c「跨用户 steering 尚未真机验证」提示（`src/dispatch/README.md`）、持久化入站已知限制与入队 await 语义（`src/features/README.md`）、QQ 官方文档入口（根 `AGENTS.md`）。③ 模块 README、源码注释与测试里指向文档层的引用全部清理（约 120 处），并修正若干早已悬空的引用。守卫 `tests/agents-md-budget.test.ts`：硬上限 18KB → 10KB；移除只校验文档漂移的 `preferOver 与 docs/agents 记载一致` 用例（结论层断言保留）。**零行为变更**（`src/` 仅注释与一条日志文案改动）。
+
 ### 修复
 
 - **媒体事实改用官方归一化原语，移除已过期的 `Media*` 遗留兼容字段（issue #190）**：`src/dispatch/ctx-builder.ts` 此前**手写** media facts 的字段映射，并**额外**在 `ctxPayload.extra` 里投影 `MediaPath` / `MediaPaths` / `MediaTypes` / `MediaType` / `MediaUrls` / `MediaUrl` 六个**遗留兼容字段**。两处问题：① 遗留字段已过 openclaw 的 `removeAfter`（**2026-10-01**），官方文档明确新插件不应构造（`docs/plugins/sdk-channel-inbound.md`：「New plugins should not construct or read them」）；② **遗留数组与 `media` facts 数组下标不同源**——遗留数组只收录「有本地文件」的附件（`localMediaPaths` / `localMediaTypes`）或「下载失败走远端」的附件（`remoteMediaUrls`），而 `media` 收录**全部**附件，而 core 的 `resolveMediaFactsWithPrecedence` 按下标把两者合并 ⇒ 这两组数据一旦真正参与合并就会串位。

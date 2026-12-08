@@ -142,7 +142,7 @@ function truncate(text: string, maxChars: number): string {
  *
  * 为什么不能用上面的 truncate()：它按 UTF-16 码元硬切，切点落在代理对
  * （emoji / 增补平面字符）中间会留下**落单高代理**——编码后变成 U+FFFD
- * 豆腐块或被平台拒收。AGENTS.md 的分块红线同样适用本路径：note 是第一
+ * 豆腐块或被平台拒收。字形簇安全分块的红线（见 src/outbound/README.md「分块」）同样适用本路径：note 是第一
  * 条会截断 agent 自撰文本的路径（checklist 形态的 explanation 恒为框架
  * 的 ASCII 自动计数 "N/M complete"，永远触发不了截断）。
  *

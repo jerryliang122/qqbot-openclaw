@@ -19,7 +19,7 @@
  *    不参与运行时解析）；
  * 3. ambient stub（src/openclaw-plugin-sdk.d.ts）声明的模块必须**确实仍无官方
  *    类型**——包一旦补上 .d.ts，ambient declare 会遮蔽真实类型，typecheck 等于
- *    没验证（AGENTS.md 记录的既有教训）；
+ *    没验证（见 src/README.md「本目录特有的坑」的 ambient stub 条）；
  * 4. devDependency 钉版必须与 peer 范围一致钉在基线上（钉版=最旧受支持 API 面）。
  *
  * 运行方式: npx tsx tests/sdk-surface.test.ts
@@ -528,7 +528,7 @@ await test('ambient stub 声明的模块在已安装 openclaw 中仍无官方 .d
     [],
     `openclaw@${openclawPkg.version} 已开始为这些子路径发布 .d.ts：` +
       `${nowShipped.join(', ')}。\n    ambient declare module 会遮蔽包内真实类型，` +
-      `typecheck 等于没验证真实 API 面——请删除对应 stub 段（AGENTS.md 约定）。`,
+      `typecheck 等于没验证真实 API 面——请删除对应 stub 段（约定见 src/adapter/README.md §「相关红线」）。`,
   );
 });
 
@@ -545,7 +545,7 @@ await test('devDependency 精确钉在 peer 范围允许的最低版本', () => 
     '2026.11.12',
     `devDependency 钉版应为基线 2026.11.12（实际 ${pinned}）。` +
       `\n    钉版语义=验证最旧受支持 API 面：改钉版前必须重新评估兼容性，` +
-      `\n    并在 CHANGELOG/AGENTS.md 记录结论。`,
+      `\n    并在 CHANGELOG 记录结论。`,
   );
   assert.equal(peerRange, '>=2026.11.12', `peer 范围应保持 >=2026.11.12（实际 ${peerRange}）`);
 });

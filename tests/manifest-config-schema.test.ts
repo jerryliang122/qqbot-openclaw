@@ -512,24 +512,6 @@ async function main() {
     );
   });
 
-  await test('preferOver 与 docs/agents 记载一致', () => {
-    const preferOver = readPreferOver();
-    const docPath = join(process.cwd(), 'docs', 'agents', 'config-and-credentials.md');
-    let doc: string;
-    try {
-      doc = readFileSync(docPath, 'utf-8');
-    } catch {
-      return; // 叙事层文件缺失时不阻塞（结论层已由上面两条守卫锁住）
-    }
-    if (!doc.includes('preferOver')) return; // 未记载 ⇒ 无一致性约束
-    for (const target of preferOver) {
-      assert.ok(
-        doc.includes(target),
-        `docs/agents/config-and-credentials.md 记载了 preferOver，但未提到当前目标 \`${target}\`——文档与 manifest 漂移`,
-      );
-    }
-  });
-
   // ── 字段覆盖完整性 ────────────────────────────────────────────────
 
   await test('schema 顶层覆盖 QQBotAccountConfig 的全部键', () => {
@@ -1196,7 +1178,7 @@ async function main() {
     // custody 前提：插件 record id 与 channel id 对齐（core 按 record id 建 ingress owner）
     assert.ok(
       manifest.channels?.includes(manifest.id),
-      `manifest id（${manifest.id}）必须与其 channels 声明一致（custody 前提，见 docs/agents/ingress-custody.md）`,
+      `manifest id（${manifest.id}）必须与其 channels 声明一致（custody 前提）`,
     );
   });
 
