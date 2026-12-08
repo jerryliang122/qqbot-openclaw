@@ -76,9 +76,22 @@ test('图片 + 文件 + 语音：全部附件按原始顺序映射，字段名�
   ]);
   const media = payload.media as Array<Record<string, unknown>>;
   assert.equal(media.length, 3);
-  assert.deepEqual(media[0], { kind: 'image', path: '/tmp/a.jpg', url: '/tmp/a.jpg', contentType: 'image/png' });
-  assert.deepEqual(media[1], { kind: 'document', path: '/tmp/doc.pdf', url: '/tmp/doc.pdf', contentType: 'application/pdf' });
-  assert.deepEqual(media[2], { kind: 'audio', path: '/tmp/v.wav', url: '/tmp/v.wav', contentType: 'audio/wav', transcribed: true });
+  // 归一化交给官方原语（toInboundMediaFacts）——键集是官方 MediaFact 形状，
+  // 断言逐字段而非整对象相等（官方输出含 fileName/sizeBytes/messageId 等键）。
+  assert.equal(media[0].kind, 'image');
+  assert.equal(media[0].path, '/tmp/a.jpg');
+  assert.equal(media[0].url, '/tmp/a.jpg');
+  assert.equal(media[0].contentType, 'image/png');
+  assert.equal(media[1].kind, 'document');
+  assert.equal(media[1].path, '/tmp/doc.pdf');
+  assert.equal(media[1].url, '/tmp/doc.pdf');
+  assert.equal(media[1].contentType, 'application/pdf');
+  assert.equal(media[1].fileName, 'doc.pdf');
+  assert.equal(media[2].kind, 'audio');
+  assert.equal(media[2].path, '/tmp/v.wav');
+  assert.equal(media[2].url, '/tmp/v.wav');
+  assert.equal(media[2].contentType, 'audio/wav');
+  assert.equal(media[2].transcribed, true);
   // 绝不能再出现 localPath 字段（core 不识别）
   assert.ok(!('localPath' in media[0]));
 });
@@ -88,15 +101,28 @@ test('无本地文件的附件回退到 remoteUrl（只有 url，无 path）', (
     { kind: 'image', remoteUrl: 'https://example.multimedia.qq.com.cn/i.jpg', contentType: 'image/jpeg' },
   ]);
   const media = payload.media as Array<Record<string, unknown>>;
-  assert.deepEqual(media[0], { kind: 'image', url: 'https://example.multimedia.qq.com.cn/i.jpg', contentType: 'image/jpeg' });
+  assert.equal(media[0].kind, 'image');
+  assert.equal(media[0].url, 'https://example.multimedia.qq.com.cn/i.jpg');
+  assert.equal(media[0].path, undefined);
+  assert.equal(media[0].contentType, 'image/jpeg');
 });
 
-test('语音转写失败（fallback）时不带 transcribed 标记', () => {
+test('语音转写失败（fallback）时 transcribed 为 false', () => {
   const payload = buildPayload([
     { kind: 'audio', localPath: '/tmp/v.wav', contentType: 'audio/wav', transcribed: false },
   ]);
   const media = payload.media as Array<Record<string, unknown>>;
-  assert.ok(!('transcribed' in media[0]));
+  assert.equal(media[0].transcribed, false);
+});
+
+test('不再投影遗留 Media* 兼容字段（已过 removeAfter，且与 facts 下标不同源）', () => {
+  const payload = buildPayload([
+    { kind: 'image', localPath: '/tmp/a.jpg', contentType: 'image/png' },
+  ]);
+  for (const key of ['MediaPath', 'MediaPaths', 'MediaType', 'MediaTypes', 'MediaUrl', 'MediaUrls']) {
+    assert.ok(!(key in payload), `ctxPayload 不应再携带遗留字段 ${key}`);
+    assert.ok(!(key in (payload.extra as Record<string, unknown>)), `extra 不应再携带遗留字段 ${key}`);
+  }
 });
 
 test('无附件时 media 为 undefined', () => {

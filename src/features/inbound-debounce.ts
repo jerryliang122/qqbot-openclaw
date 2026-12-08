@@ -79,7 +79,7 @@
  *   分节头），rawBody 按行拼接；各条 assembledBody 由 envelopeFormatter
  *   中间件在入站时逐条产出（附件下载/STT 已完成），缺失时兜底现场组装；
  * - ctx.state.processedAttachments ← 各条字段合并（media 数组按序 concat，
- *   保住框架正规媒体通道的 media facts，文件 localPath 才能进 MediaPaths）；
+ *   保住框架正规媒体通道的 media facts，文件本地路径才能进 media facts）；
  * - 单条 flush → 原路径直发，零行为变化。
  *
  * 入队 await 语义（typing 续命，Sourcery 意见 6）：enqueueC2CInboundMessage
@@ -280,8 +280,11 @@ function stripHistoryBlock(body: string): string {
 /**
  * 合并多条消息的 ProcessedAttachments。
  * media 按消息顺序 concat（框架 media facts 顺序即用户发送顺序）；
- * localMediaPaths/localMediaTypes 是平行数组，各自 concat 保持配对；
  * URL 列表去重（同一 URL 重复推送无意义）。
+ *
+ * ⚠️ 不再有 `localMediaPaths`/`localMediaTypes`/`remoteMediaUrls` 平行数组
+ * ——它们只为投影遗留 `Media*` 字段而存在（已随 #190 移除），且与 media
+ * 数组下标不同源，合批时会把别的附件的本地路径安到当前附件上。
  */
 export function mergeProcessedAttachments(list: ProcessedAttachments[]): ProcessedAttachments {
   if (list.length === 1) return list[0]!;
@@ -293,9 +296,6 @@ export function mergeProcessedAttachments(list: ProcessedAttachments[]): Process
     imageUrls: concatUnique(list.map((p) => p.imageUrls)),
     otherInfo: joinLines(list.map((p) => p.otherInfo)),
     transcripts: list.flatMap((p) => p.transcripts),
-    localMediaPaths: list.flatMap((p) => p.localMediaPaths),
-    localMediaTypes: list.flatMap((p) => p.localMediaTypes),
-    remoteMediaUrls: concatUnique(list.map((p) => p.remoteMediaUrls)),
     media: list.flatMap((p) => p.media),
   };
 }

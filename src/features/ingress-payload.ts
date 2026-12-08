@@ -69,7 +69,7 @@ export interface QQBotIngressPayload {
   attachments?: unknown;
   /** 引用消息信息 */
   quote?: ResolvedQuote;
-  /** 附件处理结果（localMediaPaths 为 best-effort，可能已失效） */
+  /** 附件处理结果（media facts 里的本地路径为 best-effort，可能已失效） */
   processedAttachments?: ProcessedAttachments;
   /** 已装配好的正文（中间件链产出；dispatch 直接消费） */
   assembledBody?: AssembledBody;

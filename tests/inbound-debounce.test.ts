@@ -348,16 +348,13 @@ await test('历史块只保留第 1 条那份（批次内的消息不被说两�
 
 group('mergeProcessedAttachments');
 
-await test('media 顺序 concat、平行数组配对、URL 去重、文本行拼接', () => {
+await test('media 顺序 concat、URL 去重、文本行拼接', () => {
   const merged = mergeProcessedAttachments([
     {
       voiceText: '',
       imageUrls: ['u1', 'u2'],
       otherInfo: '[文件] a.pdf',
       transcripts: [],
-      localMediaPaths: ['/tmp/a'],
-      localMediaTypes: ['application/pdf'],
-      remoteMediaUrls: ['ru1'],
       media: [{ kind: 'document', localPath: '/tmp/a' }] as any,
     },
     {
@@ -365,19 +362,16 @@ await test('media 顺序 concat、平行数组配对、URL 去重、文本行拼
       imageUrls: ['u2', 'u3'],
       otherInfo: '',
       transcripts: [],
-      localMediaPaths: ['/tmp/b'],
-      localMediaTypes: ['image/png'],
-      remoteMediaUrls: ['ru1', 'ru2'],
       media: [{ kind: 'image', localPath: '/tmp/b' }] as any,
     },
   ]);
   assert.equal(merged.media.length, 2);
   assert.equal(merged.media[0].kind, 'document');
   assert.equal(merged.media[1].kind, 'image');
-  assert.deepEqual(merged.localMediaPaths, ['/tmp/a', '/tmp/b']);
-  assert.deepEqual(merged.localMediaTypes, ['application/pdf', 'image/png']);
+  // media facts 的本地路径必须逐条保真（不再有下标不同源的平行数组）
+  assert.equal(merged.media[0].localPath, '/tmp/a');
+  assert.equal(merged.media[1].localPath, '/tmp/b');
   assert.deepEqual(merged.imageUrls, ['u1', 'u2', 'u3']);
-  assert.deepEqual(merged.remoteMediaUrls, ['ru1', 'ru2']);
   assert.equal(merged.voiceText, '[语音] 你好');
   assert.equal(merged.otherInfo, '[文件] a.pdf');
 });
@@ -403,9 +397,6 @@ await test('窗口内「文件 + 文字」→ 单次 dispatch，合并 body，�
       imageUrls: [],
       otherInfo: '[文件] report.pdf',
       transcripts: [],
-      localMediaPaths: [],
-      localMediaTypes: [],
-      remoteMediaUrls: [],
       media: [{ kind: 'document', localPath: '/tmp/report.pdf' }],
     },
   });
