@@ -36,7 +36,7 @@
 - **`inbound-guard.ts` 的 `skipSelfEcho` 必须 true**，重复推送窗口补到 30min（SDK 内置仅 5s）。
 - **带 `msg_elements` 的 103 引用/转发必须放行**——不能被空内容守卫误杀。
 - **入站语音走框架转录管线**——配置只认框架 `tools.media.models`（**不是 `tools.media.audio.models`**），严格信框架：失败一律占位不回退平台转写。**平台转写来源的语音元数据整体静默**（正文已含全文，渲染会逐字重复）。`channels.qqbot.stt` 整块废弃被忽略。
-- **附件只有 `media` 一个结构化载体**（issue #190）——不再维护 `localMediaPaths` / `localMediaTypes` / `remoteMediaUrls` 平行数组：它们只为投影 `MediaPath`/`MediaPaths`/`MediaTypes` 等遗留兼容字段而存在（已过 openclaw `removeAfter` 2026-10-01），且与 `media` 数组**下标不同源**（平行数组只收录有本地文件的附件）⇒ core 按下标合并时会把别的附件的本地路径安到当前附件上。归一化交给官方 `toInboundMediaFacts`，详见 [`src/dispatch/README.md`](../dispatch/README.md) §「本目录特有的坑」。
+- **附件只有 `media` 一个结构化载体**（issue #190）——不再维护 `localMediaPaths` / `localMediaTypes` / `remoteMediaUrls` 平行数组：它们只为投影 `MediaPath`/`MediaPaths`/`MediaTypes` 等遗留兼容字段而存在（已过 openclaw `removeAfter` 2026-10-01），且与 `media` 数组**下标不同源**（平行数组只收录有本地文件的附件）⇒ 一旦参与 core 的按下标合并就会串位。归一化交给官方 `toInboundMediaFacts`，详见 [`src/dispatch/README.md`](../dispatch/README.md) §「本目录特有的坑」。
 - **`typing.ts` 与 `src/typing-lifecycle.ts` 必须同口径**——turn 内中间件路径与心跳路径的停发判定要一致。typing **绝不降级为「不带 msg_id 的主动形态」**：锚点不可用（TTL 过期 / 死锚点 / 平台 40034005·40034128 拒收）⇒ **本轮停发**；平台拒收 typing 时须 `invalidateMsgIdQuota` 标记死锚点。
 - **`policy-injector.ts` 的门控结论要与 dispatch 的入站分类、历史缓冲跳过共用同一份**——三处各算各的必然出事（门控放行 + 分类成 user_request = 刷屏；门控拦掉 + 分类成 room_event = 永远收不到消息）。
 - **`security.dm` 适配器的取值入参是巡检产物，不是 `resolveAccount` 的产物**——框架审计优先把 `config.inspectAccount` 的产物当 account 传入（不回落）⇒ `QQBotAccountInspection.config` 投影必须与 `resolveQqbotAccessPolicy` 的输入同形、且**不含凭据**；`config.ts` 因此 import 本目录的 `access-policy.ts`（它是零回指依赖的叶子模块，不得反向 import `config.ts`）。叙事见 [`docs/agents/sdk-compat.md`](../../docs/agents/sdk-compat.md) §「`security` 适配器」。

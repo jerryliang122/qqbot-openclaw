@@ -38,7 +38,8 @@ export interface ProcessedAttachments {
    * `localMediaTypes` / `remoteMediaUrls` 三个并行数组：它们只为投影
    * `MediaPath`/`MediaPaths`/`MediaTypes` 等**遗留兼容字段**而存在，
    * 而遗留字段已过 openclaw 的 removeAfter（2026-10-01），且与本数组
-   * 下标不同源（并行数组只收录有本地文件的附件）⇒ core 合并时会串位。
+   * 下标不同源（并行数组只收录有本地文件的附件）⇒ 一旦参与 core 的
+   * 按下标合并就会串位。
    */
   media: InboundMediaEntry[];
 }
