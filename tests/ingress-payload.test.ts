@@ -75,7 +75,7 @@ await test('build → decode 往返：关键字段逐字一致', () => {
     mention: { wasMentioned: true, implicit: false },
     nameMentioned: true,
     mentionPatterns: ['沈处'],
-    processedAttachments: { voiceText: '', imageUrls: [], otherInfo: '', transcripts: [], localMediaPaths: [], localMediaTypes: [], remoteMediaUrls: [], media: [] },
+    processedAttachments: { voiceText: '', imageUrls: [], otherInfo: '', transcripts: [], media: [] },
     assembledBody: { webBody: 'w', agentBody: 'a', rawBody: 'r' },
     envelope: 'env',
     quote: { content: 'q', senderId: 'u0' },
@@ -148,7 +148,7 @@ await test('重建后 dispatch 读到的字段与原 ctx 一致', () => {
     quote: { content: 'q', senderId: 'u0' },
     history: [{ role: 'user', content: 'h' }],
     roomEventPolicy: { mode: 'room_event', source: 'group', visibleReplies: 'automatic', messageToolAvailable: true, effectiveMode: 'room_event', degraded: false },
-    processedAttachments: { voiceText: 'vt', imageUrls: [], otherInfo: 'oi', transcripts: [], localMediaPaths: [], localMediaTypes: [], remoteMediaUrls: [], media: [] },
+    processedAttachments: { voiceText: 'vt', imageUrls: [], otherInfo: 'oi', transcripts: [], media: [] },
     assembledBody: { webBody: 'w', agentBody: 'a', rawBody: 'r' },
   };
 

@@ -30,15 +30,15 @@ export interface ProcessedAttachments {
   imageUrls: string[];
   otherInfo: string;
   transcripts: VoiceTranscript[];
-  /** 下载到本地的媒体路径（图片 + 语音，供 AI 引用） */
-  localMediaPaths: string[];
-  /** 对应 localMediaPaths 的 MIME type */
-  localMediaTypes: string[];
-  /** 远端 URL 列表（下载失败时的回退） */
-  remoteMediaUrls: string[];
   /**
    * 结构化媒体清单（全部附件，保持原始顺序）。
    * 供 ctx-builder 组装 core 正规媒体通道的 media facts（MediaKind: image|audio|video|document）。
+   *
+   * ⚠️ 这是附件的唯一结构化载体——**不再**维护 `localMediaPaths` /
+   * `localMediaTypes` / `remoteMediaUrls` 三个并行数组：它们只为投影
+   * `MediaPath`/`MediaPaths`/`MediaTypes` 等**遗留兼容字段**而存在，
+   * 而遗留字段已过 openclaw 的 removeAfter（2026-10-01），且与本数组
+   * 下标不同源（并行数组只收录有本地文件的附件）⇒ core 合并时会串位。
    */
   media: InboundMediaEntry[];
 }
@@ -79,7 +79,7 @@ export function attachmentProcessor(opts: AttachmentMiddlewareOptions) {
       const log = ctx.log;
       const result = await processAttachments(attachments, cfg, log);
 
-      if (result.voiceText || result.imageUrls.length > 0 || result.otherInfo || result.localMediaPaths.length > 0) {
+      if (result.voiceText || result.imageUrls.length > 0 || result.otherInfo || result.media.length > 0) {
         ctx.state.processedAttachments = result;
       }
     }
@@ -104,9 +104,6 @@ export async function processAttachments(
   const imageUrls: string[] = [];
   const otherParts: string[] = [];
   const transcripts: VoiceTranscript[] = [];
-  const localMediaPaths: string[] = [];
-  const localMediaTypes: string[] = [];
-  const remoteMediaUrls: string[] = [];
   const media: InboundMediaEntry[] = [];
 
   // 并行下载所有附件
@@ -140,11 +137,8 @@ export async function processAttachments(
     if (result.type === 'image') {
       if (result.localPath) {
         imageUrls.push(result.localPath);
-        localMediaPaths.push(result.localPath);
-        localMediaTypes.push(result.contentType);
       } else {
         imageUrls.push(result.url);
-        remoteMediaUrls.push(result.url);
       }
       media.push({
         kind: 'image',
@@ -154,12 +148,6 @@ export async function processAttachments(
       });
     } else if (result.type === 'voice') {
       transcripts.push(result.transcript);
-      if (result.transcript.localPath) {
-        localMediaPaths.push(result.transcript.localPath);
-        localMediaTypes.push('audio/wav');
-      } else if (result.transcript.remoteUrl) {
-        remoteMediaUrls.push(result.transcript.remoteUrl);
-      }
       media.push({
         kind: 'audio',
         ...(result.transcript.localPath
@@ -173,8 +161,6 @@ export async function processAttachments(
     } else if (result.type === 'other') {
       if (result.localPath) {
         otherParts.push(`[Attachment: ${result.localPath}]`);
-        localMediaPaths.push(result.localPath);
-        localMediaTypes.push('application/octet-stream');
       } else {
         otherParts.push(`[Attachment: ${result.filename}]`);
       }
@@ -192,9 +178,6 @@ export async function processAttachments(
     imageUrls,
     otherInfo: otherParts.join('\n'),
     transcripts,
-    localMediaPaths,
-    localMediaTypes,
-    remoteMediaUrls,
     media,
   };
 }

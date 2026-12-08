@@ -5,6 +5,7 @@
  * 将 SDK 消息数据转换为 OpenClaw 框架标准的入站上下文。
  */
 import type { MiddlewareContext, QQBotInboundMessage } from '@tencent-connect/qqbot-nodejs';
+import { toInboundMediaFacts } from 'openclaw/plugin-sdk/channel-inbound';
 import type { ResolvedQQBotAccount } from '../types.js';
 import type { AssembledBody } from './body-assembler.js';
 import type { OpenClawInboundMessage } from './envelope-builder.js';
@@ -47,27 +48,40 @@ export function buildCtxPayload(params: CtxPayloadParams): any {
 
   /**
    * 正规媒体通道（对齐 core ChannelInboundMediaInput）：
-   * 全部附件（图片/语音/文件）按原始顺序作为 media facts 传入，
-   * 字段名必须是 path（不是 localPath）；url 用本地路径（QQ CDN URL 有时效），
-   * 与 telegram toInboundMedia 的 { path, url: path, contentType, kind, transcribed } 一致。
-   * media facts 经 core 归一化后生成 MediaPath/MediaPaths/MediaTypes/MediaTranscribedIndexes。
+   * 全部附件（图片/语音/文件）按原始顺序作为 media facts 传入。
+   *
+   * **归一化交给官方原语**（`toInboundMediaFacts`，`openclaw/plugin-sdk/channel-inbound`）：
+   * 手写映射与框架的 `normalizeMediaFact` 语义会漂移（字段缺省、kind 推断、
+   * transcribed 归一），且插件侧再投影一次 `MediaPath`/`MediaPaths`/`MediaTypes`
+   * 等**遗留兼容字段**会与 facts 数组产生**索引错位**——core 的
+   * `resolveMediaFactsWithPrecedence` 按下标把遗留数组与 facts 合并，
+   * 而遗留数组只收录「有本地文件」的附件、facts 收录全部附件，两者下标
+   * 不同源 ⇒ 语音等无本地文件的附件会被安上别的附件的本地路径。
+   * 遗留字段已过 openclaw 的 removeAfter（2026-10-01），core 侧只作兼容读取，
+   * 新插件不应再构造（官方文档明确「New plugins should not construct or read them」）。
+   *
+   * 字段名必须是 path（不是 localPath）；url 用本地路径（QQ CDN URL 有时效）。
    */
-  const mediaFacts = (processed?.media as Array<{
-    kind: 'image' | 'audio' | 'video' | 'document';
-    localPath?: string;
-    remoteUrl?: string;
-    contentType?: string;
-    transcribed?: boolean;
-  }> | undefined)?.map((m) => ({
-    kind: m.kind,
-    ...(m.localPath
-      ? { path: m.localPath, url: m.localPath }
-      : m.remoteUrl
-        ? { url: m.remoteUrl }
-        : {}),
-    ...(m.contentType ? { contentType: m.contentType } : {}),
-    ...(m.transcribed ? { transcribed: true } : {}),
-  })) ?? [];
+  const mediaFacts = toInboundMediaFacts(
+    (processed?.media as Array<{
+      kind: 'image' | 'audio' | 'video' | 'document';
+      localPath?: string;
+      remoteUrl?: string;
+      contentType?: string;
+      filename?: string;
+      transcribed?: boolean;
+    }> | undefined)?.map((m) => ({
+      kind: m.kind,
+      ...(m.localPath
+        ? { path: m.localPath, url: m.localPath }
+        : m.remoteUrl
+          ? { url: m.remoteUrl }
+          : {}),
+      ...(m.contentType ? { contentType: m.contentType } : {}),
+      ...(m.filename ? { fileName: m.filename } : {}),
+      ...(m.transcribed ? { transcribed: true } : {}),
+    })),
+  );
 
   const msgTimestamp = (msg as any).timestamp ?? (msg as any).Timestamp;
 
@@ -177,20 +191,11 @@ export function buildCtxPayload(params: CtxPayloadParams): any {
             AmbientTranscriptTimestampMs: msgTimestamp ? new Date(msgTimestamp).getTime() : Date.now(),
           }
         : {}),
-      ...(processed?.localMediaPaths?.length
-        ? {
-            MediaPaths: processed.localMediaPaths,
-            MediaPath: processed.localMediaPaths[0],
-            MediaTypes: processed.localMediaTypes,
-            MediaType: processed.localMediaTypes?.[0],
-          }
-        : {}),
-      ...(processed?.remoteMediaUrls?.length
-        ? {
-            MediaUrls: processed.remoteMediaUrls,
-            MediaUrl: processed.remoteMediaUrls[0],
-          }
-        : {}),
+      // ⚠️ 这里**不再**投影 MediaPath/MediaPaths/MediaTypes/MediaType/
+      // MediaUrls/MediaUrl 等遗留兼容字段——媒体事实统一走 `media` 数组
+      // （见上方 toInboundMediaFacts 注释）：遗留字段已过 openclaw 的
+      // removeAfter（2026-10-01），且它们与 facts 数组下标不同源
+      // （遗留数组只收录有本地文件的附件），core 合并时会串位。
     },
   });
 }

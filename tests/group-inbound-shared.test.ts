@@ -102,9 +102,6 @@ function makeCtx(overrides: {
               imageUrls: [],
               otherInfo: '',
               transcripts,
-              localMediaPaths: [],
-              localMediaTypes: [],
-              remoteMediaUrls: [],
               media: [],
             },
           }

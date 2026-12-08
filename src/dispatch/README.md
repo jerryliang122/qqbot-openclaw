@@ -36,5 +36,6 @@
 - **所有 c2c 用户默认共享 `agent:main:main` 一个 session**——要多用户隔离得让用户配 `session.dmScope: "per-peer"`。
 - **群消息恒定请求 `queueModeOverride`（`collect`/`followup`）⇒ 11.x 默认的 steer 对群路径不生效**——忙碌会话里**非 abort 类**消息/命令会排队等**独立 turn**（不丢消息）；`/stop` 等 abort/控制命令是**旁路项**、走框架 fast-abort **立即**处理、不排队；插件侧被合批的多条消息**共享同一个 turn** → [`docs/agents/session-and-dispatch.md`](../../docs/agents/session-and-dispatch.md) §「11.x 队列与 steering 语义」
 - **合并后的历史必须取「批前基线」**（最早成员的快照）——直接拼 N 条 agentBody 会让 history 块重复 N 份。
+- **媒体事实只走 `media` 数组，禁止再投影 `MediaPath`/`MediaPaths`/`MediaTypes`/`MediaUrl`/`MediaUrls` 等遗留兼容字段**（issue #190）——① 这些字段已过 openclaw 的 `removeAfter`（2026-10-01），官方文档明确新插件不应构造；② 它们与 `media` 数组**下标不同源**（遗留数组只收录有本地文件的附件，`media` 收录全部附件），core 的 `resolveMediaFactsWithPrecedence` 按下标合并 ⇒ **无本地文件的附件（语音等）会被安上别的附件的本地路径**。归一化交给官方原语 `toInboundMediaFacts`（`openclaw/plugin-sdk/channel-inbound`），插件侧不手写字段映射。
 - **合并载体 = 按「本地到达戳」排序后最后一条消息的 ctx**（排序权威与捕获实现见 [`src/features/arrival-stamp.ts`](../features/arrival-stamp.ts)，#144 群路径 / #156 c2c 路径 / #159 durable 路径）——中间件链并发执行（附件下载单次 `timeoutMs: 120_000`），链尾入队顺序 ≠ 链前到达顺序；平台 timestamp 是 RFC3339、官方示例精度只到秒且不保证投递顺序，不能当到达序用。
 - **`#ROBOT1.0_<id>! ` 前缀是框架 `formatRoomEventLine` 把消息 id 合并进正文**，不是平台塞进 content。修复方向是改写格式（传 `AmbientTranscriptBody`）而非剥离入站正文。**刻意不设 `AmbientTranscriptWatermarkKey`**——那是 telegram 专属路径。
