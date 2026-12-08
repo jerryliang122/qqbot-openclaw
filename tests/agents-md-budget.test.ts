@@ -3,17 +3,21 @@
  *
  * 背景：运行时给项目指令（AGENTS.md）的字节预算是有限的，超出部分会被
  * **静默截断**——agent 根本读不到被截掉的那几段。仓库根 AGENTS.md 曾膨胀到
- * 42KB 以上，尾部红线（交互面、部分根级事实、平台能力对照）整段落在截断区，
- * 等于「写了但 agent 看不到」。本文件把「根文件必须保持瘦身」固化成可执行
- * 断言，让下一次膨胀在 CI 就红，而不是等线上事故。
+ * 42KB 以上，尾部红线整段落在截断区，等于「写了但 agent 看不到」。本文件把
+ * 「根文件必须保持瘦身」固化成可执行断言，让下一次膨胀在 CI 就红，而不是等
+ * 线上事故。
+ *
+ * 现行分工：根文件只放上手指令（构建 / 测试 / 提交 / 安全）与**没有测试
+ * 守卫**的红线；其余红线的判据在各模块 README 的「相关红线」小节。本仓库
+ * 不维护独立设计文档——为什么这样改，查 CHANGELOG、commit 与 PR。
  *
  * 本文件守四条：
- * 1. **体积上限**——根 AGENTS.md 不得超过 18KB（硬上限，留余量；软目标 16KB）。
+ * 1. **体积上限**——根 AGENTS.md 不得超过 10KB（硬上限，留余量；软目标 9KB）。
  * 2. **禁止 `file:line` 引用**——行号必漂移，根文件只写符号或文件路径。
  * 3. **禁止计数型措辞**——「当前 N 个」「N 例」这类数字每次改动都会失真。
- * 4. **被交叉引用的标题仍在**——模块 README 与 docs/agents 都用
- *    `§ Security` / `§ 模块文档层` / `§「出站锚点与配额」` 之类的锚点指回根
- *    文件；重构把标题改名/删掉，那些引用就变成悬空指针。
+ * 4. **被交叉引用的标题仍在**——模块 README 与源码注释用 `§ Security` /
+ *    `§ 模块文档层` 之类的锚点指回根文件；重构把标题改名/删掉，那些引用
+ *    就变成悬空指针。
  *
  * 运行方式: npx tsx tests/agents-md-budget.test.ts
  */
@@ -48,27 +52,19 @@ function group(title: string): void {
 
 // ── 约束常量 ──
 
-/** 硬上限：18KB（留 2KB 余量给正常增补）。软目标 16KB，见 PR 描述。 */
-const HARD_LIMIT_BYTES = 18 * 1024;
+/** 硬上限：10KB（留余量给正常增补）。软目标 9KB。 */
+const HARD_LIMIT_BYTES = 10 * 1024;
 
-/** 被交叉引用的标题：模块 README / docs/agents 用它们指回根文件。 */
+/** 被交叉引用的标题：模块 README / 源码注释用它们指回根文件。 */
 const REQUIRED_HEADINGS = [
-  '## Security',
-  '## 文档维护约定',
-  '### 模块文档层',
-  '## Key gotchas',
   '## Setup commands',
+  '## Project layout',
+  '### 模块文档层',
+  '## Code style',
   '## Testing instructions',
   '## PR & commit conventions',
-  // 根级红线分节：模块 README 与 docs/agents 用 §「…」指回来
-  '### SDK 依赖面',
-  '### 配置面与凭据',
-  '### Session key 与投递',
-  '### 入站 custody',
-  '### 入站媒体事实',
-  '### 出站锚点与配额',
-  '### 群聊与 room_event',
-  '### 交互面',
+  '## Security',
+  '## Key gotchas',
 ];
 
 const raw = readFileSync(AGENTS_PATH);
@@ -82,8 +78,8 @@ await test(`根 AGENTS.md 字节数 ≤ ${HARD_LIMIT_BYTES}（当前 ${raw.byteL
     `AGENTS.md 已达 ${raw.byteLength} 字节，超过硬上限 ${HARD_LIMIT_BYTES}（${(
       raw.byteLength - HARD_LIMIT_BYTES
     )} 字节超出）。` +
-      '根文件超预算 ⇒ 运行时静默截断 ⇒ 尾部红线 agent 读不到。' +
-      '把解释/历史/实测搬进 docs/agents/，根文件只留「判据 + 指针」。',
+      '根文件超预算 ⇒ 运行时静默截断 ⇒ 尾部内容 agent 读不到。' +
+      '红线判据写进对应模块 README 的「相关红线」小节，根文件只留上手指令与无守卫红线。',
   );
 });
 
@@ -98,7 +94,7 @@ await test('不含 `file:line` 形式的引用（行号必漂移）', () => {
     hits.length === 0,
     `发现 ${hits.length} 处 file:line 引用：\n` +
       hits.map((h) => `  L${h.line}: ${h.text.slice(0, 100)}`).join('\n') +
-      '\n根文件只写符号或文件路径，行号写进 docs/agents/ 与模块 README。',
+      '\n根文件只写符号或文件路径，行号写进模块 README。',
   );
 });
 
@@ -124,7 +120,7 @@ await test('被交叉引用的标题仍然存在', () => {
   const missing = REQUIRED_HEADINGS.filter((h) => !text.includes(h));
   assert.ok(
     missing.length === 0,
-    `以下标题被模块 README / docs/agents 用 § 锚点引用，但根文件里已不存在：\n` +
+    `以下标题被模块 README / 源码注释用 § 锚点引用，但根文件里已不存在：\n` +
       missing.map((h) => `  - ${h}`).join('\n'),
   );
 });

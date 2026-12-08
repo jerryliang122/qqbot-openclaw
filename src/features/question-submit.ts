@@ -100,7 +100,7 @@ let harnessRuntimePromise: Promise<ClaimPendingQuestionAnswerFn> | undefined; //
 /**
  * 懒加载 `openclaw/plugin-sdk/agent-harness-runtime`。
  *
- * ⚠️ 子路径被删 = 插件整体加载失败（AGENTS.md 红线）——守卫在
+ * ⚠️ 子路径被删 = 插件整体加载失败（见 src/adapter/README.md §「相关红线」）——守卫在
  * `tests/sdk-surface.test.ts`（`mustCover` 含该子路径）。
  *
  * 这里用**动态 import + 运行时捕获**：子路径缺失时只在提交那一刻降级成

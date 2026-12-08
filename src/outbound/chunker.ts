@@ -350,7 +350,7 @@ export function splitOversizedChunk(chunk: string, limit: number): string[] {
  * 框架 chunker 在无空白长串上就是切出恰好等于 limit 的块，其切点只受
  * `avoidTrailingHighSurrogateBreak`（代理对级）保护，切点落在 ZWJ 序列或组合符号
  * 中间时仍会切碎字形。这条残留边界需要「在切点处重锚定」才能根治，
- * 成本另议（见 AGENTS.md「分块路径的已知残留」），此处不做处理。
+ * 成本另议，此处不做处理。
  */
 export function enforceChunkLimit(chunks: string[], limit: number): string[] {
   if (limit <= 0) return chunks;

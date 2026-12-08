@@ -293,7 +293,7 @@ const qqbotConfigAdapter = {
  *   `dmScope ?? cfg.session?.dmScope ?? 'main'`——通道返回非 undefined
  *   会**覆盖**用户显式 `session.dmScope`（如 per-peer 隔离），而 QQ c2c
  *   会话粒度本就完全遵循框架该配置链（默认 main 共享，红线见
- *   docs/agents/session-and-dispatch.md），通道侧没有任何额外语义可加。
+ *   `src/dispatch/README.md` §「相关红线」），通道侧没有任何额外语义可加。
  */
 const qqbotSecurityAdapter = {
   dm: {

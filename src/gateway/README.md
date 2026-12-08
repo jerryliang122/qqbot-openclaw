@@ -1,6 +1,6 @@
 # `src/gateway/` — 传输生命周期与事件入口
 
-> **模块速查**：本文件只写「做什么 / 关键文件 / 相关红线在哪 / 本目录特有的坑」。跨模块概念的完整叙事在 [`docs/agents/`](../../docs/agents/) 对应文件里，**改这个目录前先读那篇**——本文件不复制正文，只做指针。
+> **模块速查**：本文件只写「做什么 / 关键文件 / 相关红线 / 本目录特有的坑」。本仓库不维护独立设计文档——**为什么这样改、走过什么弯路，查 CHANGELOG、commit 与 PR**。
 
 ## 职责边界
 
@@ -19,12 +19,12 @@
 
 ## 相关红线
 
-- **SDK 子路径被删 = 插件整体加载失败** → [`docs/agents/sdk-compat.md`](../../docs/agents/sdk-compat.md)
-- **webhook 模式的 op:0 派发必须挂 detached 准入根** → [`docs/agents/interaction.md`](../../docs/agents/interaction.md) §「webhook 模式的 op:0 派发」
-- **入站事件守卫拦三类非真实用户输入**（出站回声 / 重复推送 / 空内容）→ [`docs/agents/inbound.md`](../../docs/agents/inbound.md) §「入站事件守卫」
-- **互动事件只有 type 11/12 需要 ack** → [`docs/agents/interaction.md`](../../docs/agents/interaction.md)
-- **白名单拒绝必须回告** → [`docs/agents/inbound.md`](../../docs/agents/inbound.md) §「白名单拒绝必须回告」
-- **三层限流默认开** → [`docs/agents/inbound.md`](../../docs/agents/inbound.md) §「三层限流已启用」
+- **SDK 子路径被删 = 插件整体加载失败** → [`src/adapter/README.md`](../adapter/README.md) §「相关红线」
+- **webhook 模式的 op:0 派发必须挂 detached 准入根** → [`src/adapter/README.md`](../adapter/README.md)「本目录特有的坑」
+- **入站事件守卫拦三类非真实用户输入**（出站回声 / 重复推送 / 空内容）→ [`src/middleware/README.md`](../middleware/README.md)
+- **互动事件只有 type 11/12 需要 ack** → 见下文「本目录特有的坑」
+- **白名单拒绝必须回告** → [`src/features/README.md`](../features/README.md) §「入站防抖与回告」
+- **三层限流默认开** → 见下文「本目录特有的坑」
 
 ## 本目录特有的坑
 

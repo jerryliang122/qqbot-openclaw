@@ -1,6 +1,6 @@
 # `src/setup/` — 扫码登录与账号初始化
 
-> **模块速查**：本文件只写「做什么 / 关键文件 / 相关红线在哪 / 本目录特有的坑」。跨模块概念的完整叙事在 [`docs/agents/`](../../docs/agents/) 对应文件里，**改这个目录前先读那篇**——本文件不复制正文，只做指针。
+> **模块速查**：本文件只写「做什么 / 关键文件 / 相关红线 / 本目录特有的坑」。本仓库不维护独立设计文档——**为什么这样改、走过什么弯路，查 CHANGELOG、commit 与 PR**。
 
 ## 职责边界
 
@@ -20,7 +20,7 @@
 
 - **凭据只在账号启动时读一次**——`resolveQQBotAccount` 是热路径，全程不读盘 → 根 [`AGENTS.md`](../../AGENTS.md) § Security
 - **内联密钥与凭据文件强制互斥**——两者同时存在时内联优先、文件静默忽略；写入必须清掉另一个，注销要清 `clientSecretFile` → 根 [`AGENTS.md`](../../AGENTS.md) § Security
-- **配置面与 manifest schema 同步** → [`docs/agents/config-and-credentials.md`](../../docs/agents/config-and-credentials.md)
+- **配置面与 manifest schema 同步** → [`src/README.md`](../README.md) §「相关红线」
 
 ## 本目录特有的坑
 

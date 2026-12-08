@@ -73,7 +73,7 @@ interface QQBotChannelConfig extends QQBotAccountConfig {
 // 群准入策略默认值——与 manifest（openclaw.plugin.json 顶层 + accounts.<id> 两处
 // default）、access-policy.ts 兜底、access-control.ts 群兜底四处同值（issue #160）。
 // 本处只喂互动事件 ack 的 claw_cfg.group_policy 遥测（gateway/event-handlers.ts），
-// 不是准入闸门；叙事见 docs/agents/config-and-credentials.md。
+// 不是准入闸门。
 const DEFAULT_GROUP_POLICY: GroupPolicy = "allowlist";
 
 /** 群历史缓存条数默认值 */
@@ -83,8 +83,8 @@ const DEFAULT_GROUP_HISTORY_LIMIT = 20;
 const DEFAULT_GROUP_COALESCE_CONFIG: Required<GroupCoalesceConfig> = {
   enabled: true,
   // 默认走插件侧合批：框架的 collect 队列按 senderId 分组，同群不同
-  // 发言人的消息永远合并不了（叙事见 docs/agents/group-and-room-event.md；
-  // 实现为持久化入站队列 features/ingress-queue.ts + ingress-batcher.ts）。
+  // 发言人的消息永远合并不了（实现为持久化入站队列 features/ingress-queue.ts
+  // + ingress-batcher.ts）。
   strategy: 'plugin',
   maxBatchSize: 10,
 };

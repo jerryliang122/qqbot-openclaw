@@ -232,7 +232,7 @@ export function checkAndConsumePassiveReplyQuota(
   // （诚实重建），否则旧兜底 now+TTL——非无声，DEBUG 留痕。重建出的窗口
   // 同样要过校验：接收时刻起算已超窗的（如条目被淘汰后残留的旧锚点）
   // 直接拒绝，不得以「当下起算」放行。注意重建会把 seq 归零（锚点失效
-  // 兜底自愈，见 AGENTS.md「出站与配额」）
+  // 兜底自愈，见 src/outbound/README.md §「相关红线」）
   if (!cached) {
     const expiresAt = (receivedAt ?? now) + ttl;
     if (now > expiresAt) {

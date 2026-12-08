@@ -1,8 +1,6 @@
 # `src/outbound/` — 出站发送管线
 
-> **模块速查**：本文件只写「做什么 / 关键文件 / 相关红线在哪 / 本目录特有的坑」。跨模块概念的完整叙事在 [`docs/agents/`](../../docs/agents/) 对应文件里，**改这个目录前先读那篇**——本文件不复制正文，只做指针。
->
-> 根级红线（被动/主动锚点模型、反应式配额）在 [`AGENTS.md`](../../AGENTS.md) § Key gotchas；本目录负责它们的**实现细节**。
+> **模块速查**：本文件只写「做什么 / 关键文件 / 相关红线 / 本目录特有的坑」。本仓库不维护独立设计文档——**为什么这样改、走过什么弯路，查 CHANGELOG、commit 与 PR**。
 
 ## 职责边界
 
@@ -29,14 +27,16 @@
 
 ## 相关红线
 
-- **出站锚点模型：显式锚点 or 主动**（根级）→ 根 [`AGENTS.md`](../../AGENTS.md) §「出站锚点与配额」
-- **反应式配额：本地不按次数阻断**（根级）→ 根 [`AGENTS.md`](../../AGENTS.md) §「出站锚点与配额」
-- **Progress Card 逐条快照** → [`docs/agents/outbound-and-quota.md`](../../docs/agents/outbound-and-quota.md)
-- **QQ 语音投递口径** → [`docs/agents/outbound-and-quota.md`](../../docs/agents/outbound-and-quota.md) §「QQ 语音」
-- **字形簇安全分块 / 结构上下文开销封顶** → [`docs/agents/chunking.md`](../../docs/agents/chunking.md)
-- **流式生命周期 / final 承接判定 / park** → [`docs/agents/streaming.md`](../../docs/agents/streaming.md)
-- **内联按钮作用域（`capabilities.inlineButtons`）**——提示词侧与出站侧共用 `resolveQQBotInlineButtonsScope` 一份结论；出站侧 `resolvePresentationCapabilities`（`buttons:false` ⇒ 框架降级为纯文本）+ `renderPresentation`（会话级收窄 ⇒ **丢弃控件、保留正文**）→ [`docs/agents/interaction.md`](../../docs/agents/interaction.md) §「内联按钮作用域」
-- **`callback` 控件当前走「丢弃控件、保留文本」**——`presentation-buttons.ts` 映射表第 ⑤ 档兜底；缺口在**插件侧**（平台与框架都支持，只是本插件未注册 interactive handler），通道设计见 issue #127 → [`docs/agents/interaction.md`](../../docs/agents/interaction.md) §「`callback` 按钮回流通道」
+改错了会出线上事故的结论，只留判据；为什么这样做查 CHANGELOG 与对应 commit / PR。
+
+- **锚点模型 = 显式锚点 or 主动**——**禁止重新引入 msg_id 池化选取**；无显式锚点一律走主动。
+- **反应式配额：本地不按次数阻断**——**禁止把 count 上限改回 preemptive 阻断**；count 只升不降；主出站路径须透传 logger。
+- **锚点失效兜底**——40034005 / 40034128 ⇒ 转主动重发一次；`httpStatus===0` 不重发；`passiveOnly` 不重发。
+- **typing 永不占主动额度，且绝不降级为主动形态**——锚点不可用 ⇒ **本轮停发**。
+- **ask_user 问题卡必须挂本轮显式锚点**——**禁止改回 SDK 直发**；**不得**让网关 `retryOnDeadAnchor` 兜底。
+- **Progress card 逐条快照**、**QQ 语音投递口径（体积制）**、**字形簇安全分块 / 上下文开销封顶**、**流式生命周期 / final 承接判定 / park** → 见下文「本目录特有的坑」对应小节。
+- **内联按钮作用域（`capabilities.inlineButtons`）**——提示词侧与出站侧共用 `resolveQQBotInlineButtonsScope` 一份结论（事实源说明见 [`src/README.md`](../README.md)）；出站侧 `resolvePresentationCapabilities`（`buttons:false` ⇒ 框架降级为纯文本）+ `renderPresentation`（会话级收窄 ⇒ **丢弃控件、保留正文**）。
+- **`callback` 控件当前走「丢弃控件、保留文本」**——`presentation-buttons.ts` 映射表第 ⑤ 档兜底；缺口在**插件侧**（平台与框架都支持，只是本插件未注册 interactive handler），通道设计见 issue #127。
 
 ## 本目录特有的坑
 

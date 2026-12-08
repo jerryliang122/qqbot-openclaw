@@ -20,7 +20,6 @@
  *   - pairing + 空名单 → 放行（长度判断在 pairing store 分支之前 ⇒ 配对挑战被跳过）
  *   - disabled → ctx.stop('access:policy_disabled')（总闸与 fail-open 无关）
  *
- * 叙事层见 docs/agents/config-and-credentials.md §「准入白名单空名单 fail-open」；
  * 结论层见 src/middleware/README.md。
  *
  * 运行方式: npx tsx tests/empty-allowlist-fail-open.test.ts
