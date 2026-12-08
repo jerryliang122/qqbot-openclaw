@@ -65,6 +65,7 @@ const REQUIRED_HEADINGS = [
   '### 配置面与凭据',
   '### Session key 与投递',
   '### 入站 custody',
+  '### 入站媒体事实',
   '### 出站锚点与配额',
   '### 群聊与 room_event',
   '### 交互面',
