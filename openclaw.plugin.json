@@ -62,7 +62,7 @@
               "disabled"
             ],
             "default": "allowlist",
-            "description": "私聊准入策略：pairing=配对码（allowFrom 为空时不施加限制、不发起配对，等于 open） | allowlist=白名单（allowFrom 为空时不施加限制，等于 open） | open=无条件开放（无需配置 allowFrom） | disabled=关闭"
+            "description": "私聊准入策略：pairing=配对码 | allowlist=白名单 | open=无条件开放 | disabled=关闭。注意框架侧宿主约束：allowFrom 必填且至少一项、不得使用 \"*\"、openid 须全大写。"
           },
           "allowFrom": {
             "type": "array",
@@ -76,7 +76,7 @@
                 }
               ]
             },
-            "description": "私聊白名单（openid；dmPolicy=allowlist/pairing 时生效；为空 ⇒ 不施加限制，等于开放；纯空白条目不算空、会照常拦截；大写 / qqbot: 前缀 / 空白变体自动归一后匹配，* 通配含 qqbot:* 变体）"
+            "description": "私聊白名单（openid；dmPolicy=allowlist/pairing 时生效）。注意框架侧宿主约束：openclaw 会为 qqbot 通道追加宿主 schema——allowFrom 必填且至少一项、不得使用 \"*\"、openid 须全大写（归一后匹配 qqbot: 前缀 / 空白变体）。插件内部的「空名单放行 / * 通配」语义在真实配置面上被框架先拦。"
           },
           "groupPolicy": {
             "type": "string",
@@ -524,7 +524,7 @@
                     "disabled"
                   ],
                   "default": "allowlist",
-                  "description": "私聊准入策略：pairing=配对码（allowFrom 为空时不施加限制、不发起配对，等于 open） | allowlist=白名单（allowFrom 为空时不施加限制，等于 open） | open=无条件开放（无需配置 allowFrom） | disabled=关闭"
+                  "description": "私聊准入策略：pairing=配对码 | allowlist=白名单 | open=无条件开放 | disabled=关闭。注意框架侧宿主约束：allowFrom 必填且至少一项、不得使用 \"*\"、openid 须全大写。"
                 },
                 "allowFrom": {
                   "type": "array",
@@ -538,7 +538,7 @@
                       }
                     ]
                   },
-                  "description": "私聊白名单（openid；dmPolicy=allowlist/pairing 时生效；为空 ⇒ 不施加限制，等于开放；纯空白条目不算空、会照常拦截；大写 / qqbot: 前缀 / 空白变体自动归一后匹配，* 通配含 qqbot:* 变体）"
+                  "description": "私聊白名单（openid；dmPolicy=allowlist/pairing 时生效）。注意框架侧宿主约束：openclaw 会为 qqbot 通道追加宿主 schema——allowFrom 必填且至少一项、不得使用 \"*\"、openid 须全大写（归一后匹配 qqbot: 前缀 / 空白变体）。插件内部的「空名单放行 / * 通配」语义在真实配置面上被框架先拦。"
                 },
                 "groupPolicy": {
                   "type": "string",
@@ -962,11 +962,11 @@
         },
         "dmPolicy": {
           "label": "QQ Bot 私聊准入策略",
-          "help": "pairing=配对码（allowFrom 为空时同样不施加限制、不发起配对）| allowlist=白名单（allowFrom 为空时不施加限制——默认安装即开放）| open=无条件开放（无需配置 allowFrom）| disabled=关闭私聊。"
+          "help": "pairing=配对码 | allowlist=白名单 | open=无条件开放 | disabled=关闭私聊。⚠️ 框架侧对 qqbot 通道有宿主约束：allowFrom 必填且至少一项、不得填 \"*\"、openid 须全大写。"
         },
         "allowFrom": {
           "label": "QQ Bot 私聊白名单",
-          "help": "允许私聊的用户 openid 列表。为空时不施加限制（所有人均可私聊）；纯空白条目（如 [\"\"])不算空、会照常拦截。openid 按账号隔离——A 账号的 openid 在 B 账号无效。大写、qqbot: 前缀或首尾空白会自动归一后匹配；含 * 即全放行（qqbot:* 变体同样生效）。"
+          "help": "允许私聊的用户 openid 列表（openid 按账号隔离——A 账号的 openid 在 B 账号无效）。⚠️ 框架侧对 qqbot 通道有宿主约束：allowFrom 为必填、至少一项、不得填 \"*\"、openid 须全大写（qqbot: 前缀与首尾空白会被归一）。"
         },
         "groupPolicy": {
           "label": "QQ Bot 群消息策略",
@@ -1048,7 +1048,7 @@
       "label": "QQ Bot",
       "description": "QQ Bot channel configuration with message support, cron jobs, and proactive messaging.",
       "preferOver": [
-        "qqbot"
+        "openclaw-qqbot"
       ]
     }
   }
