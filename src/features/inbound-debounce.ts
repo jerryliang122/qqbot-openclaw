@@ -284,7 +284,7 @@ function stripHistoryBlock(body: string): string {
  *
  * ⚠️ 不再有 `localMediaPaths`/`localMediaTypes`/`remoteMediaUrls` 平行数组
  * ——它们只为投影遗留 `Media*` 字段而存在（已随 #190 移除），且与 media
- * 数组下标不同源，合批时会把别的附件的本地路径安到当前附件上。
+ * 数组下标不同源，一旦参与 core 的按下标合并就会串位。
  */
 export function mergeProcessedAttachments(list: ProcessedAttachments[]): ProcessedAttachments {
   if (list.length === 1) return list[0]!;

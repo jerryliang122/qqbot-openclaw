@@ -52,13 +52,18 @@ export function buildCtxPayload(params: CtxPayloadParams): any {
    *
    * **归一化交给官方原语**（`toInboundMediaFacts`，`openclaw/plugin-sdk/channel-inbound`）：
    * 手写映射与框架的 `normalizeMediaFact` 语义会漂移（字段缺省、kind 推断、
-   * transcribed 归一），且插件侧再投影一次 `MediaPath`/`MediaPaths`/`MediaTypes`
-   * 等**遗留兼容字段**会与 facts 数组产生**索引错位**——core 的
-   * `resolveMediaFactsWithPrecedence` 按下标把遗留数组与 facts 合并，
-   * 而遗留数组只收录「有本地文件」的附件、facts 收录全部附件，两者下标
-   * 不同源 ⇒ 语音等无本地文件的附件会被安上别的附件的本地路径。
-   * 遗留字段已过 openclaw 的 removeAfter（2026-10-01），core 侧只作兼容读取，
-   * 新插件不应再构造（官方文档明确「New plugins should not construct or read them」）。
+   * transcribed 归一）。同时不再在 `extra` 里投影 `MediaPath`/`MediaPaths`/
+   * `MediaTypes` 等**遗留兼容字段**：它们已过 openclaw 的 removeAfter
+   * （2026-10-01），官方文档明确新插件不应构造（「New plugins should not
+   * construct or read them」）。
+   *
+   * 遗留数组与 facts 数组**下标不同源**（遗留数组只收录「有本地文件」的附件，
+   * facts 收录全部附件），一旦参与 core 的 `resolveMediaFactsWithPrecedence`
+   * 按下标合并就会串位。钉版 2026.11.12 实测：core 的 builder 会**用 facts
+   * 重投影遗留字段并覆盖 extra 里的旧值**，随后 `finalizeInboundContext` 再
+   * `stripLegacyMediaContextFields` 剥离 ⇒ 插件手写的遗留数组**从未参与合并**，
+   * `ctx.media` 始终正确（语音事实不会拿到图片的 path）。即：移除遗留字段是
+   * **清理 + 口径归一，不是修复已发生的错配**。
    *
    * 字段名必须是 path（不是 localPath）；url 用本地路径（QQ CDN URL 有时效）。
    */
@@ -194,8 +199,9 @@ export function buildCtxPayload(params: CtxPayloadParams): any {
       // ⚠️ 这里**不再**投影 MediaPath/MediaPaths/MediaTypes/MediaType/
       // MediaUrls/MediaUrl 等遗留兼容字段——媒体事实统一走 `media` 数组
       // （见上方 toInboundMediaFacts 注释）：遗留字段已过 openclaw 的
-      // removeAfter（2026-10-01），且它们与 facts 数组下标不同源
-      // （遗留数组只收录有本地文件的附件），core 合并时会串位。
+      // removeAfter（2026-10-01），官方文档明确新插件不应构造；且它们与
+      // facts 数组下标不同源（遗留数组只收录有本地文件的附件），
+      // 一旦参与 core 的按下标合并就会串位。
     },
   });
 }
