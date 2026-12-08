@@ -14,7 +14,7 @@
 | [group-and-room-event.md](group-and-room-event.md) | 群三模式、room_event、合批、可见回复模式、群历史窗口、群话题 | 动群聊策略、合批、唤醒判定 |
 | [durable-group-ingress.md](durable-group-ingress.md) | 群聊持久化入站：队列/租约、到达序排序、lane 串行、幂等、降级、**插件层 × core 层两层关系** | 动群聊入站缓冲、合批、排序、幂等 |
 | [interaction.md](interaction.md) | ask_user 按钮卡片、多题问答、`callback` 回流、webhook detached 派发 | 动按钮卡片、webhook 传输 |
-| [inbound.md](inbound.md) | 入站防抖、白名单回告、事件守卫、语音转录、限流 | 动中间件链、入站分类、附件处理 |
+| [inbound.md](inbound.md) | 入站防抖、白名单回告、事件守卫、语音转录、**媒体事实归一化口径（遗留 `Media*` 字段为何不再构造）**、限流 | 动中间件链、入站分类、附件处理 |
 | [chunking.md](chunking.md) | 字形簇安全分块、结构上下文开销封顶 | 动 `src/outbound/chunker.ts` / `grapheme.ts` |
 | [streaming.md](streaming.md) | 流式生命周期、段模型、final 承接判定、park 语义 | 动 `src/outbound/streaming-controller.ts` 或 dispatch 流式分支 |
 | [platform-capabilities.md](platform-capabilities.md) | QQ 平台语义：被动/主动/互动、流式通道、Markdown、OpenID、双传输、Telegram 对照 | 拿 Telegram 直觉套 QQ、设计平台交互时 |

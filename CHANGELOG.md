@@ -16,7 +16,7 @@
   - **改法**：归一化交给官方原语 `toInboundMediaFacts`（`openclaw/plugin-sdk/channel-inbound`，官方文档指定的媒体事实归一化入口），插件侧不再手写字段映射，也不再投影任何遗留字段——媒体事实**只走 `media` 数组**。官方原语的键集是 `MediaFact` 形状（`path` / `url` / `contentType` / `kind` / `fileName` / `sizeBytes` / `transcribed` / `messageId`），`transcribed` 恒为布尔（此前插件手写映射在未转写时**不带该键**，现为 `false`——core 侧两者等价，`resolveMediaFacts` 与 `projectMediaFacts` 都按 `=== true` 判定）。
   - **连带清理**：`ProcessedAttachments` 的 `localMediaPaths` / `localMediaTypes` / `remoteMediaUrls` 三个并行数组**删除**——它们**只为**投影上述遗留字段而存在，遗留字段移除后已无消费方。`src/middleware/attachment.ts` 相应只保留 `media` 一个结构化载体；`src/features/inbound-debounce.ts` 的 `mergeProcessedAttachments` 同步收窄（合批时 media facts 仍按消息顺序 concat，附件顺序与本地路径逐条保真）。
   - **行为影响**：**零行为变更**——本条是**清理 + 归一化口径归官方**，**不是**修复一个已发生的错配 bug。钉版 `2026.11.12` 实测（用 core 真实 `buildChannelInboundEventContext` 端到端复刻改动前的输入）：core 会**用 facts 重投影遗留字段并覆盖插件 `extra` 里的旧值**（`MediaPaths` 从 `["/tmp/img.png"]` 变成 facts 对齐的 `["", "/tmp/img.png"]`），随后 `finalizeInboundContext` 再 `stripLegacyMediaContextFields` 剥离 ⇒ 插件手写的遗留数组**从未参与按下标合并**，`ctx.media` 始终正确（语音事实不会拿到图片的 `path`）。`media` facts 的**内容**不变（同一批附件仍是同一组事实，只是归一化交给官方口径）。**不影响**正文装配（`- Images:` / `- Voice:` 元数据行读的是 `imageUrls` / `transcripts`，未动）、不影响出站媒体发送。**无需改配置。**
-  - **守卫**：`tests/ctx-media-facts.test.ts` 改写为断言官方归一化后的形状（逐字段断言，不再整对象 `deepEqual`），并新增一条**反向锁**——`ctxPayload` 与 `extra` 都不应再出现六个遗留字段（任何回潮必红）。
+  - **守卫**：`tests/ctx-media-facts.test.ts` 改写为断言官方归一化后的形状（逐字段断言，不再整对象 `deepEqual`），并新增一条**反向锁**——`ctxPayload` 与 `extra` 都不应再出现六个遗留字段（任何回潮必红）；反向锁的 mock **刻意携带已被删除的三个旧平行数组**，否则「条件投影」形态的回潮（基线原代码）条件恒为 falsy、投影分支不进、用例会误报通过（已实测：补齐后注入基线代码，该用例如期变红）。
 
 ---
 

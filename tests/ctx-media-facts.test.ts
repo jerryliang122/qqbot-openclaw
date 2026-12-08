@@ -36,8 +36,31 @@ const adapters = {
   buildInboundContext: (params: Record<string, unknown>) => params,
 } as never;
 
-function buildPayload(processedMedia: unknown) {
-  const ctx = { state: { processedAttachments: { media: processedMedia } }, signal: undefined } as never;
+/**
+ * mock 的 `processedAttachments` **刻意带上已被生产代码删除的三个旧平行数组**
+ * （`localMediaPaths` / `localMediaTypes` / `remoteMediaUrls`）。
+ *
+ * 为什么必须带：反向锁要挡住的是「遗留字段投影」的**回潮**，而基线代码的形态
+ * 是**条件投影**（`...(processed?.localMediaPaths?.length ? { MediaPaths: ... } : {})`）——
+ * 若 mock 不带这些数组，条件恒为 falsy，投影分支根本不会进，回潮会**静默通过**
+ * （实测：基线原代码在不带这些数组的 mock 下该用例仍绿）。
+ */
+function buildProcessedAttachments(processedMedia: unknown) {
+  const media = Array.isArray(processedMedia) ? (processedMedia as Array<Record<string, unknown>>) : [];
+  const withLocal = media.filter((m) => typeof m.localPath === 'string');
+  return {
+    media: processedMedia,
+    localMediaPaths: withLocal.map((m) => m.localPath as string),
+    localMediaTypes: withLocal.map((m) => m.contentType as string),
+    remoteMediaUrls: media.filter((m) => typeof m.remoteUrl === 'string').map((m) => m.remoteUrl as string),
+  };
+}
+
+function buildPayload(processedMedia: unknown, extraProcessed: Record<string, unknown> = {}) {
+  const ctx = {
+    state: { processedAttachments: { ...buildProcessedAttachments(processedMedia), ...extraProcessed } },
+    signal: undefined,
+  } as never;
   const msg = {
     replyTarget: { scope: 'c2c', targetId: 'user-1' },
     senderId: 'user-1',
@@ -116,9 +139,15 @@ test('语音转写失败（fallback）时 transcribed 为 false', () => {
 });
 
 test('不再投影遗留 Media* 兼容字段（已过 removeAfter，且与 facts 下标不同源）', () => {
-  const payload = buildPayload([
-    { kind: 'image', localPath: '/tmp/a.jpg', contentType: 'image/png' },
-  ]);
+  const media = [{ kind: 'image', localPath: '/tmp/a.jpg', contentType: 'image/png' }];
+
+  // 锁的前提自检：fixture 必须真的带着旧平行数组，否则「条件投影」形态的
+  // 回潮（基线原代码）条件恒为 falsy，用例会误报通过（见上方注释）。
+  const fixture = buildProcessedAttachments(media);
+  assert.deepEqual(fixture.localMediaPaths, ['/tmp/a.jpg']);
+  assert.deepEqual(fixture.localMediaTypes, ['image/png']);
+
+  const payload = buildPayload(media);
   for (const key of ['MediaPath', 'MediaPaths', 'MediaType', 'MediaTypes', 'MediaUrl', 'MediaUrls']) {
     assert.ok(!(key in payload), `ctxPayload 不应再携带遗留字段 ${key}`);
     assert.ok(!(key in (payload.extra as Record<string, unknown>)), `extra 不应再携带遗留字段 ${key}`);

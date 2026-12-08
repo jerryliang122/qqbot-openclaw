@@ -142,6 +142,11 @@ scripts/                  # 仓库工具脚本
 - **「dispatch 入口 → `markGroupTurnStarted` 零 await」是不变量**——evidence 只启动 promise、try 内取用。
 - **evidence 失败一律降级不传、绝不阻断派发**。
 
+### 入站媒体事实（[详情](docs/agents/inbound.md)）
+
+- **媒体事实归一化必须走官方原语 `toInboundMediaFacts`**（`openclaw/plugin-sdk/channel-inbound`）——禁止手写字段映射。
+- **禁止再构造 `Media*` 遗留兼容字段**（`MediaPath` / `MediaPaths` / `MediaTypes` / `MediaUrl` 等）——已过 `removeAfter`（2026-10-01），且与 `media` 数组下标不同源。
+
 ### 出站锚点与配额（[详情](docs/agents/outbound-and-quota.md)）
 
 - **锚点模型 = 显式锚点 or 主动**——**禁止重新引入 msg_id 池化选取**；无显式锚点一律走主动。
