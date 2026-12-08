@@ -454,6 +454,82 @@ async function main() {
     );
   });
 
+  // ── preferOver 守卫（channel owner 归属声明） ──────────────────────
+  //
+  // 背景：本仓库 fork 自上游时，manifest 带 `preferOver: ["qqbot"]`——
+  // 那个年代上游**内建**插件的 id 叫 `qqbot`，该声明用于压过内建版。
+  // 上游内建版已不存在后，这条声明变成**自引用**：框架在
+  // `plugin-auto-enable.prefer-over.ts` 里显式跳过 `other.pluginId ===
+  // entry.pluginId` 的候选 ⇒ 自引用是纯空操作，却长得像「我们声明了优先」。
+  //
+  // 现行约定：腾讯官方插件 `@tencent-connect/openclaw-qqbot` 的 plugin id 是
+  // `openclaw-qqbot`（channel id 同为 `qqbot`），是唯一真正提供同一 channel
+  // 的竞争者 ⇒ preferOver 指向它。
+  //
+  // 边界（openclaw 官方文档 docs/plugins/manifest/surfaces.md
+  // §「Replacing another channel plugin」）：preferOver **仅**在自动启用裁决
+  // 里生效，**不改用户配置键**；用户显式启用两个插件时框架保留用户选择并
+  // 报 duplicate channel 诊断，不静默替用户裁决。
+
+  /** 读 manifest 的 channelConfigs.qqbot.preferOver（原始字符串数组） */
+  function readPreferOver(): string[] {
+    const manifest = JSON.parse(
+      readFileSync(join(process.cwd(), 'openclaw.plugin.json'), 'utf-8'),
+    ) as { channelConfigs?: { qqbot?: { preferOver?: unknown } } };
+    const raw = manifest.channelConfigs?.qqbot?.preferOver;
+    if (raw === undefined) return [];
+    assert.ok(Array.isArray(raw), 'preferOver 必须是数组');
+    return (raw as unknown[]).map((v) => {
+      assert.strictEqual(typeof v, 'string', 'preferOver 的每一项都必须是字符串');
+      return v as string;
+    });
+  }
+
+  await test('preferOver 不含自引用（自引用是空操作，fork 遗留坑）', () => {
+    const manifest = JSON.parse(
+      readFileSync(join(process.cwd(), 'openclaw.plugin.json'), 'utf-8'),
+    ) as { id?: string };
+    const preferOver = readPreferOver();
+    assert.ok(
+      !preferOver.includes(manifest.id ?? ''),
+      `preferOver 不得包含本插件自己的 id（${manifest.id}）——框架显式跳过自引用候选，` +
+        '该声明是空操作；同时它暗示「我们压过了某个竞争者」，与事实不符',
+    );
+  });
+
+  await test('preferOver 只指向真实提供同一 channel 的竞争者', () => {
+    const preferOver = readPreferOver();
+    for (const target of preferOver) {
+      assert.ok(
+        target !== 'qqbot',
+        'preferOver 的目标是 plugin id（不是 channel id）——`qqbot` 是本插件自己的 id',
+      );
+    }
+    // 唯一真实竞争者：腾讯官方插件的 plugin id。
+    assert.ok(
+      preferOver.includes('openclaw-qqbot'),
+      'preferOver 应指向腾讯官方插件的 plugin id `openclaw-qqbot`（其 channel id 同为 qqbot）',
+    );
+  });
+
+  await test('preferOver 与 docs/agents 记载一致', () => {
+    const preferOver = readPreferOver();
+    const docPath = join(process.cwd(), 'docs', 'agents', 'config-and-credentials.md');
+    let doc: string;
+    try {
+      doc = readFileSync(docPath, 'utf-8');
+    } catch {
+      return; // 叙事层文件缺失时不阻塞（结论层已由上面两条守卫锁住）
+    }
+    if (!doc.includes('preferOver')) return; // 未记载 ⇒ 无一致性约束
+    for (const target of preferOver) {
+      assert.ok(
+        doc.includes(target),
+        `docs/agents/config-and-credentials.md 记载了 preferOver，但未提到当前目标 \`${target}\`——文档与 manifest 漂移`,
+      );
+    }
+  });
+
   // ── 字段覆盖完整性 ────────────────────────────────────────────────
 
   await test('schema 顶层覆盖 QQBotAccountConfig 的全部键', () => {

@@ -7,7 +7,7 @@
 | 文件 | 覆盖范围 | 何时必读 |
 |---|---|---|
 | [sdk-compat.md](sdk-compat.md) | openclaw 版本盯版、plugin-sdk 子路径增删、ambient stub、已弃用 SDK API、钉版判据 | 动 `openclaw/plugin-sdk/*` 引用、升级钉版、审批 native runtime |
-| [config-and-credentials.md](config-and-credentials.md) | 配置面、凭据读取、通道能力声明、manifest schema、群配置优先级链、**准入白名单空名单 fail-open（#132，默认安装即开放）** | 改 `src/types.ts` 配置类型、凭据路径、`capabilities`、准入策略文案 |
+| [config-and-credentials.md](config-and-credentials.md) | 配置面、凭据读取、通道能力声明、manifest schema、群配置优先级链、**准入白名单空名单 fail-open（#132，插件内部语义）**、**框架侧 `allowFrom` 宿主约束（必填 / 禁 `*` / 须全大写）**、**channel owner 归属与 `preferOver`** | 改 `src/types.ts` 配置类型、凭据路径、`capabilities`、准入策略文案 |
 | [session-and-dispatch.md](session-and-dispatch.md) | canonical session key 文法、route 文法、**11.x 队列/steering 语义（实测）**、10.5 指令/投递历史 | 动 session key 构造、路由回退、队列模式 / 指令准入 |
 | [ingress-custody.md](ingress-custody.md) | channelIngress admission evidence、spawn custody 契约、多参与者数组、群 busy 不变量 | 动 `src/dispatch/ingress-evidence.ts`、ctx-builder 的 channelIngress、合批参与者清单 |
 | [outbound-and-quota.md](outbound-and-quota.md) | 被动/主动配额、msg_id 锚点、锚点失效兜底、typing、进度卡、问题卡、媒体投递 | 动发送路径、配额扣减、媒体策略 |

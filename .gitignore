@@ -9,6 +9,7 @@ openclaw.json
 *.tgz
 *.log
 pnpm-lock.yaml.zcode/
+tmp/
 
 # ZCode local session files
 .zcode/
