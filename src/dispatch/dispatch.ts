@@ -1628,8 +1628,9 @@ function createStreamingController(
 /**
  * deliver 单次调用的回传结果——框架 ChannelDeliveryResult 的子集。
  * v1 只允许 messageIds / visibleReplySent 两个字段：suppression / ambiguous /
- * finalization / receipt / content 都不回传（finalization 的死锁原因见
- * deliverHandler 注释；其余字段会改变框架对该 payload 的结算语义）。
+ * finalization / receipt / content 都不回传（不用 finalization 的理由见
+ * deliverHandler 注释：本通道没有「返回时发送尚未发生、之后能拿到结果」的
+ * 场景；其余字段会改变框架对该 payload 的结算语义）。
  */
 type DeliveryResult = {
   messageIds?: string[];
@@ -1640,7 +1641,7 @@ type DeliveryResult = {
 interface SyncDeliveryScope {
   /** deliverCtx 的按调用拷贝：sendText / sendMedia 包装登记结果，debouncer 感知入队 */
   ctx: DeliverContext;
-  /** 本次调用内是否有文本进入防抖 debouncer（真正的发送在派发返回之后） */
+  /** 本次调用内是否有文本进入防抖 debouncer（窗口首条文本在 deliver 返回前已实际发出；并入窗口的后续文本在窗口到期才发送、结果未知） */
   enqueued: boolean;
   /** 本次调用把发送委托给了流式控制器等收集器看不到的通道 ⇒ 结算时刻结果未知 */
   unobserved: boolean;
