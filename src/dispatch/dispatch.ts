@@ -763,12 +763,12 @@ export async function dispatchToOpenClaw(
    * dispatch 结束后若 (deliver 失败 || dispatch 抛错) 且用户未收到任何可见回复，
    * 发送兜底消息，避免静默失败。
    *
-   * 投递结果回传（v1）：同步发送路径按「本次调用内实际发生的事」回传结算对象
+   * 投递结果回传（v1.1）：同步发送路径按「本次调用内实际发生的事」回传结算对象
    * （结算规则见 resolveDeliveryResult）；防抖入队 / 流式承接 / ask_user 卡片等
    * 结算时刻结果未知的路径维持 undefined（框架记 delivered，与改动前一致）。
-   * ⚠️ 不用框架 finalization 等真正的发送：文本防抖默认开启，真正的发送发生在
-   * 派发返回之后的 debouncer.flushAll——finalization Promise 会与框架对该结果
-   * 的等待互相 await，死锁。
+   * v1 不使用框架 finalization：本通道没有「返回时发送尚未发生、之后能拿到
+   * 结果」的场景——是否用 finalization 承接防抖窗口的后续文本属后续设计，
+   * 须单测验证时序后再定。
    */
   const deliverHandler = async (payload: DeliverPayload, info?: DeliverInfo): Promise<DeliveryResult | undefined> => {
     // 按调用作用域收集：多次 deliver 调用可能交错，禁止用模块级「当前调用」变量
@@ -832,9 +832,12 @@ export async function dispatchToOpenClaw(
         // ——终态化会让作答后的 partial/final 全被 isTerminal 守卫丢弃，
         // 用户看到问题卡片却看不到答案（PR #81 评审 N1）。
         if (streamingController?.isStaticSendMode) {
+          // flush 是收集器看不到的委托发送：结算时刻不能断言「不可见」
+          scope.unobserved = true;
           await streamingController.flushSegment({ signal: combinedAbortSignal, tolerant: true });
-        } else {
-          await streamingController?.closeSegment('ask_user', { signal: combinedAbortSignal });
+        } else if (streamingController) {
+          scope.unobserved = true;
+          await streamingController.closeSegment('ask_user', { signal: combinedAbortSignal });
         }
         // 前置文本发送失败 → 缓冲处于「未送达残留」状态。此时**不能**标记
         // 「内容已外部投递」：那会关掉终稿的 rescue 补发路径，作答后的
@@ -928,14 +931,15 @@ export async function dispatchToOpenClaw(
         const { questionId } = (payloadWithChannelData as any).channelData.askUser;
         const questions = parseMultiQuestionPrompt(text);
         if (questions) {
-          const scope = envelope.chatScope === 'group' ? 'group' as const : 'c2c' as const;
-          const sequential = scope === 'c2c';
+          // 局部名用 qScope：与外层 deliver 回传的收集器参数 scope 区分
+          const qScope = envelope.chatScope === 'group' ? 'group' as const : 'c2c' as const;
+          const sequential = qScope === 'c2c';
           // 先登记再发送，避免用户先点按钮时查无此单；锚点（本轮 inbound
           // 的 msg_id）一并登记——续卡 / 状态回执据此走被动回复。
           registerPendingMultiQuestion(
             account.accountId,
             questionId,
-            scope,
+            qScope,
             peerId,
             questions,
             undefined,
@@ -950,9 +954,12 @@ export async function dispatchToOpenClaw(
           // static 的 flush 走 tolerant：前置文本发送失败不终态化 controller
           // （PR #81 评审 N1）
           if (streamingController?.isStaticSendMode) {
+            // flush 是收集器看不到的委托发送：结算时刻不能断言「不可见」
+            scope.unobserved = true;
             await streamingController.flushSegment({ signal: combinedAbortSignal, tolerant: true });
-          } else {
-            await streamingController?.closeSegment('ask_user', { signal: combinedAbortSignal });
+          } else if (streamingController) {
+            scope.unobserved = true;
+            await streamingController.closeSegment('ask_user', { signal: combinedAbortSignal });
           }
           // 前置文本未送达 → 不标记「内容已外部投递」（保住终稿 rescue 路径）
           const preambleFailed = streamingController?.hasStaleBuffer === true;
@@ -1045,6 +1052,10 @@ export async function dispatchToOpenClaw(
       // 去重假设不成立——早退 return 会把通知吞掉，用户只见首分片后静默
       // （issue #8：静态流式首分片 1062 字符已发，模型超时后无任何提示）。
       if (streamingController?.hasStarted && !streamingController?.shouldFallbackToStatic) {
+        // 本次调用把文本发送委托给了流式控制器（absorbFinalText / flushSegment /
+        // finalize / closeSegment / sendFinalTailRemainder 都在本块内）——那些
+        // 发送不在收集器视野，结算时刻不能断言「不可见」（resolveDeliveryResult 规则 3）
+        scope.unobserved = true;
         // final 的未流出尾巴（usage footer 等）先**并入流式通道**，与正文合成
         // 同一条消息（QQ 无消息编辑 API，正文发出后不可追加；telegram 靠编辑
         // 最终消息实现同样效果）：stream → 前缀增长推入当前流式会话，随
@@ -1629,6 +1640,8 @@ interface SyncDeliveryScope {
   ctx: DeliverContext;
   /** 本次调用内是否有文本进入防抖 debouncer（真正的发送在派发返回之后） */
   enqueued: boolean;
+  /** 本次调用把发送委托给了流式控制器等收集器看不到的通道 ⇒ 结算时刻结果未知 */
+  unobserved: boolean;
   /** 本次调用内 deliver 抛错（catch 已计数 + 记日志）⇒ 结算时刻结果不明 */
   threw: boolean;
   /** 按规则表结算本次调用的回传值 */
@@ -1637,14 +1650,21 @@ interface SyncDeliveryScope {
 
 /**
  * 结算规则（按序判定，先命中先返回）：
- * 1. 有同步发送成功 ⇒ `{ messageIds, visibleReplySent: true }`（部分失败 /
- *    文本已入队不影响——用户已能看到至少一条真实消息）；
- * 2. 只有入队（无同步发送）⇒ undefined：真正的发送发生在派发返回之后的
- *    debouncer.flushAll，此刻结果未知，框架维持 delivered 记法（改动前现状）；
- * 3. 无入队、有同步发送且全部失败 ⇒ `{ visibleReplySent: false }`；
- * 4. 无任何发送（空 payload / turn 被取消 / 文本去重跳过 / 流式承接）⇒ undefined。
+ * 1. 有观测到的同步发送成功 ⇒ `{ messageIds, visibleReplySent: true }`（部分
+ *    失败 / 文本已入队 / 存在不可观测的委托发送都不影响——用户已能看到至少一条
+ *    真实消息，含「媒体发送失败」提示这类可见消息）；
+ * 2. 只有入队（无观测到的同步发送）⇒ undefined：真正的发送发生在派发返回之后
+ *    的 debouncer.flushAll，此刻结果未知，框架维持 delivered 记法（改动前现状）；
+ * 3. 有不可观测的委托发送（流式控制器承接 / sendFinalTailRemainder）⇒ undefined：
+ *    用户可能已看到那些发送的内容，此刻不能断言「不可见」；
+ * 4. 无入队、观测到的同步发送全部失败且无委托 ⇒ `{ visibleReplySent: false }`；
+ * 5. 无任何发送 ⇒ undefined。
  */
-function resolveDeliveryResult(results: readonly SendResult[], enqueued: boolean): DeliveryResult | undefined {
+function resolveDeliveryResult(
+  results: readonly SendResult[],
+  enqueued: boolean,
+  unobserved: boolean,
+): DeliveryResult | undefined {
   const ok = results.filter((r) => !r.error);
   if (ok.length > 0) {
     const ids = [...new Set(
@@ -1653,17 +1673,17 @@ function resolveDeliveryResult(results: readonly SendResult[], enqueued: boolean
     return ids.length > 0 ? { messageIds: ids, visibleReplySent: true } : { visibleReplySent: true };
   }
   if (enqueued) return undefined;
+  if (unobserved) return undefined;
   if (results.length > 0) return { visibleReplySent: false };
   return undefined;
 }
 
 /**
- * 按调用作用域建收集器：浅拷贝 deliverCtx，只包装 sendText / sendMedia
- * （先调原函数、登记结果、原样返回）与 debouncer（只为感知 enqueue 被调用过）。
- *
- * v1 已知观测边界：sendMediaUrls（deliver-pipeline）与 forwardMediaUrls（本文件）
- * 为了不与 trackOutbound 双重计数，直接调模块级 sendMedia、不经 ctx.sendMedia
- * ——这两条路径的媒体发送结果观测不到，相应 deliver 调用按「无同步发送」结算。
+ * 按调用作用域建收集器：浅拷贝 deliverCtx，包装 sendText / sendMedia（先调原
+ * 函数、登记结果、原样返回）、提供 onSendResult 回报钩子（sendMediaUrls /
+ * forwardMediaUrls 直接调模块级 sendMedia 的发送经此登记）、包装 debouncer
+ * （只为感知 enqueue 被调用过）。多次 deliver 调用可能交错——禁止用模块级
+ * 「当前调用」变量。
  */
 function createSyncDeliveryScope(base: DeliverContext): SyncDeliveryScope {
   const results: SendResult[] = [];
@@ -1674,8 +1694,9 @@ function createSyncDeliveryScope(base: DeliverContext): SyncDeliveryScope {
   const scope: SyncDeliveryScope = {
     ctx: {} as DeliverContext,
     enqueued: false,
+    unobserved: false,
     threw: false,
-    resolve: () => resolveDeliveryResult(results, scope.enqueued),
+    resolve: () => resolveDeliveryResult(results, scope.enqueued, scope.unobserved),
   };
   // DeliverDebouncer 有私有字段，结构化拷贝不可行；以原实例为原型建影子对象、
   // 仅覆写 enqueue，其余成员（enabled / flushAll / 私有状态）走原型链原样可用。
@@ -1692,6 +1713,7 @@ function createSyncDeliveryScope(base: DeliverContext): SyncDeliveryScope {
     ...base,
     sendText: (to, text) => base.sendText(to, text).then(record),
     sendMedia: (to, source, opts) => base.sendMedia(to, source, opts).then(record),
+    onSendResult: record,
     debouncer: shadowDebouncer,
   };
   return scope;
@@ -1735,6 +1757,9 @@ async function forwardMediaUrls(
         log: ctx.log,
         agentId: ctx.agentId,
       });
+      // 直接调模块级 sendMedia 的发送不经 ctx.sendMedia，收集器看不到——
+      // 经钩子登记（成功与失败都报），供 deliver 回传结算（不改任何计数）
+      ctx.onSendResult?.(result);
       if (result.error) {
         // 发送失败【不】标记已投递：sendMedia 失败时返回 {error} 而非抛错
         // （media-send 各失败路径均不 throw），无条件 add 会让
@@ -1747,6 +1772,8 @@ async function forwardMediaUrls(
       delivered.add(url);
     } catch (err) {
       failures++;
+      // sendMedia 抛错（拒绝而非 {error}）：同样登记为失败结果，供 deliver 回传结算
+      ctx.onSendResult?.({ error: err instanceof Error ? err.message : String(err) });
       log?.error(`media forward failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   }

@@ -6,16 +6,15 @@
  * 发生的事」回传结算对象（框架 ChannelDeliveryResult 的子集）。
  *
  * 规则表（resolveDeliveryResult，按序判定）：
- *   1. 有同步发送成功 ⇒ { messageIds, visibleReplySent: true }
- *   2. 无入队、有同步发送且全部失败 ⇒ { visibleReplySent: false }
- *   3. 有入队到防抖 debouncer ⇒ undefined（真发送发生在派发返回后的 flushAll）
- *   4. 无任何发送 ⇒ undefined（空 payload / 取消 / 去重跳过 / 流式承接）
- *   5. deliver 抛错 ⇒ undefined（结果不明）
+ *   1. 有观测到的同步发送成功 ⇒ { messageIds, visibleReplySent: true }
+ *      （媒体发送经 onSendResult 钩子观测——含「媒体失败提示」这类可见消息）
+ *   2. 有入队到防抖 debouncer ⇒ undefined（真发送发生在派发返回后的 flushAll）
+ *   3. 存在不可观测的委托发送（流式控制器承接 / sendFinalTailRemainder）⇒ undefined
+ *   4. 无入队、观测到的同步发送全部失败且无委托 ⇒ { visibleReplySent: false }
+ *   5. 无任何发送 / deliver 抛错 ⇒ undefined
  *
- * v1 已知观测边界（测试内显式断言）：deliverReply 的媒体路径（sendMediaUrls）与
- * forwardMediaUrls 为了不与 trackOutbound 双重计数，直接调模块级 sendMedia、不经
- * ctx.sendMedia——这两条路径的媒体发送结果观测不到；经 ctx.sendMedia 的语音路径
- * 的媒体 ID 可以回传。
+ * 流式控制器 / sendFinalTailRemainder 的调用点置位 unobserved：hasStarted 块
+ * 入口统一置位；块外另有 ask_user 单题 / 多题的前置 flush·closeSegment 两处。
  *
  * 运行方式: npx tsx tests/delivery-result.test.ts
  */
@@ -126,8 +125,8 @@ function makeAccount(opts: AccountOpts = {}): any {
   };
 }
 
-/** 注册 fake gateway：文本 / 媒体 / 语音 / 文件分别记账，可独立指定文本失败 */
-function installFakeGateway(opts: { failTexts?: boolean } = {}) {
+/** 注册 fake gateway：文本 / 媒体 / 语音 / 文件分别记账，可独立指定文本或媒体失败 */
+function installFakeGateway(opts: { failTexts?: boolean; failMedia?: boolean } = {}) {
   const sentTexts: Array<{ text: string; opts: any }> = [];
   const sentMedia: string[] = [];
   const sentVoices: string[] = [];
@@ -140,14 +139,17 @@ function installFakeGateway(opts: { failTexts?: boolean } = {}) {
     },
     sendMedia: async (target: any, source: string) => {
       sentMedia.push(source);
+      if (opts.failMedia) throw new Error('media upload failed');
       return { id: `media-${sentMedia.length}` };
     },
     sendVoice: async (target: any, source: any) => {
       sentVoices.push(typeof source === 'string' ? source : JSON.stringify(source));
+      if (opts.failMedia) throw new Error('voice upload failed');
       return { id: `voice-${sentVoices.length}` };
     },
     sendFile: async (target: any, source: string) => {
       sentFiles.push(source);
+      if (opts.failMedia) throw new Error('file upload failed');
       return { id: `file-${sentFiles.length}` };
     },
   } as any;
@@ -280,12 +282,12 @@ await test('同文本去重跳过（第二次 deliver）→ undefined', async ()
   assert.equal(sentTexts.length, 1, '文本只发一次');
 });
 
-// ── 媒体路径 ──
+// ── 媒体路径：onSendResult 钩子使模块级 sendMedia 可观测 ──
 
-group('媒体路径: ctx.sendMedia 可观测，模块级 sendMedia（v1 边界）不可观测');
+group('媒体路径: 经 onSendResult 钩子观测，假「不可见」消除');
 
-await test('媒体 + 文本同步发送 → 回传文本 messageId；媒体经模块级 sendMedia 不入 messageIds（v1 边界）', async () => {
-  const { sentTexts, sentFiles } = installFakeGateway();
+await test('媒体成功 + 附带文本发送失败 → { messageIds 含媒体 ID, visibleReplySent: true }', async () => {
+  const { sentTexts, sentFiles } = installFakeGateway({ failTexts: true });
   const dataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
   const { result } = await runDeliver({
     account: makeAccount(),
@@ -293,16 +295,86 @@ await test('媒体 + 文本同步发送 → 回传文本 messageId；媒体经�
   });
 
   assert.equal(sentFiles.length, 1, '媒体确实发出（经 deliverReply 的 sendMediaUrls；data URL 无显式 mediaKind ⇒ file 路由）');
-  assert.ok(sentTexts.some((s) => s.text === 'caption'), '附带文本同步发出（媒体路径不走 debounce）');
+  assert.ok(sentTexts.some((s) => s.text === 'caption'), '附带文本确实尝试过（失败）');
   assert.deepEqual(
     result,
-    { messageIds: ['txt-1'], visibleReplySent: true },
-    'visibleReplySent: true（用户已看到真实消息）；messageIds 只含可观测的文本 ID',
+    { messageIds: ['file-1'], visibleReplySent: true },
+    '用户看到了媒体 ⇒ 不得回传 false（修复前的假「不可见」）',
   );
+});
+
+await test('媒体 + 文本同步发送全部成功 → messageIds 按发送顺序含媒体与文本 ID', async () => {
+  const { sentFiles, sentTexts } = installFakeGateway();
+  const dataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const { result } = await runDeliver({
+    account: makeAccount(),
+    payload: { text: 'caption', mediaUrl: dataUrl },
+  });
+
+  assert.equal(sentFiles.length, 1);
+  assert.equal(sentTexts.length, 1);
+  assert.deepEqual(result, { messageIds: ['file-1', 'txt-1'], visibleReplySent: true });
+});
+
+await test('媒体全部失败 + 失败提示发送成功 → visibleReplySent: true（提示是用户确实看到的消息）', async () => {
+  const { sentTexts, sentFiles } = installFakeGateway({ failMedia: true });
+  const dataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const { result } = await runDeliver({
+    account: makeAccount(),
+    payload: { text: 'caption', mediaUrl: dataUrl },
+  });
+
+  assert.equal(sentFiles.length, 1, '媒体尝试过（失败）');
+  assert.ok(sentTexts.some((s) => s.text === 'caption'), '附带文本发出（媒体失败不拦截 caption）');
+  assert.ok(sentTexts.some((s) => s.text.includes('媒体发送失败')), '失败提示确实发出');
+  assert.deepEqual(
+    result,
+    { messageIds: ['txt-1', 'txt-2'], visibleReplySent: true },
+    'caption 与失败提示都成功（txt-1 / txt-2），用户看到了真实消息',
+  );
+});
+
+await test('媒体全部失败 + 失败提示也失败 → { visibleReplySent: false }（属实）', async () => {
+  const { sentTexts, sentFiles } = installFakeGateway({ failMedia: true, failTexts: true });
+  const dataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const { result } = await runDeliver({
+    account: makeAccount(),
+    payload: { text: 'caption', mediaUrl: dataUrl },
+  });
+
+  assert.equal(sentFiles.length, 1);
   assert.ok(
-    !(result as { messageIds?: string[] }).messageIds?.some((id) => id.startsWith('file-') || id.startsWith('media-')),
-    'v1 边界：模块级 sendMedia 的媒体 ID 观测不到（不与 trackOutbound 双重计数的前提下）',
+    sentTexts.some((s) => s.text === 'caption') && sentTexts.some((s) => s.text.includes('媒体发送失败')),
+    'caption 与失败提示都尝试过（均失败）；dispatch 末尾另有失败兜底消息的额外尝试，不属于本次 deliver 调用',
   );
+  assert.deepEqual(result, { visibleReplySent: false }, '用户确实什么都没看到 ⇒ 如实回传 false');
+});
+
+await test('流式控制器承接的调用 + 观测到的媒体失败 → undefined（不得假报不可见）', async () => {
+  // static 流式：首分片已在流内承接（缓冲），本次 deliver 的 final 被 absorb 承接、
+  // 其媒体转发失败且失败提示也失败——观测到的发送全部失败，但调用委托给了
+  // 流式控制器（缓冲文本的送达情况此刻未知）⇒ 不得回传 { visibleReplySent: false }
+  const { sentTexts, sentFiles } = installFakeGateway({ failMedia: true, failTexts: true });
+  _resetAdaptersCache();
+  let result: unknown;
+  const runtime = makeFakeRuntime({
+    dispatchReply: async (params2: any) => {
+      // 流式启动：partial 进入 static 缓冲（controller.hasStarted ⇒ true）
+      await params2.replyOptions?.onPartialReply?.({ text: '已流出内容' });
+      result = await params2.dispatcherOptions?.deliver?.(
+        { text: '已流出内容', mediaUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==' },
+        { kind: 'final' },
+      );
+      return { queuedFinal: true, counts: { final: 1 } };
+    },
+  });
+  const { msg, ctx } = makeMsgAndCtx();
+  const account: any = makeAccount();
+  account.config.streaming = { mode: 'partial', sendMode: 'static' };
+  await dispatchToOpenClaw(ctx, msg, account, runtime);
+
+  assert.ok(sentFiles.length >= 1, 'final 携带的媒体经 forwardMediaUrls 尝试过（失败）');
+  assert.equal(result, undefined, '委托发送不可观测 ⇒ undefined（修复前会假报 { visibleReplySent: false }）');
 });
 
 await test('语音意图经 ctx.sendMedia 成功 → 回传平台 messageId + visibleReplySent: true', async () => {
