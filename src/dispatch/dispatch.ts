@@ -16,7 +16,7 @@ import type { ResolvedQQBotAccount } from '../types.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
 import { buildEnvelope } from './envelope-builder.js';
 import { assembleBody, type AssembledBody } from './body-assembler.js';
-import { sendText, getGateway } from '../outbound/outbound-service.js';
+import { sendText, getGateway, type SendResult } from '../outbound/outbound-service.js';
 import { sendQuestionMessage } from '../outbound/question-send.js';
 import { sendMedia } from '../outbound/media-send.js';
 import { deliverReply, resolveMediaUrls, formatMediaFailureNotice, type DeliverPayload, type DeliverInfo, type DeliverContext } from '../outbound/deliver-pipeline.js';
@@ -762,8 +762,29 @@ export async function dispatchToOpenClaw(
    * 失败语义（对齐 telegram）：捕获后计数并记录日志，不中断后续 payload；
    * dispatch 结束后若 (deliver 失败 || dispatch 抛错) 且用户未收到任何可见回复，
    * 发送兜底消息，避免静默失败。
+   *
+   * 投递结果回传（v1）：同步发送路径按「本次调用内实际发生的事」回传结算对象
+   * （结算规则见 resolveDeliveryResult）；防抖入队 / 流式承接 / ask_user 卡片等
+   * 结算时刻结果未知的路径维持 undefined（框架记 delivered，与改动前一致）。
+   * ⚠️ 不用框架 finalization 等真正的发送：文本防抖默认开启，真正的发送发生在
+   * 派发返回之后的 debouncer.flushAll——finalization Promise 会与框架对该结果
+   * 的等待互相 await，死锁。
    */
-  const deliverHandler = async (payload: DeliverPayload, info?: DeliverInfo): Promise<void> => {
+  const deliverHandler = async (payload: DeliverPayload, info?: DeliverInfo): Promise<DeliveryResult | undefined> => {
+    // 按调用作用域收集：多次 deliver 调用可能交错，禁止用模块级「当前调用」变量
+    const scope = createSyncDeliveryScope(deliverCtx);
+    await deliverPayloadOnce(payload, info, scope);
+    // deliver 抛错 ⇒ 结算时刻结果不明，不回传结算对象（catch 内已计数 + 记日志）
+    if (scope.threw) return undefined;
+    return scope.resolve();
+  };
+
+  /** deliver 主体：与拆分前逐行等价，只有 deliverCtx 引用改走 scope.ctx */
+  const deliverPayloadOnce = async (
+    payload: DeliverPayload,
+    info: DeliverInfo | undefined,
+    scope: SyncDeliveryScope,
+  ): Promise<void> => {
     try {
       const kind = (info as any)?.kind as string | undefined;
       const text = payload.text?.trim() ?? '';
@@ -1010,11 +1031,11 @@ export async function dispatchToOpenClaw(
           // 已取消的 turn 不发语音（TTS 合成 + 投递都是耗时操作，取消后仍发
           // 等于把用户已经放弃的回复推过去——PR #81 复审 R1）
           if (!combinedAbortSignal.aborted) {
-            await deliverReply(payload, info, deliverCtx);
+            await deliverReply(payload, info, scope.ctx);
           }
         } else if (!combinedAbortSignal.aborted) {
           // 已取消的 turn 不发附件（PR #81 评审 N3：取消后仍收到媒体）
-          outboundSendFail += await forwardMediaUrls(payload, deliverCtx, deliveredMediaUrls, dlog, combinedAbortSignal);
+          outboundSendFail += await forwardMediaUrls(payload, scope.ctx, deliveredMediaUrls, dlog, combinedAbortSignal);
         }
       }
 
@@ -1062,7 +1083,7 @@ export async function dispatchToOpenClaw(
             if (streamingController.currentPhase === 'failed' && text && payload.isError !== true) {
               dlog?.warn(`parked finalize send failed — delivering final via default path chars=${text.length}`);
               const rescuePayload = filterDeliveredMedia(payload, deliveredMediaUrls);
-              await deliverReply(rescuePayload, info, deliverCtx);
+              await deliverReply(rescuePayload, info, scope.ctx);
               deliveredTexts.add(text);
               return;
             }
@@ -1104,7 +1125,7 @@ export async function dispatchToOpenClaw(
         // 不标记（forwardMediaUrls 内处理）并计入失败统计（评审 M1）。
         if ((kind === 'final' || kind === 'tool') && !combinedAbortSignal.aborted) {
           // 已取消的 turn 不发附件（PR #81 评审 N3：取消后仍收到媒体）
-          outboundSendFail += await forwardMediaUrls(payload, deliverCtx, deliveredMediaUrls, dlog, combinedAbortSignal);
+          outboundSendFail += await forwardMediaUrls(payload, scope.ctx, deliveredMediaUrls, dlog, combinedAbortSignal);
         }
         if (payload.isError === true) {
           dlog?.info(`run-failure notice bypasses streaming dedup (kind=${kind ?? 'none'} textLen=${text.length})`);
@@ -1133,17 +1154,19 @@ export async function dispatchToOpenClaw(
       // ── 4. tool 媒体：立即转发（static 流式路径已在上方 flush 文本）──
       if (kind === 'tool') {
         if (!combinedAbortSignal.aborted) {
-          outboundSendFail += await forwardMediaUrls(payload, deliverCtx, deliveredMediaUrls, dlog, combinedAbortSignal);
+          outboundSendFail += await forwardMediaUrls(payload, scope.ctx, deliveredMediaUrls, dlog, combinedAbortSignal);
         }
         return;
       }
 
       // ── 5. 默认路径：过滤已发媒体 + 发送 ──
       const filteredPayload = filterDeliveredMedia(payload, deliveredMediaUrls);
-      await deliverReply(filteredPayload, info, deliverCtx);
+      await deliverReply(filteredPayload, info, scope.ctx);
       if (text) deliveredTexts.add(text);
     } catch (err) {
       deliverErrorCount++;
+      // 结算时刻结果不明 ⇒ deliverHandler 对本次调用回传 undefined（框架维持 delivered 记法）
+      scope.threw = true;
       dlog?.error(`deliver error: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
@@ -1586,6 +1609,93 @@ function createStreamingController(
 }
 
 // ── 辅助函数 ──
+
+// ── deliver 投递结果回传（v1）──
+
+/**
+ * deliver 单次调用的回传结果——框架 ChannelDeliveryResult 的子集。
+ * v1 只允许 messageIds / visibleReplySent 两个字段：suppression / ambiguous /
+ * finalization / receipt / content 都不回传（finalization 的死锁原因见
+ * deliverHandler 注释；其余字段会改变框架对该 payload 的结算语义）。
+ */
+type DeliveryResult = {
+  messageIds?: string[];
+  visibleReplySent: boolean;
+};
+
+/** deliver 单次调用的同步发送结果收集器（作用域 = 一次 deliverHandler 调用） */
+interface SyncDeliveryScope {
+  /** deliverCtx 的按调用拷贝：sendText / sendMedia 包装登记结果，debouncer 感知入队 */
+  ctx: DeliverContext;
+  /** 本次调用内是否有文本进入防抖 debouncer（真正的发送在派发返回之后） */
+  enqueued: boolean;
+  /** 本次调用内 deliver 抛错（catch 已计数 + 记日志）⇒ 结算时刻结果不明 */
+  threw: boolean;
+  /** 按规则表结算本次调用的回传值 */
+  resolve: () => DeliveryResult | undefined;
+}
+
+/**
+ * 结算规则（按序判定，先命中先返回）：
+ * 1. 有同步发送成功 ⇒ `{ messageIds, visibleReplySent: true }`（部分失败 /
+ *    文本已入队不影响——用户已能看到至少一条真实消息）；
+ * 2. 只有入队（无同步发送）⇒ undefined：真正的发送发生在派发返回之后的
+ *    debouncer.flushAll，此刻结果未知，框架维持 delivered 记法（改动前现状）；
+ * 3. 无入队、有同步发送且全部失败 ⇒ `{ visibleReplySent: false }`；
+ * 4. 无任何发送（空 payload / turn 被取消 / 文本去重跳过 / 流式承接）⇒ undefined。
+ */
+function resolveDeliveryResult(results: readonly SendResult[], enqueued: boolean): DeliveryResult | undefined {
+  const ok = results.filter((r) => !r.error);
+  if (ok.length > 0) {
+    const ids = [...new Set(
+      ok.map((r) => r.messageId).filter((id): id is string => typeof id === 'string' && id.length > 0),
+    )];
+    return ids.length > 0 ? { messageIds: ids, visibleReplySent: true } : { visibleReplySent: true };
+  }
+  if (enqueued) return undefined;
+  if (results.length > 0) return { visibleReplySent: false };
+  return undefined;
+}
+
+/**
+ * 按调用作用域建收集器：浅拷贝 deliverCtx，只包装 sendText / sendMedia
+ * （先调原函数、登记结果、原样返回）与 debouncer（只为感知 enqueue 被调用过）。
+ *
+ * v1 已知观测边界：sendMediaUrls（deliver-pipeline）与 forwardMediaUrls（本文件）
+ * 为了不与 trackOutbound 双重计数，直接调模块级 sendMedia、不经 ctx.sendMedia
+ * ——这两条路径的媒体发送结果观测不到，相应 deliver 调用按「无同步发送」结算。
+ */
+function createSyncDeliveryScope(base: DeliverContext): SyncDeliveryScope {
+  const results: SendResult[] = [];
+  const record = (result: SendResult): SendResult => {
+    results.push(result);
+    return result;
+  };
+  const scope: SyncDeliveryScope = {
+    ctx: {} as DeliverContext,
+    enqueued: false,
+    threw: false,
+    resolve: () => resolveDeliveryResult(results, scope.enqueued),
+  };
+  // DeliverDebouncer 有私有字段，结构化拷贝不可行；以原实例为原型建影子对象、
+  // 仅覆写 enqueue，其余成员（enabled / flushAll / 私有状态）走原型链原样可用。
+  let shadowDebouncer: DeliverDebouncer | undefined;
+  if (base.debouncer) {
+    const original = base.debouncer;
+    shadowDebouncer = Object.create(original) as DeliverDebouncer;
+    shadowDebouncer.enqueue = (targetId: string, text: string) => {
+      scope.enqueued = true;
+      return original.enqueue(targetId, text);
+    };
+  }
+  scope.ctx = {
+    ...base,
+    sendText: (to, text) => base.sendText(to, text).then(record),
+    sendMedia: (to, source, opts) => base.sendMedia(to, source, opts).then(record),
+    debouncer: shadowDebouncer,
+  };
+  return scope;
+}
 
 /**
  * 提取 payload 中的媒体 URL 并逐个发送（去重），返回发送失败数。

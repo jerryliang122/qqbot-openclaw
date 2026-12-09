@@ -10,6 +10,13 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **deliver 回传投递结果（v1：同步发送路径）**：钉版框架对 deliver 返回值的结算规则是「非对象一律记 `delivered`」——此前 `deliverHandler` 恒返回 `void`，底层发送失败时框架侧仍记已投递，失败只是插件本地计数。现在 `deliverHandler` 按「本次调用内实际发生的事」回传框架 `ChannelDeliveryResult` 的子集：**有同步发送成功 ⇒ `{ messageIds, visibleReplySent: true }`**（成功的 messageId 去重、跳过 undefined）；**无入队且同步发送全部失败 ⇒ `{ visibleReplySent: false }`**（框架不再记成功 message_sent）；**防抖入队 / 无任何发送（空 payload、turn 取消、文本去重跳过、流式承接）/ deliver 抛错 ⇒ `undefined`**（框架记 delivered，与改动前一致）。实现按调用作用域收集——每次调用浅拷贝 deliverCtx、只包装 `sendText` / `sendMedia`（先调原函数、登记结果、原样返回）与 `debouncer`（感知 enqueue），多次 deliver 调用交错互不污染。
+  - **为什么不用 `finalization`**：纯文本默认走防抖合并，真正的发送发生在派发返回之后的 `debouncer.flushAll()`——finalization Promise 与框架对该结果的等待互相 await 会死锁。回传对象**只允许** `messageIds` / `visibleReplySent` 两个字段（不返回 `suppression` / `ambiguous` / `receipt` / `content`）。
+  - **行为不变**：失败语义（不抛错、不中断后续 payload）、`outboundSendOk` / `outboundSendFail` 计数、`trackOutbound`、dispatch 末尾的失败兜底消息、流式路径（StreamingController 的 absorb / flushSegment / sendStatic / park）、ask_user / 审批卡等网关直发分支全部维持原状。框架侧「不可见」结果只改变计数——本通道的消费路径（legacy-sdk-reply-dispatch）不消费 `anyVisibleDelivered`，无额外行为联动。
+  - **v1 未覆盖**（相应调用回传 `undefined` 或 `messageIds` 只含文本 ID）：① 防抖合并的纯文本路径——真发送在 flush，结算时刻结果未知；② `sendMediaUrls`（deliver-pipeline）与 `forwardMediaUrls` 的媒体发送——两者为避免与 `trackOutbound` 双重计数直接调模块级 `sendMedia`、不经 `ctx.sendMedia`，发送结果在 ctx 边界观测不到（经 `ctx.sendMedia` 的语音意图路径可以回传）；③ 流式路径与卡片类发送本就不在本次范围。守卫：`tests/delivery-result.test.ts`。
+
 ### 文档
 
 - **文档体系收敛：根 `AGENTS.md` 瘦身（16KB → 9KB）+ 移除独立设计文档层**。① 根文件只留「上手必需」（构建 / 测试 / 提交 / 安全）与**没有测试守卫**的几条红线（`preload.cjs` 不可删改名、tsup `sanitizeDist()` 不可剥、`capabilities.nativeCommands` 刻意不声明、别拿 Telegram 直觉套 QQ）；原「Key gotchas」其余红线的判据改由各模块 `README.md` 的「相关红线」小节**自含**承接（只有判据，一两行一条）。② 删除 `docs/agents/`（13 篇）、`docs/` 根下 4 份历史报告与 `docs/superpowers/`（3 份）——**历史与决策一律以 CHANGELOG、commit 与 PR 为准**，不再维护平行叙事；删除前的完整内容在 git 历史（提交 `d519151`）。删除前已把其中仅有的「现行 / 未决」内容接走：c2c「跨用户 steering 尚未真机验证」提示（`src/dispatch/README.md`）、持久化入站已知限制与入队 await 语义（`src/features/README.md`）、QQ 官方文档入口（根 `AGENTS.md`）。③ 模块 README、源码注释与测试里指向文档层的引用全部清理（约 120 处），并修正若干早已悬空的引用。守卫 `tests/agents-md-budget.test.ts`：硬上限 18KB → 10KB；移除只校验文档漂移的 `preferOver 与 docs/agents 记载一致` 用例（结论层断言保留）。**零行为变更**（`src/` 仅注释与一条日志文案改动）。

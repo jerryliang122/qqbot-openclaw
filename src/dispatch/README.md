@@ -46,3 +46,4 @@
 - **媒体事实只走 `media` 数组**（issue #190）——归一化交给官方 `toInboundMediaFacts`（`openclaw/plugin-sdk/channel-inbound`），禁止再投影 `Media*` 遗留兼容字段；判据见上文「相关红线」。构造点：`src/dispatch/ctx-builder.ts`。
 - **合并载体 = 按「本地到达戳」排序后最后一条消息的 ctx**（排序权威与捕获实现见 [`src/features/arrival-stamp.ts`](../features/arrival-stamp.ts)，#144 群路径 / #156 c2c 路径 / #159 durable 路径）——中间件链并发执行（附件下载单次 `timeoutMs: 120_000`），链尾入队顺序 ≠ 链前到达顺序；平台 timestamp 是 RFC3339、官方示例精度只到秒且不保证投递顺序，不能当到达序用。
 - **`#ROBOT1.0_<id>! ` 前缀是框架 `formatRoomEventLine` 把消息 id 合并进正文**，不是平台塞进 content。修复方向是改写格式（传 `AmbientTranscriptBody`）而非剥离入站正文。**刻意不设 `AmbientTranscriptWatermarkKey`**——那是 telegram 专属路径。
+- **deliver 要按「本次调用内」如实回传投递结果（v1 只覆盖同步发送路径）**——判据：有同步发送成功 ⇒ `{messageIds, visibleReplySent:true}`；无入队且同步发送全失败 ⇒ `{visibleReplySent:false}`；防抖入队 / 无任何发送 / deliver 抛错 ⇒ `undefined`（框架记 delivered，维持现状）。**禁止用 `finalization` 等真正的发送**——纯文本默认走防抖合并，真正的发送发生在派发返回之后的 flushAll，finalization 与框架对该结果的等待互相 await 会死锁；回传对象只允许 `messageIds` / `visibleReplySent` 两个字段。
