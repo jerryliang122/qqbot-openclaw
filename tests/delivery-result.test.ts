@@ -22,6 +22,8 @@
  */
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 
 let passed = 0;
 let failed = 0;
@@ -420,8 +422,10 @@ await test('语音意图经 ctx.sendMedia 成功 → 回传平台 messageId + vi
   // SILK base64 被 resolveOutboundMediaKind 推断为 file ⇒ 走 gw.sendFile（非 voice 气泡）。
   // 本用例守的是「经 ctx.sendMedia 的发送，其结果可以回传」——平台 ID 出现在 messageIds。
   const { sentTexts, sentVoices, sentFiles } = installFakeGateway();
-  // isTtsPathSafe 走 realpathSync：TTS 产物必须是真实存在的 /tmp 下文件
-  const ttsAudioPath = `/tmp/opencode/delivery-result-tts-${Date.now()}.silk`;
+  // isTtsPathSafe 走 realpathSync：TTS 产物必须是真实存在的文件，且路径在白名单
+  // （os.tmpdir()）内。用仓库约定的 mkdtemp 临时目录，不依赖任何机器的本机布局。
+  const ttsDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qqbot-delivery-tts-'));
+  const ttsAudioPath = path.join(ttsDir, 'tts-out.silk');
   fs.writeFileSync(ttsAudioPath, 'fake-silk-bytes');
   const tts = {
     textToSpeech: async () => ({ audioPath: ttsAudioPath }),
@@ -441,7 +445,7 @@ await test('语音意图经 ctx.sendMedia 成功 → 回传平台 messageId + vi
     assert.equal(sentTexts.length, 0, '语音意图处理成功后不再重复发文本');
     assert.deepEqual(result, { messageIds: ['file-1'], visibleReplySent: true }, 'ctx.sendMedia 的发送 ID 可以回传');
   } finally {
-    fs.rmSync(ttsAudioPath, { force: true });
+    fs.rmSync(ttsDir, { recursive: true, force: true });
   }
 });
 
