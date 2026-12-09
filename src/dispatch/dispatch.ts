@@ -642,6 +642,8 @@ export async function dispatchToOpenClaw(
     ? new DeliverDebouncer(debounceConfig, async (targetId, mergedText) => {
         const result = await sendText({ to: targetId, text: mergedText, accountId: account.accountId, replyToId: envelope.messageId, account });
         trackOutbound(result, 'debounce');
+        // 结果回传给首条入队方（enqueue 在 flush 后 resolve），计数口径不变
+        return result;
       }, dlog)
     : undefined;
 
@@ -763,27 +765,28 @@ export async function dispatchToOpenClaw(
    * dispatch 结束后若 (deliver 失败 || dispatch 抛错) 且用户未收到任何可见回复，
    * 发送兜底消息，避免静默失败。
    *
-   * 投递结果回传（v1.1）：同步发送路径按「本次调用内实际发生的事」回传结算对象
-   * （结算规则见 resolveDeliveryResult）；防抖入队 / 流式承接 / ask_user 卡片等
-   * 结算时刻结果未知的路径维持 undefined（框架记 delivered，与改动前一致）。
-   * v1 不使用框架 finalization：本通道没有「返回时发送尚未发生、之后能拿到
-   * 结果」的场景——是否用 finalization 承接防抖窗口的后续文本属后续设计，
-   * 须单测验证时序后再定。
+   * 投递结果回传（v1.2）：同步发送路径按「本次调用内实际发生的事」回传结算
+   * 对象（结算规则见 resolveDeliveryResult）；防抖窗口首条文本在 deliver 返回
+   * 前已实际发出（enqueue 在 flush 后 resolve），其结果如实回传；并入窗口的
+   * 后续文本、流式承接 / ask_user 卡片等结算时刻结果未知的路径维持 undefined
+   * （框架记 delivered，与改动前一致）。v1 不使用框架 finalization：本通道
+   * 没有「返回时发送尚未发生、之后能拿到结果」的场景——是否用 finalization
+   * 承接并入窗口的后续文本属后续设计，须单测验证时序后再定。
    */
   const deliverHandler = async (payload: DeliverPayload, info?: DeliverInfo): Promise<DeliveryResult | undefined> => {
     // 按调用作用域收集：多次 deliver 调用可能交错，禁止用模块级「当前调用」变量
-    const scope = createSyncDeliveryScope(deliverCtx);
-    await deliverPayloadOnce(payload, info, scope);
+    const delivery = createSyncDeliveryScope(deliverCtx);
+    await deliverPayloadOnce(payload, info, delivery);
     // deliver 抛错 ⇒ 结算时刻结果不明，不回传结算对象（catch 内已计数 + 记日志）
-    if (scope.threw) return undefined;
-    return scope.resolve();
+    if (delivery.threw) return undefined;
+    return delivery.resolve();
   };
 
-  /** deliver 主体：与拆分前逐行等价，只有 deliverCtx 引用改走 scope.ctx */
+  /** deliver 主体：与拆分前逐行等价，只有 deliverCtx 引用改走 delivery.ctx */
   const deliverPayloadOnce = async (
     payload: DeliverPayload,
     info: DeliverInfo | undefined,
-    scope: SyncDeliveryScope,
+    delivery: SyncDeliveryScope,
   ): Promise<void> => {
     try {
       const kind = (info as any)?.kind as string | undefined;
@@ -833,10 +836,10 @@ export async function dispatchToOpenClaw(
         // 用户看到问题卡片却看不到答案（PR #81 评审 N1）。
         if (streamingController?.isStaticSendMode) {
           // flush 是收集器看不到的委托发送：结算时刻不能断言「不可见」
-          scope.unobserved = true;
+          delivery.unobserved = true;
           await streamingController.flushSegment({ signal: combinedAbortSignal, tolerant: true });
         } else if (streamingController) {
-          scope.unobserved = true;
+          delivery.unobserved = true;
           await streamingController.closeSegment('ask_user', { signal: combinedAbortSignal });
         }
         // 前置文本发送失败 → 缓冲处于「未送达残留」状态。此时**不能**标记
@@ -931,15 +934,14 @@ export async function dispatchToOpenClaw(
         const { questionId } = (payloadWithChannelData as any).channelData.askUser;
         const questions = parseMultiQuestionPrompt(text);
         if (questions) {
-          // 局部名用 qScope：与外层 deliver 回传的收集器参数 scope 区分
-          const qScope = envelope.chatScope === 'group' ? 'group' as const : 'c2c' as const;
-          const sequential = qScope === 'c2c';
+          const scope = envelope.chatScope === 'group' ? 'group' as const : 'c2c' as const;
+          const sequential = scope === 'c2c';
           // 先登记再发送，避免用户先点按钮时查无此单；锚点（本轮 inbound
           // 的 msg_id）一并登记——续卡 / 状态回执据此走被动回复。
           registerPendingMultiQuestion(
             account.accountId,
             questionId,
-            qScope,
+            scope,
             peerId,
             questions,
             undefined,
@@ -955,10 +957,10 @@ export async function dispatchToOpenClaw(
           // （PR #81 评审 N1）
           if (streamingController?.isStaticSendMode) {
             // flush 是收集器看不到的委托发送：结算时刻不能断言「不可见」
-            scope.unobserved = true;
+            delivery.unobserved = true;
             await streamingController.flushSegment({ signal: combinedAbortSignal, tolerant: true });
           } else if (streamingController) {
-            scope.unobserved = true;
+            delivery.unobserved = true;
             await streamingController.closeSegment('ask_user', { signal: combinedAbortSignal });
           }
           // 前置文本未送达 → 不标记「内容已外部投递」（保住终稿 rescue 路径）
@@ -1038,11 +1040,11 @@ export async function dispatchToOpenClaw(
           // 已取消的 turn 不发语音（TTS 合成 + 投递都是耗时操作，取消后仍发
           // 等于把用户已经放弃的回复推过去——PR #81 复审 R1）
           if (!combinedAbortSignal.aborted) {
-            await deliverReply(payload, info, scope.ctx);
+            await deliverReply(payload, info, delivery.ctx);
           }
         } else if (!combinedAbortSignal.aborted) {
           // 已取消的 turn 不发附件（PR #81 评审 N3：取消后仍收到媒体）
-          outboundSendFail += await forwardMediaUrls(payload, scope.ctx, deliveredMediaUrls, dlog, combinedAbortSignal);
+          outboundSendFail += await forwardMediaUrls(payload, delivery.ctx, deliveredMediaUrls, dlog, combinedAbortSignal);
         }
       }
 
@@ -1055,7 +1057,7 @@ export async function dispatchToOpenClaw(
         // 本次调用把文本发送委托给了流式控制器（absorbFinalText / flushSegment /
         // finalize / closeSegment / sendFinalTailRemainder 都在本块内）——那些
         // 发送不在收集器视野，结算时刻不能断言「不可见」（resolveDeliveryResult 规则 3）
-        scope.unobserved = true;
+        delivery.unobserved = true;
         // final 的未流出尾巴（usage footer 等）先**并入流式通道**，与正文合成
         // 同一条消息（QQ 无消息编辑 API，正文发出后不可追加；telegram 靠编辑
         // 最终消息实现同样效果）：stream → 前缀增长推入当前流式会话，随
@@ -1094,7 +1096,7 @@ export async function dispatchToOpenClaw(
             if (streamingController.currentPhase === 'failed' && text && payload.isError !== true) {
               dlog?.warn(`parked finalize send failed — delivering final via default path chars=${text.length}`);
               const rescuePayload = filterDeliveredMedia(payload, deliveredMediaUrls);
-              await deliverReply(rescuePayload, info, scope.ctx);
+              await deliverReply(rescuePayload, info, delivery.ctx);
               deliveredTexts.add(text);
               return;
             }
@@ -1136,7 +1138,7 @@ export async function dispatchToOpenClaw(
         // 不标记（forwardMediaUrls 内处理）并计入失败统计（评审 M1）。
         if ((kind === 'final' || kind === 'tool') && !combinedAbortSignal.aborted) {
           // 已取消的 turn 不发附件（PR #81 评审 N3：取消后仍收到媒体）
-          outboundSendFail += await forwardMediaUrls(payload, scope.ctx, deliveredMediaUrls, dlog, combinedAbortSignal);
+          outboundSendFail += await forwardMediaUrls(payload, delivery.ctx, deliveredMediaUrls, dlog, combinedAbortSignal);
         }
         if (payload.isError === true) {
           dlog?.info(`run-failure notice bypasses streaming dedup (kind=${kind ?? 'none'} textLen=${text.length})`);
@@ -1165,19 +1167,19 @@ export async function dispatchToOpenClaw(
       // ── 4. tool 媒体：立即转发（static 流式路径已在上方 flush 文本）──
       if (kind === 'tool') {
         if (!combinedAbortSignal.aborted) {
-          outboundSendFail += await forwardMediaUrls(payload, scope.ctx, deliveredMediaUrls, dlog, combinedAbortSignal);
+          outboundSendFail += await forwardMediaUrls(payload, delivery.ctx, deliveredMediaUrls, dlog, combinedAbortSignal);
         }
         return;
       }
 
       // ── 5. 默认路径：过滤已发媒体 + 发送 ──
       const filteredPayload = filterDeliveredMedia(payload, deliveredMediaUrls);
-      await deliverReply(filteredPayload, info, scope.ctx);
+      await deliverReply(filteredPayload, info, delivery.ctx);
       if (text) deliveredTexts.add(text);
     } catch (err) {
       deliverErrorCount++;
       // 结算时刻结果不明 ⇒ deliverHandler 对本次调用回传 undefined（框架维持 delivered 记法）
-      scope.threw = true;
+      delivery.threw = true;
       dlog?.error(`deliver error: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
@@ -1651,13 +1653,14 @@ interface SyncDeliveryScope {
 /**
  * 结算规则（按序判定，先命中先返回）：
  * 1. 有观测到的同步发送成功 ⇒ `{ messageIds, visibleReplySent: true }`（部分
- *    失败 / 文本已入队 / 存在不可观测的委托发送都不影响——用户已能看到至少一条
- *    真实消息，含「媒体发送失败」提示这类可见消息）；
- * 2. 只有入队（无观测到的同步发送）⇒ undefined：真正的发送发生在派发返回之后
- *    的 debouncer.flushAll，此刻结果未知，框架维持 delivered 记法（改动前现状）；
+ *    失败 / 存在不可观测的委托发送都不影响——用户已能看到至少一条真实消息，
+ *    含「媒体发送失败」提示这类可见消息；防抖首条文本的成功结果也在此列）；
+ * 2. 只有并入防抖窗口的后续文本（enqueued 且无任何观测结果）⇒ undefined：
+ *    真正的发送在窗口到期，此刻结果未知，框架维持 delivered 记法（改动前现状）；
  * 3. 有不可观测的委托发送（流式控制器承接 / sendFinalTailRemainder）⇒ undefined：
  *    用户可能已看到那些发送的内容，此刻不能断言「不可见」；
- * 4. 无入队、观测到的同步发送全部失败且无委托 ⇒ `{ visibleReplySent: false }`；
+ * 4. 无并入、观测到的同步发送全部失败且无委托 ⇒ `{ visibleReplySent: false }`
+ *    （防抖首条文本 flush 失败也在此列——发送确实发生且失败）；
  * 5. 无任何发送 ⇒ undefined。
  */
 function resolveDeliveryResult(
@@ -1672,7 +1675,7 @@ function resolveDeliveryResult(
     )];
     return ids.length > 0 ? { messageIds: ids, visibleReplySent: true } : { visibleReplySent: true };
   }
-  if (enqueued) return undefined;
+  if (enqueued && results.length === 0) return undefined;
   if (unobserved) return undefined;
   if (results.length > 0) return { visibleReplySent: false };
   return undefined;
@@ -1704,9 +1707,13 @@ function createSyncDeliveryScope(base: DeliverContext): SyncDeliveryScope {
   if (base.debouncer) {
     const original = base.debouncer;
     shadowDebouncer = Object.create(original) as DeliverDebouncer;
-    shadowDebouncer.enqueue = (targetId: string, text: string) => {
+    shadowDebouncer.enqueue = async (targetId: string, text: string) => {
       scope.enqueued = true;
-      return original.enqueue(targetId, text);
+      // 首条文本 / 超 maxWait 直发：flush 结果随 enqueue resolve——真发送已发生，
+      // 登记后参与结算；并入窗口（resolve undefined）保持「结果未知」
+      const result = await original.enqueue(targetId, text);
+      if (result) record(result);
+      return result;
     };
   }
   scope.ctx = {

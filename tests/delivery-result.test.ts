@@ -7,10 +7,12 @@
  *
  * 规则表（resolveDeliveryResult，按序判定）：
  *   1. 有观测到的同步发送成功 ⇒ { messageIds, visibleReplySent: true }
- *      （媒体发送经 onSendResult 钩子观测——含「媒体失败提示」这类可见消息）
- *   2. 有入队到防抖 debouncer ⇒ undefined（真发送发生在派发返回后的 flushAll）
+ *      （媒体发送经 onSendResult 钩子观测；防抖窗口首条文本在 deliver 返回前
+ *      已实际发出，其结果同样在此列）
+ *   2. 只有并入防抖窗口的后续文本（enqueued 且无任何观测结果）⇒ undefined
+ *      （真发送在窗口到期，此刻结果未知）
  *   3. 存在不可观测的委托发送（流式控制器承接 / sendFinalTailRemainder）⇒ undefined
- *   4. 无入队、观测到的同步发送全部失败且无委托 ⇒ { visibleReplySent: false }
+ *   4. 无并入、观测到的同步发送全部失败且无委托 ⇒ { visibleReplySent: false }
  *   5. 无任何发送 / deliver 抛错 ⇒ undefined
  *
  * 流式控制器 / sendFinalTailRemainder 的调用点置位 unobserved：hasStarted 块
@@ -229,22 +231,58 @@ await test('底层 sendText 失败（返回 {error} 不抛错）→ visibleReply
   assert.ok(sentTexts.length >= 1, '出站尝试确实发生过');
 });
 
-// ── 规则 3：有入队到防抖 debouncer ──
+// ── 规则 1/2/4：防抖窗口（首条文本在 deliver 返回前已实际发出，如实回传）──
 
-group('规则 3: 有入队 → undefined（真发送发生在派发返回后的 flush）');
+group('防抖窗口: 首条文本如实回传；并入窗口的后续文本结果未知');
 
-await test('纯文本进防抖 → 本次调用回传 undefined，文本随后经 flush 发出', async () => {
+await test('防抖开启、首条文本发送成功 → { messageIds, visibleReplySent: true }', async () => {
   const { sentTexts } = installFakeGateway();
   const { result } = await runDeliver({
-    account: makeAccount({ debounce: { enabled: true, windowMs: 30, maxWaitMs: 200 } }),
+    account: makeAccount({ debounce: { enabled: true, windowMs: 50, maxWaitMs: 200 } }),
     payload: { text: 'debounced text' },
   });
 
-  assert.equal(result, undefined, '结算时刻真发送尚未发生 ⇒ undefined（框架记 delivered，与改动前一致）');
-  assert.ok(
-    sentTexts.some((s) => s.text === 'debounced text'),
-    '文本最终经 debouncer flush 发出（证明 undefined ≠ 没发送）',
+  assert.ok(sentTexts.some((s) => s.text === 'debounced text'), '文本经窗口 flush 实际发出（enqueue 在 flush 后才 resolve）');
+  assert.deepEqual(
+    result,
+    { messageIds: ['txt-1'], visibleReplySent: true },
+    'deliver 返回时发送已发生 ⇒ 如实回传（不再是「入队 ⇒ 未知」）',
   );
+});
+
+await test('防抖开启、首条文本发送失败 → { visibleReplySent: false }', async () => {
+  const { sentTexts } = installFakeGateway({ failTexts: true });
+  const { result } = await runDeliver({
+    account: makeAccount({ debounce: { enabled: true, windowMs: 50, maxWaitMs: 200 } }),
+    payload: { text: 'debounced fail' },
+  });
+
+  assert.ok(sentTexts.some((s) => s.text === 'debounced fail'), 'flush 尝试过（失败）；第二条是 dispatch 末尾失败兜底消息的额外尝试，不属于本次 deliver 调用');
+  assert.deepEqual(result, { visibleReplySent: false }, 'flush 真实发生且失败 ⇒ 如实回传 false');
+});
+
+await test('并入防抖窗口的后续文本 → enqueue resolve undefined（单元级，串行 deliver 构造不了并发入队）', async () => {
+  // 说明：框架 sendChain 保证 deliver 严格串行（debounce.ts 头注释），经
+  // deliverReply 的 enqueue 永远等前一次 flush 完成后才发生 ⇒ deliverHandler
+  // 级构造不了「并入 existing」分支；这里直调 DeliverDebouncer 覆盖该分支的
+  // 返回契约（并发 enqueue 两条，第二条并入窗口）
+  const { DeliverDebouncer } = await import('../src/outbound/debounce.ts');
+  const flushResults: Array<string | undefined> = [];
+  const debouncer = new DeliverDebouncer(
+    { enabled: true, windowMs: 30, maxWaitMs: 500 },
+    async (_targetId, mergedText) => {
+      flushResults.push(mergedText);
+      return { messageId: `merged-${flushResults.length}` };
+    },
+  );
+  const first = debouncer.enqueue('target-a', 'first');
+  const second = debouncer.enqueue('target-a', 'second');
+
+  assert.equal(await second, undefined, '并入窗口（只重排定时器）⇒ 结果未知');
+  const firstResult = await first;
+  assert.deepEqual(firstResult, { messageId: 'merged-1' }, '首条文本在 flush 后拿到结果');
+  assert.equal(flushResults.length, 1);
+  assert.ok(flushResults[0]!.includes('first') && flushResults[0]!.includes('second'), '两条文本合并为一条发出');
 });
 
 // ── 规则 4：无任何发送 ──
