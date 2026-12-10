@@ -54,7 +54,7 @@ jobs:
               echo "::error::提交信息不符合 Conventional Commits：$subject"
               status=1
             fi
-          done < <(git log --format=%s "origin/$GITHUB_BASE_REF..HEAD")
+          done < <(git log --format=%s --no-merges "origin/$GITHUB_BASE_REF..HEAD")
           exit $status
 
       - name: Typecheck
