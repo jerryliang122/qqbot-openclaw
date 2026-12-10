@@ -7,6 +7,7 @@ import * as path from 'node:path';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import type { MediaKind } from './outbound-service.js';
+import { isRemoteHttpUrl } from '../utils/ssrf-guard.js';
 
 /**
  * 规范化本地路径
@@ -41,7 +42,7 @@ export function normalizePath(p: string): string {
  */
 export function isLocalFilePath(source: string): boolean {
   if (!source) return false;
-  if (source.startsWith('http://') || source.startsWith('https://')) return false;
+  if (isRemoteHttpUrl(source)) return false;
   if (source.startsWith('data:')) return false;
   if (source.startsWith('file://')) return true;
   if (source === '~' || source.startsWith('~/') || source.startsWith('~\\')) return true;

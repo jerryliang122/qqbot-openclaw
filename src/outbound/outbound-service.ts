@@ -11,6 +11,7 @@ import { MediaFileType } from '@tencent-connect/qqbot-nodejs';
 import type { QQBotGateway } from '../gateway/index.js';
 import type { InlineKeyboard, ResolvedQQBotAccount } from '../types.js';
 import { createPluginLogger } from '../utils/plugin-logger.js';
+import { isRemoteHttpUrl } from '../utils/ssrf-guard.js';
 import { sharedState } from '../utils/shared-state.js';
 import { parseTarget } from './target.js';
 import {
@@ -437,7 +438,7 @@ export class OutboundService {
 // ── 辅助 ──
 
 function resolveVoiceSource(source: string): { url?: string; base64?: string; localPath?: string } {
-  if (source.startsWith('http://') || source.startsWith('https://')) return { url: source };
+  if (isRemoteHttpUrl(source)) return { url: source.trim() };
   if (source.startsWith('/') || source.startsWith('./') || source.startsWith('../')) return { localPath: source };
   if (source.startsWith('data:')) {
     const i = source.indexOf(',');

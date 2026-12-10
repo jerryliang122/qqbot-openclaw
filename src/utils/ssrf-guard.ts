@@ -7,6 +7,15 @@
 
 import net from "node:net";
 import dns from "node:dns/promises";
+import { createPluginLogger } from "./plugin-logger.js";
+
+// 不缓存 logger 实例：模块级可变状态由 tests/shared-module-state.test.ts 禁止，
+// 且模块顶层实例化会让「导入 ssrf-guard」变成有副作用的运行时调用
+// （tsx 直跑测试时曾因此在导入期抛 `__name is not a function`）。
+// 该路径只在 DNS 解析失败时走到，按次创建无性能影响。
+function warnUrlCheck(msg: string): void {
+  createPluginLogger().child("url-check").warn(msg);
+}
 
 /* ---------- 内网 / 保留地址判定 ---------- */
 
@@ -47,6 +56,26 @@ export function isReservedAddr(ip: string): boolean {
 /* ---------- URL 合法性校验 ---------- */
 
 const ALLOWED_SCHEMES = new Set(["http:", "https:"]); // shared-state:exempt(constant)
+
+/**
+ * 判定 source 是否为**远程 http(s) URL**——所有「是否远程」判定的唯一事实源。
+ *
+ * 必须用 WHATWG `URL` 解析，**不能**用 `startsWith('http://')` 之类的前缀匹配：
+ * 前缀匹配漏掉 `HTTPS://x`（大写 scheme）、`http:/x`（单斜杠）、` http://x`
+ * （前导空格）、`http:\\x`（反斜杠）——这些形态 `new URL()` 都会解析成合法
+ * http(s) URL，于是「是否走 SSRF 校验」被绕过。守卫见
+ * `tests/ssrf-remote-detection.test.ts`。
+ */
+export function isRemoteHttpUrl(source: string): boolean {
+  const trimmed = source.trim();
+  // 快速排除：无 scheme 的本地路径 / 纯 base64 / 空串
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return false;
+  try {
+    return ALLOWED_SCHEMES.has(new URL(trimmed).protocol);
+  } catch {
+    return false;
+  }
+}
 
 /** QQ 官方媒体/API 域名白名单，匹配时跳过 DNS 解析检查 */
 const QQ_TRUSTED_DOMAINS = new Set([ // shared-state:exempt(constant)
@@ -115,7 +144,7 @@ export async function validateRemoteUrl(raw: string): Promise<void> {
     // 已经是我们自己抛的安全错误，继续向上传播
     if (err instanceof Error && err.message.includes("内网")) throw err;
     // DNS 查询失败不阻塞，后续 fetch 会产生网络错误
-    console.warn(`[url-check] DNS 解析 "${host}" 失败: ${err}`);
+    warnUrlCheck(`DNS 解析 "${host}" 失败: ${err}`);
   }
 }
 
