@@ -52,15 +52,14 @@ function group(title: string): void {
 
 // ── 约束常量 ──
 
-/** 硬上限：10KB（留余量给正常增补）。软目标 9KB。 */
-const HARD_LIMIT_BYTES = 10 * 1024;
+/** 硬上限：6KB。根文件只留自动化抓不住的内容，超出即红。 */
+const HARD_LIMIT_BYTES = 6 * 1024;
 
 /** 被交叉引用的标题：模块 README / 源码注释用它们指回根文件。 */
 const REQUIRED_HEADINGS = [
   '## Setup commands',
   '## Project layout',
   '### 模块文档层',
-  '## Code style',
   '## Testing instructions',
   '## PR & commit conventions',
   '## Security',
