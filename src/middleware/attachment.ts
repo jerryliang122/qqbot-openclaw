@@ -334,7 +334,9 @@ async function downloadMediaFile(
   log?: Log,
 ): Promise<string | null> {
   // 仅允许 HTTPS（安全策略）
-  if (!url.startsWith('https://')) {
+  // 入站附件策略是「仅 https、其余一律跳过」（fail-closed），与出站「是否远程」
+  // 判定语义相反，故不走 isRemoteHttpUrl。
+  if (!url.startsWith('https://')) { // ssrf-exempt: 入站仅接受 https，fail-closed
     log?.debug?.(`Skipping non-HTTPS URL: ${url.slice(0, 80)}`);
     return null;
   }

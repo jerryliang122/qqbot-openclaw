@@ -19,6 +19,7 @@ import type { PluginRuntime } from 'openclaw/plugin-sdk';
 import type { InlineKeyboard, ResolvedQQBotAccount } from '../types.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
 import { createPluginLogger } from '../utils/plugin-logger.js';
+import { isRemoteHttpUrl } from '../utils/ssrf-guard.js';
 import { setupMiddlewares } from './middleware-setup.js';
 import { handleMessage, handleInteraction } from './event-handlers.js';
 import { getQQBotDataDir } from '../utils/platform.js';
@@ -724,8 +725,8 @@ function resolveMediaSource(source: string): { url?: string; localPath?: string;
     }
     return { fileData: source };
   }
-  if (source.startsWith('http://') || source.startsWith('https://')) {
-    return { url: source };
+  if (isRemoteHttpUrl(source)) {
+    return { url: source.trim() };
   }
   if (source.startsWith('file://')) {
     let p = source.slice('file://'.length);
