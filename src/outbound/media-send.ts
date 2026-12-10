@@ -19,7 +19,7 @@ import type { QQBotGateway } from '../gateway/index.js';
 import { tryGetQQBotRuntime } from '../runtime.js';
 import { getAdapters } from '../adapter/resolve.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
-import { validateRemoteUrl } from '../utils/ssrf-guard.js';
+import { validateRemoteUrl, isRemoteHttpUrl } from '../utils/ssrf-guard.js';
 import { resolveGatewayForSend, notRunningError } from './outbound-service.js';
 import { parseTarget } from './target.js';
 import { checkAndConsumePassiveReplyQuota } from '../features/quota-manager.js';
@@ -280,15 +280,16 @@ async function resolveMediaPath(source: string, log?: SendMediaParams['log'], wo
     return { ok: true, path: normalized, isLocal: false };
   }
 
-  // 远程 URL → SSRF 安全检查
-  if (normalized.startsWith('http://') || normalized.startsWith('https://')) {
+  // 远程 URL → SSRF 安全检查（判定唯一事实源：isRemoteHttpUrl）
+  if (isRemoteHttpUrl(normalized)) {
+    const remote = normalized.trim();
     try {
-      await validateRemoteUrl(normalized);
+      await validateRemoteUrl(remote);
     } catch (err) {
       log?.warn(`SSRF blocked for media URL: ${normalized}`);
       return { ok: false, error: `媒体 URL 被 SSRF 防护拦截: ${err instanceof Error ? err.message : String(err)}` };
     }
-    return { ok: true, path: normalized, isLocal: false };
+    return { ok: true, path: remote, isLocal: false };
   }
 
   // 纯文件名→工作区兜底查找
@@ -446,8 +447,8 @@ async function sendFileMedia(
 // ── 辅助 ──
 
 function resolveVoiceSource(source: string): { url?: string; base64?: string; localPath?: string } {
-  if (source.startsWith('http://') || source.startsWith('https://')) {
-    return { url: source };
+  if (isRemoteHttpUrl(source)) {
+    return { url: source.trim() };
   }
   if (source.startsWith('data:') || (!source.startsWith('/') && !source.startsWith('./') && !source.startsWith('../') && !source.startsWith('~'))) {
     // data URL 或纯 base64 字符串
