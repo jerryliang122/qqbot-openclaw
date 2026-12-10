@@ -5,6 +5,11 @@ OpenClaw 通道插件：把 QQ Bot 官方 API 接入 OpenClaw framework（独立
 > 本文件只留**自动化检查抓不住**的内容。已被测试或 CI 强制的规则不写在这里——某条红线由谁守，
 > grep `tests/`（`tests/repo-conventions.test.ts` 与 `tests/source-invariants.test.ts` 是两张总索引）。
 > **为什么这样改，查 CHANGELOG、commit 与 PR。**
+>
+> **写入规则**（守卫：`tests/repo-conventions.test.ts` + `tests/agents-md-budget.test.ts`）：
+> 新增一条规则前先问「能不能变成测试 / lint / 类型约束」——能就写机制，**不要写进这里或模块 README**。
+> 只写无法机械化的判断，每条不超过两行；复述代码、文件清单、已有守卫的判据一律不写。
+> 模块 README 不得加回「关键文件」表，单文件 ≤ 2KB、合计 ≤ 12KB；根文件硬上限 6KB。
 
 ## Setup commands
 

@@ -260,6 +260,50 @@ await test('每个含源码的 src 子目录都有 README.md，且被 AGENTS.md 
   }
 });
 
+/** 「关键文件」式源码清单表的一行：| `xxx.ts` | ... | */
+const FILE_TABLE_ROW = /^\|\s*`[^|`]*\.(ts|cjs|js|json)`\s*\|/;
+
+function scanFileTableRows(text: string): string[] {
+  return text.split('\n').filter((line) => FILE_TABLE_ROW.test(line));
+}
+
+group('模块文档层防回潮');
+
+await test('模块 README 单文件 ≤ 2KB、合计 ≤ 12KB', () => {
+  const files = walk(join(ROOT, 'src'), ['README.md']).map((f) => relative(ROOT, f));
+  let total = 0;
+  for (const rel of files) {
+    const size = statSync(join(ROOT, rel)).size;
+    total += size;
+    assert.ok(
+      size <= 2048,
+      `${rel} 已 ${size} 字节（上限 2048）——说明在往里写文档。` +
+        '新增规则先问能否变成测试 / lint / 类型；只留无法机械化的判断。',
+    );
+  }
+  assert.ok(total <= 12 * 1024, `模块 README 合计 ${total} 字节，超过 12KB 上限`);
+});
+
+await test('模块 README 不得加回「关键文件」表', () => {
+  const hits: string[] = [];
+  for (const f of walk(join(ROOT, 'src'), ['README.md'])) {
+    for (const line of scanFileTableRows(readFileSync(f, 'utf8'))) {
+      hits.push(`${relative(ROOT, f)}: ${line.slice(0, 80)}`);
+    }
+  }
+  assert.equal(
+    hits.length,
+    0,
+    `发现源码清单表：\n${hits.map((h) => `  ${h}`).join('\n')}\n` +
+      '文件清单复述代码结构，删掉不损失信息——用 ls / grep 即可。',
+  );
+});
+
+await test('自检：源码清单表扫描器能红', () => {
+  const fake = '| 文件 | 作用 |\n|---|---|\n| `dispatch.ts` | 主流程 |';
+  assert.equal(scanFileTableRows(fake).length, 1);
+});
+
 /** 收集 AGENTS.md + 模块 README 的全部标题文本 */
 function headings(): { file: string; text: string }[] {
   const files = ['AGENTS.md', ...walk(join(ROOT, 'src'), ['README.md']).map((f) => relative(ROOT, f))];
