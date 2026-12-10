@@ -41,7 +41,7 @@ OpenClaw 通道插件：把 QQ Bot 官方 API 接入 OpenClaw framework（独立
 
 ## PR & commit conventions
 
-- 禁止直接 push `main`——一律分支 + PR（分支保护兜底）；提交信息遵循 Conventional Commits（CI 校验）。
+- 禁止直接 push `main`——一律分支 + PR（分支保护兜底）；提交信息遵循 Conventional Commits。
 - PR 不自动合并：CI 全绿后停下，把 PR 链接交回主人；发版同样等主人确认。
 - `gh` 无法从 remote 推断仓库，PR/issue 操作需显式 `--repo jerryliang122/qqbot-openclaw`。
 - 发版流程见 CHANGELOG.md「发版操作手册」。
