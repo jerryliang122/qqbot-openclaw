@@ -160,6 +160,17 @@ await test('ctx-builder 不引入 AmbientTranscriptWatermarkKey', () => {
   );
 });
 
+await test('媒体事实入参必须带 fileName（filename → fileName）', () => {
+  const src = read('src/dispatch/ctx-builder.ts');
+  const start = src.indexOf('toInboundMediaFacts(');
+  assert.ok(start >= 0, '找不到 toInboundMediaFacts 调用——媒体事实必须走官方原语');
+  const region = src.slice(start, start + 1500);
+  assert.ok(
+    /fileName\s*:/.test(region),
+    '入参映射漏了 fileName ⇒ 附件文件名在 ctx 里丢失（消融实验里 9 次复现有 7 次踩中）。',
+  );
+});
+
 // ── adapter：惰性 require + lint 位置 + ambient stub 段白名单 ──
 
 group('adapter 惰性 require / lint / ambient stub');
