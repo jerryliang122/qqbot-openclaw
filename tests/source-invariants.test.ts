@@ -9,8 +9,8 @@
  * 运行方式: npx tsx tests/source-invariants.test.ts
  */
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -35,6 +35,20 @@ async function test(name: string, fn: () => Promise<void> | void): Promise<void>
 
 function group(title: string): void {
   console.log(`\n=== ${title} ===`);
+}
+
+function walkSrc(): string[] {
+  const out: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir)) {
+      if (entry === 'node_modules' || entry === 'dist') continue;
+      const full = join(dir, entry);
+      if (statSync(full).isDirectory()) walk(full);
+      else if (entry.endsWith('.ts') && !entry.endsWith('.d.ts')) out.push(full);
+    }
+  };
+  walk(join(ROOT, 'src'));
+  return out;
 }
 
 /** 去掉行注释与块注释，避免把「注释里的 await」误判成真实代码 */
@@ -260,6 +274,62 @@ await test('runDetachedWebhookWork 缺失时 WARN 而非静默', () => {
     read('src/features/detached-webhook-work.ts').includes('runDetachedWebhookWork is missing'),
     '上游改名/移除原语时必须留痕，否则修复无声失效。',
   );
+});
+
+// ── features：跨版本稳定常量 / 单一事实源 / 职责不合并 ──
+
+group('features 事实源与职责边界');
+
+await test('批次指纹命名空间跨版本稳定', () => {
+  const m = read('src/features/ingress-batcher.ts').match(/const EFFECT_NAMESPACE\s*=\s*'([^']+)'/);
+  assert.ok(m, '找不到 EFFECT_NAMESPACE');
+  assert.equal(
+    m[1],
+    'qqbot-group-batch',
+    '命名空间变了 ⇒ 升级后幂等守卫认不出旧批次，等于放过一次重复回复。',
+  );
+});
+
+await test('群模式事实库只被 event-handlers 读写', () => {
+  const offenders: string[] = [];
+  for (const f of walkSrc()) {
+    const rel = relative(ROOT, f);
+    if (rel === 'src/features/group-mode-store.ts') continue;
+    if (/from\s+['"][^'"]*group-mode-store/.test(readFileSync(f, 'utf8'))) offenders.push(rel);
+  }
+  assert.deepEqual(
+    offenders,
+    ['src/gateway/event-handlers.ts'],
+    '群三模式由平台决定、插件不可控；事实库只该在事件入口记录一次，别处不得各算各的。',
+  );
+});
+
+await test('display-mentions 不 import 入站清洗的 mention.ts', () => {
+  const src = read('src/features/display-mentions.ts');
+  assert.ok(
+    !/from\s+['"][^'"]*utils\/mention/.test(src),
+    'stripMentions 改的是模型看到的文本，readDisplayMentions 是读取期展示投影——职责不同，不要合并。',
+  );
+});
+
+await test('room_event 裁决同源：只有注入点与网关入口可调用裁决函数', () => {
+  const callers: string[] = [];
+  for (const f of walkSrc()) {
+    const rel = relative(ROOT, f);
+    if (rel === 'src/features/room-event.ts') continue;
+    if (/resolveGroupRoomEventPolicy\(/.test(readFileSync(f, 'utf8'))) callers.push(rel);
+  }
+  assert.deepEqual(
+    callers.sort(),
+    ['src/gateway/qqbot-gateway.ts', 'src/middleware/policy-injector.ts'],
+    '裁决只在 policy-injector（挂 ctx.state）与网关入口发生；dispatch / 中间件链必须读 ctx.state.roomEventPolicy，不得各自重算。',
+  );
+  for (const rel of ['src/dispatch/dispatch.ts', 'src/gateway/middleware-setup.ts']) {
+    assert.ok(
+      read(rel).includes('roomEventPolicy'),
+      `${rel} 应消费 ctx.state.roomEventPolicy`,
+    );
+  }
 });
 
 // ── 结果 ──
