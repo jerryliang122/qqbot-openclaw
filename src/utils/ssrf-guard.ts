@@ -7,13 +7,14 @@
 
 import net from "node:net";
 import dns from "node:dns/promises";
-import { createPluginLogger, type PluginLogger } from "./plugin-logger.js";
+import { createPluginLogger } from "./plugin-logger.js";
 
-// 惰性创建：模块顶层实例化 logger 会让「导入 ssrf-guard」变成有副作用的运行时调用
+// 不缓存 logger 实例：模块级可变状态由 tests/shared-module-state.test.ts 禁止，
+// 且模块顶层实例化会让「导入 ssrf-guard」变成有副作用的运行时调用
 // （tsx 直跑测试时曾因此在导入期抛 `__name is not a function`）。
-let urlCheckLog: PluginLogger | undefined;
+// 该路径只在 DNS 解析失败时走到，按次创建无性能影响。
 function warnUrlCheck(msg: string): void {
-  (urlCheckLog ??= createPluginLogger().child("url-check")).warn(msg);
+  createPluginLogger().child("url-check").warn(msg);
 }
 
 /* ---------- 内网 / 保留地址判定 ---------- */
