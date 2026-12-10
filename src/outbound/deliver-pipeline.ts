@@ -54,6 +54,8 @@ export interface DeliverContext {
   audioFileToSilkBase64?: (audioPath: string) => Promise<string | null>;
   /** 出站文本合并防抖（可选，启用时纯文本走 debounce） */
   debouncer?: DeliverDebouncer;
+  /** 同步发送结果回报（投递结果回传用；只做登记，不改任何计数） */
+  onSendResult?: (result: SendResult) => void;
   /** 运行时配置 */
   cfg?: unknown;
   /** 日志 */
@@ -174,6 +176,9 @@ async function sendMediaUrls(ctx: DeliverContext, urls: string[]): Promise<void>
       log: ctx.log,
       agentId: ctx.agentId,
     });
+    // 直接调模块级 sendMedia 的发送不经 ctx.sendMedia，收集器看不到——
+    // 经钩子登记（成功与失败都报），供 deliver 回传结算（不改任何计数）
+    ctx.onSendResult?.(result);
     if (result.error) {
       ctx.log?.error(`[media] ${result.error}`);
       failedUrls.push(url);

@@ -8,6 +8,7 @@
  * 不会并发调用 deliver，无需 flushBeforeMedia。
  */
 import type { DeliverDebounceConfig } from '../types.js';
+import type { SendResult } from './outbound-service.js';
 import { shortTarget } from '../utils/redaction.js';
 
 const DEFAULT_WINDOW_MS = 1500;
@@ -21,7 +22,7 @@ interface PendingDeliver {
   texts: string[];
   firstAt: number;
   timer: ReturnType<typeof setTimeout> | null;
-  resolve: () => void;
+  resolve: (result: SendResult | undefined) => void;
 }
 
 export class DeliverDebouncer {
@@ -29,12 +30,12 @@ export class DeliverDebouncer {
   private readonly windowMs: number;
   private readonly maxWaitMs: number;
   private readonly separator: string;
-  private readonly flush: (targetId: string, mergedText: string) => Promise<void>;
+  private readonly flush: (targetId: string, mergedText: string) => Promise<SendResult | void>;
   private readonly log?: WarnSink;
 
   constructor(
     config: DeliverDebounceConfig | undefined,
-    flush: (targetId: string, mergedText: string) => Promise<void>,
+    flush: (targetId: string, mergedText: string) => Promise<SendResult | void>,
     log?: WarnSink,
   ) {
     this.windowMs = config?.windowMs ?? DEFAULT_WINDOW_MS;
@@ -50,12 +51,13 @@ export class DeliverDebouncer {
 
   /**
    * 入队一条纯文本待发送消息
-   * @returns Promise，在文本实际发送时 resolve
+   * @returns 首条文本 / 超 maxWait 直发的合并文本：flush 的结果（flush 无返回
+   *   ⇒ undefined）；并入已有窗口（只重排定时器）：undefined（结果未知）
    */
-  async enqueue(targetId: string, text: string): Promise<void> {
+  async enqueue(targetId: string, text: string): Promise<SendResult | undefined> {
     if (!this.enabled) {
-      await this.flush(targetId, text);
-      return;
+      // 调用方约定：flush 无返回即无结果（void 在运行时就是 undefined）
+      return (await this.flush(targetId, text)) as SendResult | undefined;
     }
 
     const existing = this.pending.get(targetId);
@@ -65,15 +67,16 @@ export class DeliverDebouncer {
       if (existing.timer) clearTimeout(existing.timer);
       // 检查是否超过最大等待
       if (Date.now() - existing.firstAt >= this.maxWaitMs) {
-        await this.doFlush(targetId);
-      } else {
-        existing.timer = setTimeout(() => this.scheduledFlush(targetId), this.windowMs);
+        // 超时直发：本次调用能拿到 flush 结果
+        return await this.doFlush(targetId);
       }
-      return;
+      // 并入已有窗口：真正的发送在窗口到期，结果未知
+      existing.timer = setTimeout(() => this.scheduledFlush(targetId), this.windowMs);
+      return undefined;
     }
 
-    // 新建 pending
-    return new Promise<void>((resolve) => {
+    // 新建 pending（首条文本）：flush 实际发出后 resolve 为 flush 的结果
+    return new Promise<SendResult | undefined>((resolve) => {
       const pending: PendingDeliver = {
         texts: [text],
         firstAt: Date.now(),
@@ -97,19 +100,32 @@ export class DeliverDebouncer {
     });
   }
 
-  private async doFlush(targetId: string): Promise<void> {
+  private async doFlush(targetId: string): Promise<SendResult | undefined> {
     const pending = this.pending.get(targetId);
-    if (!pending) return;
+    if (!pending) return undefined;
     this.pending.delete(targetId);
 
     if (pending.timer) clearTimeout(pending.timer);
     const merged = pending.texts.join(this.separator);
 
+    let result: SendResult | undefined;
+    let flushErr: unknown;
     try {
-      await this.flush(targetId, merged);
+      // 调用方约定：flush 无返回即无结果（void 在运行时就是 undefined）
+      result = (await this.flush(targetId, merged)) as SendResult | undefined;
+    } catch (err) {
+      // flush 抛错：入队方以失败结果 resolve（不被悬挂），result 以 {error}
+      // 形态交给 finally 里的 pending.resolve
+      flushErr = err;
+      result = { error: err instanceof Error ? err.message : String(err) };
     } finally {
-      pending.resolve();
+      pending.resolve(result);
     }
+    // 保持既有告警语义：doFlush 对 flush 异常仍按失败结束——定时器触发路径
+    // 由 scheduledFlush 捕获记 WARN 封口（首条入队方已用失败结果 resolve，
+    // 不会被悬挂）；await doFlush 的调用方（超 maxWait 直发）照旧收到拒绝。
+    if (flushErr !== undefined) throw flushErr;
+    return result;
   }
 
   /**
