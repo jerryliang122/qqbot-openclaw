@@ -7,9 +7,14 @@
 
 import net from "node:net";
 import dns from "node:dns/promises";
-import { createPluginLogger } from "./plugin-logger.js";
+import { createPluginLogger, type PluginLogger } from "./plugin-logger.js";
 
-const log = createPluginLogger().child("url-check");
+// 惰性创建：模块顶层实例化 logger 会让「导入 ssrf-guard」变成有副作用的运行时调用
+// （tsx 直跑测试时曾因此在导入期抛 `__name is not a function`）。
+let urlCheckLog: PluginLogger | undefined;
+function warnUrlCheck(msg: string): void {
+  (urlCheckLog ??= createPluginLogger().child("url-check")).warn(msg);
+}
 
 /* ---------- 内网 / 保留地址判定 ---------- */
 
@@ -138,7 +143,7 @@ export async function validateRemoteUrl(raw: string): Promise<void> {
     // 已经是我们自己抛的安全错误，继续向上传播
     if (err instanceof Error && err.message.includes("内网")) throw err;
     // DNS 查询失败不阻塞，后续 fetch 会产生网络错误
-    log.warn(`DNS 解析 "${host}" 失败: ${err}`);
+    warnUrlCheck(`DNS 解析 "${host}" 失败: ${err}`);
   }
 }
 
