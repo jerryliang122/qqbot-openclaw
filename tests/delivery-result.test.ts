@@ -1,22 +1,30 @@
 /**
- * deliver 投递结果回传（v1）测试
+ * deliver 投递结果回传测试（v1.2，issue #195）
  *
  * 背景：钉版框架把 deliver 的「非对象返回值」一律记为 delivered——即使底层发送
- * 全部失败，框架侧也记成已投递。本次改动让 deliverHandler 按「本次调用内实际
- * 发生的事」回传结算对象（框架 ChannelDeliveryResult 的子集）。
+ * 全部失败，框架侧也记成已投递。v1 让 deliverHandler 按「本次调用内实际发生的
+ * 事」回传结算对象；v1.2 补 receipt / content / suppression（issue #195）：
+ * 平台 id 进 receipt.parts、终态观察用真实 content、「有意不发」回传 suppression
+ * （框架记 intentional suppression 而非 adapter_returned_no_identity）。
  *
  * 规则表（resolveDeliveryResult，按序判定）：
- *   1. 有观测到的同步发送成功 ⇒ { messageIds, visibleReplySent: true }
- *      （媒体发送经 onSendResult 钩子观测；防抖窗口首条文本在 deliver 返回前
- *      已实际发出，其结果同样在此列）
+ *   1. 有观测到的同步发送成功 ⇒ { messageIds, receipt, content?, visibleReplySent: true }
+ *      （receipt 聚合全部成功子发送；content 取最后一条成功可见文本；媒体发送经
+ *      onSendResult 钩子观测；防抖窗口首条文本在 deliver 返回前已实际发出，
+ *      其结果同样在此列）
  *   2. 只有并入防抖窗口的后续文本（enqueued 且无任何观测结果）⇒ undefined
  *      （真发送在窗口到期，此刻结果未知）
  *   3. 存在不可观测的委托发送（流式控制器承接 / sendFinalTailRemainder）⇒ undefined
  *   4. 无并入、观测到的同步发送全部失败且无委托 ⇒ { visibleReplySent: false }
- *   5. 无任何发送 / deliver 抛错 ⇒ undefined
+ *      （发送失败 ≠ 有意不发，不带 suppression）
+ *   5. 无任何发送 ⇒ { visibleReplySent: false, suppression: { reason:
+ *      'no_visible_result' } }（空 payload / turn 取消 / 文本去重跳过）
+ *   deliver 抛错 ⇒ undefined（结算时刻结果不明）
  *
  * 流式控制器 / sendFinalTailRemainder 的调用点置位 unobserved：hasStarted 块
  * 入口统一置位；块外另有 ask_user 单题 / 多题的前置 flush·closeSegment 两处。
+ *
+ * 另含 outbound-adapter 三个发送入口的 receipt 契约用例（issue #195）。
  *
  * 运行方式: npx tsx tests/delivery-result.test.ts
  */
@@ -190,20 +198,29 @@ async function runDeliver(opts: RunOpts): Promise<{ result: unknown; captured: C
 
 // ── 规则 1：同步发送成功 ──
 
-group('规则 1: 有同步发送成功 → { messageIds, visibleReplySent: true }');
+group('规则 1: 有同步发送成功 → { messageIds, receipt, content?, visibleReplySent: true }');
 
-await test('纯文本同步发送成功 → 回传平台消息 ID', async () => {
+await test('纯文本同步发送成功 → 回传平台消息 ID + receipt（issue #195）', async () => {
   const { sentTexts } = installFakeGateway();
   const { result } = await runDeliver({
     account: makeAccount(),
     payload: { text: 'final answer' },
   });
 
-  assert.deepEqual(result, { messageIds: ['txt-1'], visibleReplySent: true });
+  assert.ok(result && typeof result === 'object');
+  const r = result as any;
+  assert.deepEqual(r.messageIds, ['txt-1']);
+  assert.equal(r.visibleReplySent, true);
+  assert.equal(r.content, 'final answer', 'content = 实际发出的可见文本');
+  assert.ok(r.receipt, 'receipt 必须在场（平台 id 进 receipt.parts）');
+  assert.deepEqual(r.receipt.platformMessageIds, ['txt-1'], '平台 id 透传进 receipt');
+  assert.equal(r.receipt.primaryPlatformMessageId, 'txt-1');
+  assert.equal(r.receipt.parts?.length, 1);
+  assert.equal(r.receipt.parts?.[0]?.platformMessageId, 'txt-1');
   assert.equal(sentTexts.length, 1, '应恰好一条文本出站');
 });
 
-await test('返回对象只含 messageIds / visibleReplySent 两个允许字段', async () => {
+await test('返回对象字段白名单：messageIds / receipt / content / visibleReplySent / suppression', async () => {
   installFakeGateway();
   const { result } = await runDeliver({
     account: makeAccount(),
@@ -213,9 +230,10 @@ await test('返回对象只含 messageIds / visibleReplySent 两个允许字段'
   assert.ok(result && typeof result === 'object', '应是对象（非对象会被框架一律记 delivered）');
   const keys = Object.keys(result as object).sort();
   assert.ok(
-    keys.every((k) => k === 'messageIds' || k === 'visibleReplySent'),
-    `v1 只允许 messageIds / visibleReplySent，实际: ${keys.join(',')}`,
+    keys.every((k) => ['content', 'messageIds', 'messageId', 'receipt', 'suppression', 'visibleReplySent'].includes(k)),
+    `只允许 ChannelDeliveryResult 子集字段，实际: ${keys.join(',')}`,
   );
+  assert.ok((result as any).suppression === undefined, '发送成功不得带 suppression');
 });
 
 // ── 规则 2：无入队、同步发送全部失败 ──
@@ -237,7 +255,7 @@ await test('底层 sendText 失败（返回 {error} 不抛错）→ visibleReply
 
 group('防抖窗口: 首条文本如实回传；并入窗口的后续文本结果未知');
 
-await test('防抖开启、首条文本发送成功 → { messageIds, visibleReplySent: true }', async () => {
+await test('防抖开启、首条文本发送成功 → { messageIds, receipt, content, visibleReplySent: true }', async () => {
   const { sentTexts } = installFakeGateway();
   const { result } = await runDeliver({
     account: makeAccount({ debounce: { enabled: true, windowMs: 50, maxWaitMs: 200 } }),
@@ -245,11 +263,11 @@ await test('防抖开启、首条文本发送成功 → { messageIds, visibleRep
   });
 
   assert.ok(sentTexts.some((s) => s.text === 'debounced text'), '文本经窗口 flush 实际发出（enqueue 在 flush 后才 resolve）');
-  assert.deepEqual(
-    result,
-    { messageIds: ['txt-1'], visibleReplySent: true },
-    'deliver 返回时发送已发生 ⇒ 如实回传（不再是「入队 ⇒ 未知」）',
-  );
+  const r = result as any;
+  assert.deepEqual(r.messageIds, ['txt-1'], 'deliver 返回时发送已发生 ⇒ 如实回传（不再是「入队 ⇒ 未知」）');
+  assert.equal(r.visibleReplySent, true);
+  assert.equal(r.content, 'debounced text', '防抖首条文本也计入 content');
+  assert.deepEqual(r.receipt.platformMessageIds, ['txt-1']);
 });
 
 await test('防抖开启、首条文本发送失败 → { visibleReplySent: false }', async () => {
@@ -287,22 +305,26 @@ await test('并入防抖窗口的后续文本 → enqueue resolve undefined（�
   assert.ok(flushResults[0]!.includes('first') && flushResults[0]!.includes('second'), '两条文本合并为一条发出');
 });
 
-// ── 规则 4：无任何发送 ──
+// ── 规则 5：无任何发送 → 有意不发（intentional suppression）──
 
-group('规则 4: 无任何发送 → undefined');
+group('规则 5: 无任何发送 → { visibleReplySent: false, suppression: no_visible_result }（issue #195）');
 
-await test('空 payload（无文本无媒体）→ undefined', async () => {
+await test('空 payload（无文本无媒体）→ suppression no_visible_result', async () => {
   const { sentTexts } = installFakeGateway();
   const { result } = await runDeliver({
     account: makeAccount(),
     payload: {},
   });
 
-  assert.equal(result, undefined);
+  assert.deepEqual(
+    result,
+    { visibleReplySent: false, suppression: { reason: 'no_visible_result' } },
+    '空 payload 是有意不发 ⇒ suppression（框架记 intentional suppression 而非 no_identity）',
+  );
   assert.equal(sentTexts.length, 0, '不应有任何出站');
 });
 
-await test('同文本去重跳过（第二次 deliver）→ undefined', async () => {
+await test('同文本去重跳过（第二次 deliver）→ suppression no_visible_result', async () => {
   const { sentTexts } = installFakeGateway();
   _resetAdaptersCache();
   const results: unknown[] = [];
@@ -317,8 +339,14 @@ await test('同文本去重跳过（第二次 deliver）→ undefined', async ()
   const { msg, ctx } = makeMsgAndCtx();
   await dispatchToOpenClaw(ctx, msg, makeAccount(), runtime);
 
-  assert.deepEqual(results[0], { messageIds: ['txt-1'], visibleReplySent: true }, '首次发送成功');
-  assert.equal(results[1], undefined, '同文本去重跳过 ⇒ 本次调用无发送 ⇒ undefined');
+  const first = results[0] as any;
+  assert.deepEqual(first.messageIds, ['txt-1'], '首次发送成功');
+  assert.equal(first.visibleReplySent, true);
+  assert.deepEqual(
+    results[1],
+    { visibleReplySent: false, suppression: { reason: 'no_visible_result' } },
+    '同文本去重跳过 ⇒ 有意不发 ⇒ suppression',
+  );
   assert.equal(sentTexts.length, 1, '文本只发一次');
 });
 
@@ -336,11 +364,11 @@ await test('媒体成功 + 附带文本发送失败 → { messageIds 含媒体 I
 
   assert.equal(sentFiles.length, 1, '媒体确实发出（经 deliverReply 的 sendMediaUrls；data URL 无显式 mediaKind ⇒ file 路由）');
   assert.ok(sentTexts.some((s) => s.text === 'caption'), '附带文本确实尝试过（失败）');
-  assert.deepEqual(
-    result,
-    { messageIds: ['file-1'], visibleReplySent: true },
-    '用户看到了媒体 ⇒ 不得回传 false（修复前的假「不可见」）',
-  );
+  const r = result as any;
+  assert.deepEqual(r.messageIds, ['file-1'], '用户看到了媒体 ⇒ 不得回传 false（修复前的假「不可见」）');
+  assert.equal(r.visibleReplySent, true);
+  assert.equal(r.content, undefined, '文本失败 ⇒ 无 delivered 文本 ⇒ 不带 content');
+  assert.deepEqual(r.receipt.platformMessageIds, ['file-1'], '媒体 id 进 receipt');
 });
 
 await test('媒体 + 文本同步发送全部成功 → messageIds 按发送顺序含媒体与文本 ID', async () => {
@@ -353,7 +381,11 @@ await test('媒体 + 文本同步发送全部成功 → messageIds 按发送顺�
 
   assert.equal(sentFiles.length, 1);
   assert.equal(sentTexts.length, 1);
-  assert.deepEqual(result, { messageIds: ['file-1', 'txt-1'], visibleReplySent: true });
+  const r = result as any;
+  assert.deepEqual(r.messageIds, ['file-1', 'txt-1'], 'messageIds 按发送顺序含媒体与文本 ID');
+  assert.equal(r.visibleReplySent, true);
+  assert.equal(r.content, 'caption');
+  assert.deepEqual(r.receipt.platformMessageIds, ['file-1', 'txt-1'], 'receipt 聚合全部成功子发送');
 });
 
 await test('媒体全部失败 + 失败提示发送成功 → visibleReplySent: true（提示是用户确实看到的消息）', async () => {
@@ -367,11 +399,11 @@ await test('媒体全部失败 + 失败提示发送成功 → visibleReplySent: 
   assert.equal(sentFiles.length, 1, '媒体尝试过（失败）');
   assert.ok(sentTexts.some((s) => s.text === 'caption'), '附带文本发出（媒体失败不拦截 caption）');
   assert.ok(sentTexts.some((s) => s.text.includes('媒体发送失败')), '失败提示确实发出');
-  assert.deepEqual(
-    result,
-    { messageIds: ['txt-1', 'txt-2'], visibleReplySent: true },
-    'caption 与失败提示都成功（txt-1 / txt-2），用户看到了真实消息',
-  );
+  const r = result as any;
+  assert.deepEqual(r.messageIds, ['txt-1', 'txt-2'], 'caption 与失败提示都成功（txt-1 / txt-2），用户看到了真实消息');
+  assert.equal(r.visibleReplySent, true);
+  assert.equal(r.content, 'caption', 'content 取最后一条成功文本（deliver-pipeline 里 caption 在失败提示之后发出）');
+  assert.ok(r.receipt);
 });
 
 await test('媒体全部失败 + 失败提示也失败 → { visibleReplySent: false }（属实）', async () => {
@@ -443,7 +475,10 @@ await test('语音意图经 ctx.sendMedia 成功 → 回传平台 messageId + vi
     assert.equal(sentFiles.length, 1, 'SILK base64 经 ctx.sendMedia → file 路由发出（mediaKind 丢弃是既有行为）');
     assert.equal(sentVoices.length, 0, '非 voice 路由（deliverCtx.sendMedia 丢 mediaKind，与本任务无关）');
     assert.equal(sentTexts.length, 0, '语音意图处理成功后不再重复发文本');
-    assert.deepEqual(result, { messageIds: ['file-1'], visibleReplySent: true }, 'ctx.sendMedia 的发送 ID 可以回传');
+    const r = result as any;
+    assert.deepEqual(r.messageIds, ['file-1'], 'ctx.sendMedia 的发送 ID 可以回传');
+    assert.equal(r.visibleReplySent, true);
+    assert.deepEqual(r.receipt.platformMessageIds, ['file-1']);
   } finally {
     fs.rmSync(ttsDir, { recursive: true, force: true });
   }
@@ -474,6 +509,77 @@ await test('deliver 失败不抛错、不中断；回传 { visibleReplySent: fal
 
   assert.equal(deliverThrew, false, 'deliver 不抛错（失败语义与改动前一致）');
   assert.deepEqual(deliverResult, { visibleReplySent: false });
+});
+
+// ── outbound-adapter 三个发送入口的 receipt 契约（issue #195）──
+
+group('outbound-adapter: sendText / sendMedia / sendPayload 返回 receipt（平台 id 透传）');
+
+await test('sendText → receipt.parts 携带平台 id（issue #195 验收）', async () => {
+  const { createQQBotChannelOutbound } = await import('../src/outbound-adapter.ts');
+  const outbound = createQQBotChannelOutbound({
+    sendText: async () => ({ messageId: 'plat-text-1' }),
+  }) as any;
+  const result = await outbound.sendText({ to: 'qqbot:c2c:U1', text: 'hi', cfg: {} });
+
+  assert.equal(result.channel, 'qqbot');
+  assert.equal(result.messageId, 'plat-text-1');
+  assert.deepEqual(result.messageIds, ['plat-text-1']);
+  assert.ok(result.receipt, 'receipt 必填（契约）');
+  assert.deepEqual(result.receipt.platformMessageIds, ['plat-text-1']);
+  assert.equal(result.receipt.primaryPlatformMessageId, 'plat-text-1');
+  assert.equal(result.receipt.parts[0].kind, 'text');
+  assert.equal(result.receipt.sentAt > 0, true, 'sentAt 必填');
+});
+
+await test('sendMedia → receipt kind=media', async () => {
+  const { createQQBotChannelOutbound } = await import('../src/outbound-adapter.ts');
+  const outbound = createQQBotChannelOutbound({
+    sendMedia: async () => ({ messageId: 'plat-media-1' }),
+  }) as any;
+  const result = await outbound.sendMedia({ to: 'qqbot:c2c:U1', mediaUrl: 'https://example.com/a.png', cfg: {} });
+
+  assert.equal(result.messageId, 'plat-media-1');
+  assert.equal(result.receipt.parts[0].kind, 'media');
+  assert.deepEqual(result.receipt.platformMessageIds, ['plat-media-1']);
+});
+
+await test('sendPayload（带 keyboard）→ receipt kind=card', async () => {
+  const { createQQBotChannelOutbound } = await import('../src/outbound-adapter.ts');
+  const outbound = createQQBotChannelOutbound({
+    sendText: async () => ({ messageId: 'plat-card-1' }),
+  }) as any;
+  const result = await outbound.sendPayload({
+    to: 'qqbot:c2c:U1',
+    cfg: {},
+    payload: {
+      text: '审批',
+      channelData: { qqbot: { keyboard: { content: { rows: [{ buttons: [] }] } } } },
+    },
+  });
+
+  assert.equal(result.messageId, 'plat-card-1');
+  assert.equal(result.receipt.parts[0].kind, 'card');
+  assert.deepEqual(result.receipt.platformMessageIds, ['plat-card-1']);
+});
+
+await test('平台无 id 的接受发送 → receipt.sourceResults 留证（不再只靠空串 messageId）', async () => {
+  const { createQQBotChannelOutbound } = await import('../src/outbound-adapter.ts');
+  const outbound = createQQBotChannelOutbound({
+    sendText: async () => ({}),
+  }) as any;
+  const result = await outbound.sendText({ to: 'qqbot:c2c:U1', text: 'hi', cfg: {} });
+
+  assert.equal(result.messageId, '', 'legacy OutboundDeliveryResult 契约要求 messageId: string（空串兜底）');
+  assert.equal(result.messageIds, undefined);
+  assert.ok(result.receipt, 'receipt 必填');
+  assert.deepEqual(result.receipt.platformMessageIds, [], '无平台 id ⇒ parts 为空');
+  assert.ok(
+    Array.isArray(result.receipt.sourceResults) && result.receipt.sourceResults.length === 1,
+    'sourceResults 保留「平台已接受」的物理发送证据',
+  );
+  assert.equal((result.receipt.sourceResults as any[])[0].channel, 'qqbot');
+  assert.equal((result.receipt.sourceResults as any[])[0].outcome, undefined, '接受发送不得标 not_sent');
 });
 
 // ── 汇总 ──

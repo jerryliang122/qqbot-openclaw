@@ -11,7 +11,8 @@
  */
 import type { MiddlewareContext, QQBotInboundMessage } from '@tencent-connect/qqbot-nodejs';
 import type { PluginRuntime } from 'openclaw/plugin-sdk';
-import { bindIngressLifecycleToReplyOptions } from 'openclaw/plugin-sdk/channel-outbound';
+import { bindIngressLifecycleToReplyOptions, createMessageReceiptFromOutboundResults } from 'openclaw/plugin-sdk/channel-outbound';
+import type { MessageReceipt } from 'openclaw/plugin-sdk/channel-outbound';
 import type { ResolvedQQBotAccount } from '../types.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
 import { buildEnvelope } from './envelope-builder.js';
@@ -1627,14 +1628,30 @@ function createStreamingController(
 
 /**
  * deliver 单次调用的回传结果——框架 ChannelDeliveryResult 的子集。
- * v1 只允许 messageIds / visibleReplySent 两个字段：suppression / ambiguous /
- * finalization / receipt / content 都不回传（不用 finalization 的理由见
- * deliverHandler 注释：本通道没有「返回时发送尚未发生、之后能拿到结果」的
- * 场景；其余字段会改变框架对该 payload 的结算语义）。
+ *
+ * v1.2（issue #195）在 v1 的 messageIds / visibleReplySent 基础上补：
+ * - `receipt`：平台发送回执（平台 id 从这里进 core 的 receipt.parts，而不是只
+ *   留在 resultIdentityKey 的 JSON 里）；
+ * - `content`：本次调用实际发出的最终可见文本（core 终态观察不再用「准备好的
+ *   payload 文本」兜底）；
+ * - `suppression`：**有意不发**（空 payload / turn 取消 / 文本去重跳过）⇒
+ *   `{ reason: 'no_visible_result' }`，框架记 intentional suppression 而非
+ *   no_identity——这是规范要求的表达（有意不发 ≠ 结果未知）。
+ *
+ * 仍不回传 `finalization`（本通道没有「返回时发送尚未发生、之后能拿到结果」的
+ * 场景）与 `deliveryIntent`；并入防抖窗口的后续文本、流式承接 / ask_user 卡片
+ * 等结算时刻结果未知的路径维持 undefined（框架记 delivered，与改动前一致）。
  */
 type DeliveryResult = {
   messageIds?: string[];
+  receipt?: MessageReceipt;
+  /** 本次调用实际发出的最终可见文本（core 终态观察用） */
+  content?: string;
   visibleReplySent: boolean;
+  /** 有意不发（intentional suppression）；结果未知的路径不置位（回传 undefined） */
+  suppression?: {
+    reason: 'no_visible_result';
+  };
 };
 
 /** deliver 单次调用的同步发送结果收集器（作用域 = 一次 deliverHandler 调用） */
@@ -1647,25 +1664,34 @@ interface SyncDeliveryScope {
   unobserved: boolean;
   /** 本次调用内 deliver 抛错（catch 已计数 + 记日志）⇒ 结算时刻结果不明 */
   threw: boolean;
+  /** 本次调用成功发出的可见文本（含防抖窗口首条；content 结算用） */
+  deliveredTexts: string[];
   /** 按规则表结算本次调用的回传值 */
   resolve: () => DeliveryResult | undefined;
 }
 
 /**
  * 结算规则（按序判定，先命中先返回）：
- * 1. 有观测到的同步发送成功 ⇒ `{ messageIds, visibleReplySent: true }`（部分
- *    失败 / 存在不可观测的委托发送都不影响——用户已能看到至少一条真实消息，
- *    含「媒体发送失败」提示这类可见消息；防抖首条文本的成功结果也在此列）；
+ * 1. 有观测到的同步发送成功 ⇒ `{ messageIds, receipt, content?, visibleReplySent: true }`
+ *    （receipt 汇总全部成功的发送——平台 id 由此进 core 的 receipt.parts；content
+ *    取最后一条成功发出的可见文本。部分失败 / 存在不可观测的委托发送都不影响
+ *    ——用户已能看到至少一条真实消息，含「媒体发送失败」提示这类可见消息；防抖
+ *    首条文本的成功结果也在此列）；
  * 2. 只有并入防抖窗口的后续文本（enqueued 且无任何观测结果）⇒ undefined：
  *    真正的发送在窗口到期，此刻结果未知，框架维持 delivered 记法（改动前现状）；
  * 3. 有不可观测的委托发送（流式控制器承接 / sendFinalTailRemainder）⇒ undefined：
  *    用户可能已看到那些发送的内容，此刻不能断言「不可见」；
  * 4. 无并入、观测到的同步发送全部失败且无委托 ⇒ `{ visibleReplySent: false }`
- *    （防抖首条文本 flush 失败也在此列——发送确实发生且失败）；
- * 5. 无任何发送 ⇒ undefined。
+ *    （防抖首条文本 flush 失败也在此列——发送确实发生且失败；**不带 suppression**
+ *    ：发送失败 ≠ 有意不发，维持框架对失败/歧义的既有处理）；
+ * 5. 无任何发送 ⇒ `{ visibleReplySent: false, suppression: { reason:
+ *    'no_visible_result' } }`：空 payload / turn 取消 / 文本去重跳过都是**有意
+ *    不发**（issue #195：规范要求用 suppression 表达，框架记 intentional
+ *    suppression 而非 no_identity）。
  */
 function resolveDeliveryResult(
   results: readonly SendResult[],
+  deliveredTexts: readonly string[],
   enqueued: boolean,
   unobserved: boolean,
 ): DeliveryResult | undefined {
@@ -1674,12 +1700,25 @@ function resolveDeliveryResult(
     const ids = [...new Set(
       ok.map((r) => r.messageId).filter((id): id is string => typeof id === 'string' && id.length > 0),
     )];
-    return ids.length > 0 ? { messageIds: ids, visibleReplySent: true } : { visibleReplySent: true };
+    // receipt 只收「平台已接受的发送」（对齐框架 createChannelDeliveryAccumulator
+    // 口径：失败尝试不记 text / identity）。混合结果（媒体 + 文本）时 kind 归
+    // text——可见回复的主体是文本，媒体部件是辅助（part 级 kind 为咨询性元数据）。
+    const receipt = createMessageReceiptFromOutboundResults({
+      results: ok.map((r) => ({ channel: 'qqbot' as const, ...(r.messageId ? { messageId: r.messageId } : {}) })),
+      kind: deliveredTexts.length > 0 ? 'text' : 'media',
+    });
+    const content = deliveredTexts.length > 0 ? deliveredTexts[deliveredTexts.length - 1] : undefined;
+    return {
+      ...(ids.length > 0 ? { messageIds: ids } : {}),
+      receipt,
+      ...(content ? { content } : {}),
+      visibleReplySent: true,
+    };
   }
   if (enqueued && results.length === 0) return undefined;
   if (unobserved) return undefined;
   if (results.length > 0) return { visibleReplySent: false };
-  return undefined;
+  return { visibleReplySent: false, suppression: { reason: 'no_visible_result' } };
 }
 
 /**
@@ -1700,7 +1739,8 @@ function createSyncDeliveryScope(base: DeliverContext): SyncDeliveryScope {
     enqueued: false,
     unobserved: false,
     threw: false,
-    resolve: () => resolveDeliveryResult(results, scope.enqueued, scope.unobserved),
+    deliveredTexts: [],
+    resolve: () => resolveDeliveryResult(results, scope.deliveredTexts, scope.enqueued, scope.unobserved),
   };
   // DeliverDebouncer 有私有字段，结构化拷贝不可行；以原实例为原型建影子对象、
   // 仅覆写 enqueue，其余成员（enabled / flushAll / 私有状态）走原型链原样可用。
@@ -1713,13 +1753,20 @@ function createSyncDeliveryScope(base: DeliverContext): SyncDeliveryScope {
       // 首条文本 / 超 maxWait 直发：flush 结果随 enqueue resolve——真发送已发生，
       // 登记后参与结算；并入窗口（resolve undefined）保持「结果未知」
       const result = await original.enqueue(targetId, text);
-      if (result) record(result);
+      if (result) {
+        record(result);
+        if (!result.error && text) scope.deliveredTexts.push(text);
+      }
       return result;
     };
   }
   scope.ctx = {
     ...base,
-    sendText: (to, text) => base.sendText(to, text).then(record),
+    sendText: (to, text) => base.sendText(to, text).then((r) => {
+      record(r);
+      if (!r.error && text) scope.deliveredTexts.push(text);
+      return r;
+    }),
     sendMedia: (to, source, opts) => base.sendMedia(to, source, opts).then(record),
     onSendResult: record,
     debouncer: shadowDebouncer,
