@@ -60,23 +60,31 @@ interface MediaCall {
   replyToId?: string;
 }
 
-function makeAdapter(opts?: { failMediaUrls?: Set<string> }) {
+function makeAdapter(opts?: { failMediaUrls?: Set<string>; failTextMatching?: (text: string) => boolean }) {
   const textCalls: TextCall[] = [];
   const mediaCalls: MediaCall[] = [];
+  // 单一有序调用日志：跨类型断言发送顺序（媒体先行 ⇔ 正文随后）与各调用字段
+  const calls: Array<{ type: 'text'; to: string; text: string; keyboard?: unknown; replyToId?: string }
+    | { type: 'media'; to: string; source: string; mediaKind?: string; replyToId?: string }> = [];
   const outbound = createQQBotChannelOutbound({
     sendText: async (params: any) => {
       textCalls.push({ to: params.to, text: params.text, keyboard: params.keyboard, replyToId: params.replyToId });
+      calls.push({ type: 'text', to: params.to, text: params.text, keyboard: params.keyboard, replyToId: params.replyToId });
+      if (opts?.failTextMatching?.(params.text)) {
+        return { error: 'text send failed' };
+      }
       return { messageId: `text-${textCalls.length}` };
     },
     sendMedia: async (params: any) => {
       mediaCalls.push({ to: params.to, source: params.source, mediaKind: params.mediaKind, replyToId: params.replyToId });
+      calls.push({ type: 'media', to: params.to, source: params.source, mediaKind: params.mediaKind, replyToId: params.replyToId });
       if (opts?.failMediaUrls?.has(params.source)) {
         return { error: 'media upload failed' };
       }
       return { messageId: `media-${mediaCalls.length}` };
     },
   });
-  return { outbound, textCalls, mediaCalls };
+  return { outbound, textCalls, mediaCalls, calls };
 }
 
 const KEYBOARD = {
@@ -96,8 +104,8 @@ const BASE_CTX = {
 
 group('#193 核心场景：keyboard + 媒体的 payload 不再丢媒体');
 
-await test('keyboard + mediaUrls：媒体逐项下发，文本 + keyboard 随后发出（媒体先行）', async () => {
-  const { outbound, textCalls, mediaCalls } = makeAdapter();
+await test('keyboard + mediaUrls：媒体逐项下发，文本 + keyboard 随后发出（媒体先行，顺序锁定）', async () => {
+  const { outbound, textCalls, mediaCalls, calls } = makeAdapter();
   const result = await (outbound as any).sendPayload({
     ...BASE_CTX,
     payload: {
@@ -111,7 +119,28 @@ await test('keyboard + mediaUrls：媒体逐项下发，文本 + keyboard 随后
   assert.equal(textCalls.length, 1, '正文一条');
   assert.equal(textCalls[0].text, '审批结果如下');
   assert.deepEqual(textCalls[0].keyboard, KEYBOARD, 'keyboard 原样透传');
+  // 顺序锁定（变异 M1）：媒体先行、正文随后
+  assert.deepEqual(
+    calls.map((c) => c.type),
+    ['media', 'media', 'text'],
+    `发送顺序必须是 media…→text，实际: ${calls.map((c) => c.type).join('→')}`,
+  );
   assert.ok(result.messageId, '返回主 messageId');
+});
+
+await test('mediaUrls 优先于 mediaUrl（同时在场时只发 mediaUrls，不重复）', async () => {
+  const { outbound, mediaCalls } = makeAdapter();
+  await (outbound as any).sendPayload({
+    ...BASE_CTX,
+    payload: {
+      text: '优先级',
+      mediaUrl: 'https://example.com/wrong.png',
+      mediaUrls: ['https://example.com/right.png'],
+      channelData: { qqbot: { keyboard: KEYBOARD } },
+    },
+  });
+  assert.deepEqual(mediaCalls.map((c) => c.source), ['https://example.com/right.png'],
+    'resolveMediaUrls 口径：mediaUrls > mediaUrl > attachments，不得重复发送');
 });
 
 await test('keyboard + 单媒体（ctx.mediaUrl 形态）：媒体下发 + 文本', async () => {
@@ -192,14 +221,14 @@ await test('顶层 ctx.audioAsVoice 回退生效（框架 sendTextMediaPayload �
   assert.equal(mediaCalls[0].mediaKind, 'voice');
 });
 
-await test('无 audioAsVoice 时 mediaKind 不指定（扩展名/MIME 推断口径不变）', async () => {
+await test('显式 audioAsVoice:false → mediaKind 不指定（扩展名/MIME 推断口径不变）', async () => {
   const { outbound, mediaCalls } = makeAdapter();
   await (outbound as any).sendPayload({
     ...BASE_CTX,
     payload: {
       text: '图片',
       mediaUrls: ['https://example.com/pic.png'],
-      channelData: { qqbot: { keyboard: KEYBOARD } },
+      audioAsVoice: false,
     },
   });
   assert.equal(mediaCalls[0].mediaKind, undefined);
@@ -209,8 +238,8 @@ await test('无 audioAsVoice 时 mediaKind 不指定（扩展名/MIME 推断口�
 
 group('媒体失败：既有口径回告，正文不丢');
 
-await test('部分媒体失败 → formatMediaFailureNotice 回告 + 正文照发', async () => {
-  const { outbound, textCalls, mediaCalls } = makeAdapter({
+await test('部分媒体失败 → formatMediaFailureNotice 回告 + 正文照发（回告不带键盘）', async () => {
+  const { outbound, textCalls, mediaCalls, calls } = makeAdapter({
     failMediaUrls: new Set(['https://example.com/bad.png']),
   });
   const result = await (outbound as any).sendPayload({
@@ -228,14 +257,21 @@ await test('部分媒体失败 → formatMediaFailureNotice 回告 + 正文照�
   const body = textCalls.find((c) => c.text === '正文仍在');
   assert.ok(body, '正文不得因媒体失败而丢失');
   assert.deepEqual(body!.keyboard, KEYBOARD);
+  assert.equal(notice!.keyboard, undefined, '失败提示是纯文本回告，不得带键盘（变异 M2）');
   assert.ok(result.messageId, '正文成功 ⇒ 仍有主 id');
+  // 顺序（M1/M6 组合口径）：媒体…→ 回告 → 正文
+  assert.deepEqual(
+    calls.map((c) => c.type),
+    ['media', 'media', 'text', 'text'],
+    `顺序应为 media…→notice→body，实际: ${calls.map((c) => `${c.type}:${'text' in c ? c.text.slice(0, 12) : c.source.slice(-8)}`).join('→')}`,
+  );
 });
 
-await test('全部媒体失败 → 全量失败提示', async () => {
+await test('全部媒体失败 → 全量失败提示，正文照发（变异 M3：正文不得被跳过）', async () => {
   const { outbound, textCalls } = makeAdapter({
     failMediaUrls: new Set(['https://example.com/x.png']),
   });
-  await (outbound as any).sendPayload({
+  const result = await (outbound as any).sendPayload({
     ...BASE_CTX,
     payload: {
       text: '正文',
@@ -246,6 +282,60 @@ await test('全部媒体失败 → 全量失败提示', async () => {
   const notice = textCalls.find((c) => c.text.includes('媒体发送失败'));
   assert.ok(notice, '应有失败提示');
   assert.match(notice!.text, /媒体发送失败（1 个）请重试|媒体发送失败（1 个），请重试/);
+  assert.ok(textCalls.some((c) => c.text === '正文'), '全部媒体失败时正文仍要发出（不因媒体全败而跳过）');
+  assert.deepEqual(textCalls.find((c) => c.text === '正文')!.keyboard, KEYBOARD, '正文带 keyboard');
+  assert.ok(result.messageId, '正文成功 ⇒ 仍有主 id');
+});
+
+await test('正文发送失败 → sendPayload 抛错（变异 M4：错误不得被吞掉）', async () => {
+  const { outbound, mediaCalls } = makeAdapter({
+    failTextMatching: (text) => text === '正文仍在',
+  });
+  await assert.rejects(
+    (outbound as any).sendPayload({
+      ...BASE_CTX,
+      payload: {
+        text: '正文仍在',
+        mediaUrls: ['https://example.com/good.png'],
+        channelData: { qqbot: { keyboard: KEYBOARD } },
+      },
+    }),
+    /text send failed/,
+    '正文发送失败必须向上抛（维持框架投递失败语义，媒体失败才静默回告）',
+  );
+  assert.equal(mediaCalls.length, 1, '媒体已先行发出');
+});
+
+await test('audioAsVoice + 部分媒体失败 → 仍发失败提示（voice 指令不影响回告）', async () => {
+  const { outbound, textCalls, mediaCalls } = makeAdapter({
+    failMediaUrls: new Set(['https://example.com/bad']),
+  });
+  await (outbound as any).sendPayload({
+    ...BASE_CTX,
+    payload: {
+      text: '语音正文',
+      mediaUrls: ['https://example.com/good', 'https://example.com/bad'],
+      audioAsVoice: true,
+      channelData: { qqbot: { keyboard: KEYBOARD } },
+    },
+  });
+  assert.deepEqual(mediaCalls.map((c) => c.mediaKind), ['voice', 'voice'], '两个媒体都按 voice 指令下发');
+  const notice = textCalls.find((c) => c.text.includes('媒体发送失败'));
+  assert.ok(notice, 'audioAsVoice 场景失败提示照发（变异 M6）');
+  assert.match(notice!.text, /1\/2 个媒体发送失败/);
+});
+
+await test('纯媒体（无文本无 keyboard）→ 返回首个成功媒体 id（变异 M7：返回值锁定）', async () => {
+  const { outbound } = makeAdapter();
+  const result = await (outbound as any).sendPayload({
+    ...BASE_CTX,
+    payload: {
+      mediaUrls: ['https://example.com/m1.png', 'https://example.com/m2.png'],
+      audioAsVoice: true,
+    },
+  });
+  assert.equal(result.channel, 'qqbot');
+  assert.equal(result.messageId, 'media-1', '纯媒体返回首个成功媒体的平台 id');
 });
 
 // ── 4. 回归：行为不变的场景 ──
