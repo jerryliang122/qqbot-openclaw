@@ -235,8 +235,17 @@ await test('底层 sendText 全部失败 → 发送兜底消息', async () => {
       return { dispatched: true };
     },
     dispatchReply: async (params2: any) => {
-      // 同步触发一次 deliver（模拟框架回调），发送失败由 fake gateway 抛错
-      await params2.dispatcherOptions.deliver?.({ text: 'final answer' }, { kind: 'final' });
+      // 同步触发一次 deliver（模拟框架回调），发送失败由 fake gateway 抛错。
+      // ⚠️ 这里显式 catch：对齐框架的真实行为——openclaw 的 reply dispatcher
+      // 在**每次 deliver 调用**外层都有 catch（`dist/reply-dispatcher-*.mjs`
+      // 的 `deliverOnce`），失败只结算本次 payload，dispatch 继续走
+      // 「失败兜底消息」那段。插件的 deliver 自 issue #194 起把失败抛给框架，
+      // mock 不 catch 就测不到兜底逻辑。
+      try {
+        await params2.dispatcherOptions.deliver?.({ text: 'final answer' }, { kind: 'final' });
+      } catch {
+        // 框架侧结算失败（不中断本次 dispatch）
+      }
       return { queuedFinal: true, counts: { final: 1 } };
     },
   });

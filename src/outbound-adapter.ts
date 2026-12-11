@@ -21,6 +21,7 @@ import { peekMsgIdReceivedAt } from './features/msgid-cache.js';
 import type { PluginLogger } from './utils/plugin-logger.js';
 import type { InlineKeyboard, ResolvedQQBotAccount } from './types.js';
 import type { SendMediaParams, SendMediaResult } from './outbound/media-send.js';
+import { throwSendFailure } from './outbound/send-failure.js';
 import { formatMediaFailureNotice, resolveMediaUrls } from './outbound/deliver-pipeline.js';
 import type { MediaKind, SendResult } from './outbound/outbound-service.js';
 import type { OpenClawConfig } from 'openclaw/plugin-sdk';
@@ -87,7 +88,7 @@ export interface QQBotOutboundAdapter {
     log?: PluginLogger;
     /** QQ 原生按钮（keyboard），见 `src/outbound/presentation-buttons.ts` */
     keyboard?: InlineKeyboard;
-  }) => Promise<{ messageId?: string; error?: string }>;
+  }) => Promise<SendResult>;
   sendMediaWithQuota: (params: {
     to: string;
     source: string;
@@ -99,7 +100,7 @@ export interface QQBotOutboundAdapter {
     account: ResolvedQQBotAccount;
     agentId?: string;
     log?: PluginLogger;
-  }) => Promise<{ messageId?: string; error?: string }>;
+  }) => Promise<SendMediaResult>;
   canSendTyping: (params: {
     to: string;
     accountId: string;
@@ -436,7 +437,7 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
       account,
       log: alog,
     });
-    if (result.error) throw new Error(result.error);
+    if (result.error) throwSendFailure(result);
     return buildChannelDeliveryResult('text', [result]);
   };
 
@@ -460,7 +461,7 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
         agentId: resolveMCPAgentId(ctx.to, resolvedAccountId, ctx.cfg, alog),
         log: alog,
       });
-      if (result.error) throw new Error(result.error);
+      if (result.error) throwSendFailure(result);
       return buildChannelDeliveryResult('media', [result]);
     },
 
@@ -560,7 +561,7 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
           ...(keyboard ? { keyboard } : {}),
           log: alog,
         });
-        if (result.error) throw new Error(result.error);
+        if (result.error) throwSendFailure(result);
         subResults.push(result);
         // receipt kind：带 keyboard 归 card（卡片形态），纯文本正文归 text
         const delivery = buildChannelDeliveryResult(keyboard ? 'card' : 'text', subResults);

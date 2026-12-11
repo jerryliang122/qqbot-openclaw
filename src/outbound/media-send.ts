@@ -21,6 +21,11 @@ import { getAdapters } from '../adapter/resolve.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
 import { validateRemoteUrl, isRemoteHttpUrl } from '../utils/ssrf-guard.js';
 import { resolveGatewayForSend, notRunningError } from './outbound-service.js';
+import {
+  classifySendFailure,
+  permanentLocalRejection,
+  type SendFailureKind,
+} from './send-failure.js';
 import { parseTarget } from './target.js';
 import { checkAndConsumePassiveReplyQuota } from '../features/quota-manager.js';
 import {
@@ -65,6 +70,16 @@ export interface SendMediaResult {
   error?: string;
   /** 是否走了 fallback 路径 */
   fallback?: boolean;
+  /**
+   * 失败分类（issue #194）。语义见 `src/outbound/send-failure.ts`：
+   * - `not_dispatched` —— 确定没发出去（本地预检拒绝 / 平台业务拒绝）；
+   * - `unknown` —— 结果不明（网络/超时），框架不得重试。
+   */
+  failure?: SendFailureKind;
+  /** 永久性本地预检拒绝 ⇒ 框架不重试 */
+  permanent?: boolean;
+  /** 原始错误对象（保留 cause） */
+  cause?: unknown;
 }
 
 // ── 安全常量 ──
@@ -177,7 +192,7 @@ export async function sendMedia(params: SendMediaParams): Promise<SendMediaResul
 
   if (!source) {
     mlog?.error('source is empty');
-    return { error: 'sendMedia: source is required' };
+    return localRejection('sendMedia: source is required');
   }
 
   // 1. 安全校验 + 路径规范化
@@ -186,7 +201,9 @@ export async function sendMedia(params: SendMediaParams): Promise<SendMediaResul
   const resolved = await resolveMediaPath(source, mlog, wsDir);
   if (!resolved.ok) {
     mlog?.error(`resolveMediaPath failed: ${resolved.error}`);
-    return { error: resolved.error };
+    // 路径解析失败 = 本地预检拒绝：根本没碰平台 ⇒ 确定没发出去，且重试
+    // 也不会变（同一个源还是解析不出来）⇒ 框架不重试（issue #194）。
+    return localRejection(resolved.error);
   }
 
   // 2. 推断类型（语音超 20MB 软限制 → 显式降级为文件，见 resolveOutboundMediaKind）
@@ -215,7 +232,8 @@ export async function sendMedia(params: SendMediaParams): Promise<SendMediaResul
   //    配额记账用 resolved.accountId（实际发送账号），见 resolveGatewayForSend 注释。
   const sendGateway = resolveGatewayForSend(accountId);
   if (!sendGateway) {
-    return { error: notRunningError(accountId) };
+    // 账号未运行 = 本地预检拒绝（issue #194）
+    return localRejection(notRunningError(accountId));
   }
   const gw = sendGateway.gw;
 
@@ -373,7 +391,7 @@ async function sendImageMedia(
     });
     return { messageId: result.id };
   } catch (err) {
-    return { error: formatErr(err) };
+    return platformFailure(err);
   }
 }
 
@@ -403,7 +421,13 @@ async function sendVoiceMedia(
       });
       return { messageId: fallback.id, fallback: true };
     } catch (fallbackErr) {
-      return { error: `voice: ${formatErr(err)} | fallback file: ${formatErr(fallbackErr)}` };
+      // 语音 + 文件降级都失败 ⇒ 结果不明（两次尝试都可能已到平台侧）
+      return {
+        error: `voice: ${formatErr(err)} | fallback file: ${formatErr(fallbackErr)}`,
+        failure: 'unknown',
+        permanent: false,
+        cause: err,
+      };
     }
   }
 }
@@ -421,7 +445,7 @@ async function sendVideoMedia(
     });
     return { messageId: result.id };
   } catch (err) {
-    return { error: formatErr(err) };
+    return platformFailure(err);
   }
 }
 
@@ -440,7 +464,7 @@ async function sendFileMedia(
     });
     return { messageId: result.id };
   } catch (err) {
-    return { error: formatErr(err) };
+    return platformFailure(err);
   }
 }
 
@@ -461,4 +485,31 @@ function resolveVoiceSource(source: string): { url?: string; base64?: string; lo
 function formatErr(err: unknown): string {
   if (err instanceof Error) return err.message;
   return String(err);
+}
+
+/**
+ * 本地预检拒绝的失败结果（issue #194）：确定没发出去 + 永久（不重试）。
+ */
+function localRejection(message: string): SendMediaResult {
+  const failure = permanentLocalRejection(message);
+  return {
+    error: message,
+    failure: failure.failure,
+    permanent: failure.permanent,
+    cause: failure.cause,
+  };
+}
+
+/**
+ * 平台侧发送失败的失败结果（issue #194）：按错误形态判定「确定没发出去」
+ * 还是「结果不明」。
+ */
+function platformFailure(err: unknown): SendMediaResult {
+  const failure = classifySendFailure(err);
+  return {
+    error: formatErr(err),
+    failure: failure.failure,
+    permanent: failure.permanent,
+    cause: failure.cause,
+  };
 }

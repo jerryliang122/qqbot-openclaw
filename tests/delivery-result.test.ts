@@ -31,6 +31,8 @@
  *
  * 运行方式: npx tsx tests/delivery-result.test.ts
  */
+import { PlatformMessageNotDispatchedError } from 'openclaw/plugin-sdk/error-runtime';
+import { isChannelPartialDeliveryError } from 'openclaw/plugin-sdk/channel-inbound';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -181,22 +183,40 @@ interface RunOpts {
   info?: { kind: string };
 }
 
-/** 跑一次 dispatch；返回 deliver 的回传值（= deliverHandler 的返回值） */
-async function runDeliver(opts: RunOpts): Promise<{ result: unknown; captured: CapturedDispatch | undefined }> {
+/**
+ * 跑一次 dispatch；返回 deliver 的回传值（= deliverHandler 的返回值）与抛出的错误。
+ *
+ * ⚠️ mock 里对 deliver **显式 catch**，对齐框架的真实行为：openclaw 的
+ * reply dispatcher 在**每次 deliver 调用**外层都有 catch
+ * （`dist/reply-dispatcher-*.mjs` 的 `deliverOnce`），失败只结算本次 payload，
+ * 不中断后续 payload。插件的 deliver 自 issue #194 起会把失败**抛给框架**
+ * （错误类型决定 core 记「可重试的未派发」/「终态拒绝」/「结果不明」/
+ * 「部分投递」），mock 不 catch 就测不到框架侧的处置。
+ */
+async function runDeliver(opts: RunOpts): Promise<{
+  result: unknown;
+  error: unknown;
+  captured: CapturedDispatch | undefined;
+}> {
   _resetAdaptersCache();
   let captured: CapturedDispatch | undefined;
   let result: unknown;
+  let error: unknown;
   const runtime = makeFakeRuntime({
     dispatchReply: async (params2: any) => {
       captured = params2;
-      result = await params2.dispatcherOptions?.deliver?.(opts.payload, opts.info ?? { kind: 'final' });
+      try {
+        result = await params2.dispatcherOptions?.deliver?.(opts.payload, opts.info ?? { kind: 'final' });
+      } catch (err) {
+        error = err;
+      }
       return { queuedFinal: true, counts: { final: 1 } };
     },
   });
   opts.runtimeExtras?.(runtime);
   const { msg, ctx } = makeMsgAndCtx();
   await dispatchToOpenClaw(ctx, msg, opts.account, runtime);
-  return { result, captured };
+  return { result, error, captured };
 }
 
 // ── 规则 1：同步发送成功 ──
@@ -243,14 +263,20 @@ await test('返回对象字段白名单：messageIds / receipt / content / visib
 
 group('规则 5: 无入队、同步发送全部失败 → { visibleReplySent: false }');
 
-await test('底层 sendText 失败（返回 {error} 不抛错）→ visibleReplySent: false', async () => {
+await test('底层 sendText 失败 → 抛给框架（结果不明 ⇒ 原样抛，不标 not_dispatched）', async () => {
   const { sentTexts } = installFakeGateway({ failTexts: true });
-  const { result } = await runDeliver({
+  const { result, error } = await runDeliver({
     account: makeAccount(),
     payload: { text: 'will fail' },
   });
 
-  assert.deepEqual(result, { visibleReplySent: false }, '不应带 messageIds 键');
+  assert.equal(result, undefined, '失败走抛错通道，不再用返回值表达');
+  assert.ok(error instanceof Error, '失败必须以错误形式交给框架');
+  assert.ok(
+    !(error instanceof PlatformMessageNotDispatchedError),
+    '普通网络类错误是「结果不明」：不能标 not_dispatched（否则 core 会重试，' +
+      '用户可能收到两条一样的消息）',
+  );
   assert.ok(sentTexts.length >= 1, '出站尝试确实发生过');
 });
 
@@ -273,15 +299,16 @@ await test('防抖开启、首条文本发送成功 → { messageIds, receipt, c
   assert.deepEqual(r.receipt.platformMessageIds, ['txt-1']);
 });
 
-await test('防抖开启、首条文本发送失败 → { visibleReplySent: false }', async () => {
+await test('防抖开启、首条文本发送失败 → 抛给框架（不再回传 false）', async () => {
   const { sentTexts } = installFakeGateway({ failTexts: true });
-  const { result } = await runDeliver({
+  const { result, error } = await runDeliver({
     account: makeAccount({ debounce: { enabled: true, windowMs: 50, maxWaitMs: 200 } }),
     payload: { text: 'debounced fail' },
   });
 
   assert.ok(sentTexts.some((s) => s.text === 'debounced fail'), 'flush 尝试过（失败）；第二条是 dispatch 末尾失败兜底消息的额外尝试，不属于本次 deliver 调用');
-  assert.deepEqual(result, { visibleReplySent: false }, 'flush 真实发生且失败 ⇒ 如实回传 false');
+  assert.equal(result, undefined, '失败走抛错通道');
+  assert.ok(error instanceof Error, 'flush 真实发生且失败 ⇒ 错误交给框架判定');
 });
 
 await test('并入防抖窗口的后续文本 → enqueue resolve undefined（单元级，串行 deliver 构造不了并发入队）', async () => {
@@ -357,21 +384,27 @@ await test('同文本去重跳过（第二次 deliver）→ undefined（内容�
 
 group('媒体路径: 经 onSendResult 钩子观测，假「不可见」消除');
 
-await test('媒体成功 + 附带文本发送失败 → { messageIds 含媒体 ID, visibleReplySent: true }', async () => {
+await test('媒体成功 + 附带文本发送失败 → 抛 partial-delivery error（保留媒体 id）', async () => {
   const { sentTexts, sentFiles } = installFakeGateway({ failTexts: true });
   const dataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
-  const { result } = await runDeliver({
+  const { result, error } = await runDeliver({
     account: makeAccount(),
     payload: { text: 'caption', mediaUrl: dataUrl },
   });
 
   assert.equal(sentFiles.length, 1, '媒体确实发出（经 deliverReply 的 sendMediaUrls；data URL 无显式 mediaKind ⇒ file 路由）');
   assert.ok(sentTexts.some((s) => s.text === 'caption'), '附带文本确实尝试过（失败）');
-  const r = result as any;
-  assert.deepEqual(r.messageIds, ['file-1'], '用户看到了媒体 ⇒ 不得回传 false（修复前的假「不可见」）');
-  assert.equal(r.visibleReplySent, true);
-  assert.equal(r.content, undefined, '文本失败 ⇒ 无 delivered 文本 ⇒ 不带 content');
-  assert.deepEqual(r.receipt.platformMessageIds, ['file-1'], '媒体 id 进 receipt');
+  assert.equal(result, undefined, '失败走抛错通道');
+  assert.ok(
+    isChannelPartialDeliveryError(error),
+    '媒体已落地、caption 失败 ⇒ 部分投递错误（issue #194），core 据此记 partial_failed',
+  );
+  const partial = error as any;
+  assert.deepEqual(
+    partial.deliveryResult.receipt.platformMessageIds,
+    ['file-1'],
+    '已接受的媒体 id 必须留在证据里（否则 core 只知道「失败」，用户却已看到媒体）',
+  );
 });
 
 await test('媒体 + 文本同步发送全部成功 → messageIds 按发送顺序含媒体与文本 ID', async () => {
@@ -391,10 +424,10 @@ await test('媒体 + 文本同步发送全部成功 → messageIds 按发送顺�
   assert.deepEqual(r.receipt.platformMessageIds, ['file-1', 'txt-1'], 'receipt 聚合全部成功子发送');
 });
 
-await test('媒体全部失败 + 失败提示发送成功 → visibleReplySent: true（提示是用户确实看到的消息）', async () => {
+await test('媒体全部失败 + 失败提示发送成功 → 抛失败错误（正文已送达，但媒体投递失败）', async () => {
   const { sentTexts, sentFiles } = installFakeGateway({ failMedia: true });
   const dataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
-  const { result } = await runDeliver({
+  const { result, error } = await runDeliver({
     account: makeAccount(),
     payload: { text: 'caption', mediaUrl: dataUrl },
   });
@@ -402,17 +435,14 @@ await test('媒体全部失败 + 失败提示发送成功 → visibleReplySent: 
   assert.equal(sentFiles.length, 1, '媒体尝试过（失败）');
   assert.ok(sentTexts.some((s) => s.text === 'caption'), '附带文本发出（媒体失败不拦截 caption）');
   assert.ok(sentTexts.some((s) => s.text.includes('媒体发送失败')), '失败提示确实发出');
-  const r = result as any;
-  assert.deepEqual(r.messageIds, ['txt-1', 'txt-2'], 'caption 与失败提示都成功（txt-1 / txt-2），用户看到了真实消息');
-  assert.equal(r.visibleReplySent, true);
-  assert.equal(r.content, 'caption', 'content 取最后一条成功文本（deliver-pipeline 里 caption 在失败提示之后发出）');
-  assert.ok(r.receipt);
+  assert.equal(result, undefined, '媒体投递失败 ⇒ 抛给框架判定，不回传「已可见」');
+  assert.ok(error instanceof Error, '媒体投递失败必须以错误形式交给框架');
 });
 
-await test('媒体全部失败 + 失败提示也失败 → { visibleReplySent: false }（属实）', async () => {
+await test('媒体全部失败 + 失败提示也失败 → 抛失败错误（用户确实什么都没看到）', async () => {
   const { sentTexts, sentFiles } = installFakeGateway({ failMedia: true, failTexts: true });
   const dataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
-  const { result } = await runDeliver({
+  const { result, error } = await runDeliver({
     account: makeAccount(),
     payload: { text: 'caption', mediaUrl: dataUrl },
   });
@@ -422,7 +452,8 @@ await test('媒体全部失败 + 失败提示也失败 → { visibleReplySent: f
     sentTexts.some((s) => s.text === 'caption') && sentTexts.some((s) => s.text.includes('媒体发送失败')),
     'caption 与失败提示都尝试过（均失败）；dispatch 末尾另有失败兜底消息的额外尝试，不属于本次 deliver 调用',
   );
-  assert.deepEqual(result, { visibleReplySent: false }, '用户确实什么都没看到 ⇒ 如实回传 false');
+  assert.equal(result, undefined, '失败走抛错通道');
+  assert.ok(error instanceof Error, '全部失败必须以错误形式交给框架');
 });
 
 await test('流式控制器承接的调用 + 观测到的媒体失败 → undefined（不得假报不可见）', async () => {
@@ -491,18 +522,18 @@ await test('语音意图经 ctx.sendMedia 成功 → 回传平台 messageId + vi
 
 group('失败语义不变');
 
-await test('deliver 失败不抛错、不中断；回传 { visibleReplySent: false }', async () => {
+await test('deliver 失败抛给框架（错误类型决定 core 记什么）；不中断后续 payload', async () => {
   installFakeGateway({ failTexts: true });
   _resetAdaptersCache();
   let deliverResult: unknown;
-  let deliverThrew = false;
+  let deliverError: unknown;
   const runtime = makeFakeRuntime({
     dispatchReply: async (params2: any) => {
       const deliver = params2.dispatcherOptions?.deliver;
       try {
         deliverResult = await deliver?.({ text: 'boom payload' }, { kind: 'final' });
-      } catch {
-        deliverThrew = true;
+      } catch (err) {
+        deliverError = err;
       }
       return { queuedFinal: true, counts: { final: 1 } };
     },
@@ -510,8 +541,8 @@ await test('deliver 失败不抛错、不中断；回传 { visibleReplySent: fal
   const { msg, ctx } = makeMsgAndCtx();
   await dispatchToOpenClaw(ctx, msg, makeAccount(), runtime);
 
-  assert.equal(deliverThrew, false, 'deliver 不抛错（失败语义与改动前一致）');
-  assert.deepEqual(deliverResult, { visibleReplySent: false });
+  assert.equal(deliverResult, undefined, '失败不再用返回值表达');
+  assert.ok(deliverError instanceof Error, '失败必须抛给框架（issue #194）');
 });
 
 // ── outbound-adapter 三个发送入口的 receipt 契约（issue #195）──
@@ -679,25 +710,23 @@ await test('tool 携带媒体 → 媒体经 forwardMediaUrls 观测 ⇒ 规则 1
   assert.deepEqual(r.messageIds, ['file-1']);
 });
 
-await test('媒体失败 + caption 失败 + 失败提示成功 → content 为 undefined（辅助提示不冒充正文）', async () => {
+await test('媒体失败 + caption 失败 + 失败提示成功 → 抛失败错误（辅助提示不冒充正文）', async () => {
   const { sentTexts, sentFiles } = installFakeGateway({
     failMedia: true,
     failTextsMatching: (text) => text === 'caption', // caption 失败、失败提示成功
   });
   const dataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
-  const { result } = await runDeliver({
+  const { result, error } = await runDeliver({
     account: makeAccount(),
     payload: { text: 'caption', mediaUrl: dataUrl },
   });
 
   assert.ok(sentTexts.some((s) => s.text === 'caption') && sentTexts.some((s) => s.text.includes('媒体发送失败')), 'caption 与失败提示都尝试过');
-  const r = result as any;
-  assert.equal(r.visibleReplySent, true, '失败提示是用户看到的消息 ⇒ 规则 1');
-  assert.deepEqual(r.messageIds, ['txt-1']);
-  assert.equal(
-    r.content,
-    undefined,
-    '「⚠️ 媒体发送失败」是辅助提示，不得冒充终态正文（issue #205 审查 minor：契约定义 content 为最终正文）',
+  assert.equal(result, undefined, '媒体与正文都失败 ⇒ 抛给框架');
+  assert.ok(error instanceof Error, '失败必须以错误形式交给框架');
+  assert.ok(
+    !isChannelPartialDeliveryError(error),
+    '没有任何内容被平台接受 ⇒ 不是部分投递，是整体失败',
   );
 });
 

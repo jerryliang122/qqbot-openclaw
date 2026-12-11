@@ -1198,6 +1198,24 @@ export async function dispatchToOpenClaw(
       // 结算时刻结果不明 ⇒ deliverHandler 对本次调用回传 undefined（框架维持 delivered 记法）
       delivery.threw = true;
       dlog?.error(`deliver error: ${err instanceof Error ? err.message : String(err)}`);
+      // 交给**框架**判定失败语义（issue #194）。
+      //
+      // 抛出的错误类型决定 core 怎么处置本次投递：
+      // - `PlatformMessageNotDispatchedError`（retryable）⇒ 确定没发出去，
+      //   core 保留 pending final delivery（可重试）；
+      // - `PlatformMessageNotDispatchedError`（retryable:false）⇒ 平台/本地
+      //   明确拒绝，终态，core 不再重试注定失败的发送；
+      // - partial-delivery error ⇒ 已发出部分内容，core 记 `partial_failed`
+      //   并保留已接受的消息 id；
+      // - 其它错误 ⇒ 结果不明，core 记 `unknown`（不重试，避免重复投递）。
+      //
+      // 吞掉它 = core 只能看到「不可见」，重试与否全靠猜——这正是 durable
+      // 队列会反复重试注定失败的发送（或丢掉本该重试的发送）的根因。
+      //
+      // 逐 payload 抛出不影响后续 payload：框架的 reply dispatcher 在
+      // **每次 deliver 调用**外层都有 catch（openclaw
+      // `dist/reply-dispatcher-*.mjs` 的 `deliverOnce`），失败只结算本次。
+      throw err;
     }
   };
 

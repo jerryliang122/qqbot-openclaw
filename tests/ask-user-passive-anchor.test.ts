@@ -161,7 +161,16 @@ async function deliverAskUser(payload: any, opts: {
       return { dispatched: true };
     },
     dispatchReply: async (params2: any) => {
-      await params2.dispatcherOptions.deliver?.(payload, { kind: 'final' });
+      // ⚠️ 显式 catch：对齐框架的真实行为——openclaw 的 reply dispatcher 在
+      // **每次 deliver 调用**外层都有 catch（`dist/reply-dispatcher-*.mjs` 的
+      // `deliverOnce`），失败只结算本次 payload。插件的 deliver 自 issue #194
+      // 起把失败抛给框架（错误类型决定 core 记「未派发」/「结果不明」），
+      // mock 不 catch 就测不到失败后的兜底路径。
+      try {
+        await params2.dispatcherOptions.deliver?.(payload, { kind: 'final' });
+      } catch {
+        // 框架侧结算失败（不中断本次 dispatch）
+      }
       return { queuedFinal: true, counts: { final: 1 } };
     },
   });
