@@ -23,6 +23,7 @@
 import assert from 'node:assert';
 import fs from 'node:fs';
 import { qqbotMessageAdapter } from '../src/message-adapter.js';
+import { qqbotChannelOutbound } from '../src/outbound-adapter.js';
 import { qqbotAgentPromptAdapter } from '../src/agent-prompt-adapter.js';
 import {
   readQQQuestionContext,
@@ -124,7 +125,7 @@ async function main() {
   // ── 声明与实现的一致性守卫 ─────────────────────────────────────────
 
   await test('声明 inlineButtons 则必须存在落地实现（renderPresentation + presentationCapabilities）', () => {
-    const outbound = qqbotMessageAdapter.outbound as unknown as Record<string, unknown>;
+    const outbound = qqbotChannelOutbound as unknown as Record<string, unknown>;
     assert.ok(
       typeof outbound.renderPresentation === 'function',
       '声明了 inlineButtons 就必须有 renderPresentation 实现，否则模型按钮会被降级成纯文本',
@@ -140,7 +141,7 @@ async function main() {
   });
 
   await test('outbound 提供 sendPayload（按钮经 channelData 传递到发送层）', () => {
-    const outbound = qqbotMessageAdapter.outbound as unknown as Record<string, unknown>;
+    const outbound = qqbotChannelOutbound as unknown as Record<string, unknown>;
     assert.ok(
       typeof outbound.sendPayload === 'function',
       '框架对含 channelData 的 payload 走 sendPayload 路径；缺它按钮到不了发送层',
@@ -532,7 +533,7 @@ async function main() {
     });
     assert.deepStrictEqual(caps, [], '同一份结论 ⇒ 提示词侧同步关闭');
 
-    const outbound = qqbotMessageAdapter.outbound as unknown as Record<string, unknown>;
+    const outbound = qqbotChannelOutbound as unknown as Record<string, unknown>;
     const resolveCaps = outbound.resolvePresentationCapabilities as
       | ((p: { cfg: unknown; accountId?: string | null }) => { buttons?: boolean })
       | undefined;
@@ -545,7 +546,7 @@ async function main() {
   });
 
   await test('出站侧：会话级收窄时丢弃控件、保留正文', () => {
-    const outbound = qqbotMessageAdapter.outbound as unknown as Record<string, unknown>;
+    const outbound = qqbotChannelOutbound as unknown as Record<string, unknown>;
     const renderPresentation = outbound.renderPresentation as (
       p: { payload: Record<string, unknown>; presentation: unknown; ctx: Record<string, unknown> },
     ) => Record<string, unknown>;
@@ -583,7 +584,7 @@ async function main() {
   });
 
   await test('出站侧：scope=off 时按钮一律不渲染（正文保留）', () => {
-    const outbound = qqbotMessageAdapter.outbound as unknown as Record<string, unknown>;
+    const outbound = qqbotChannelOutbound as unknown as Record<string, unknown>;
     const renderPresentation = outbound.renderPresentation as (
       p: { payload: Record<string, unknown>; presentation: unknown; ctx: Record<string, unknown> },
     ) => Record<string, unknown>;
