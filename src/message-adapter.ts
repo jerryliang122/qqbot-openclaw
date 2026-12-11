@@ -76,6 +76,39 @@ export const qqbotMessageReceiveAdapter = {
 };
 
 /**
+ * durable-final 能力声明（issue #192 步骤 B）。
+ *
+ * core 在 durable 最终回复投递前，会用
+ * `deriveDurableFinalDeliveryRequirements` 按**本次投递的实际形态**推导
+ * 「需要哪些能力」，再逐项比对本声明；缺任何一项即判
+ * `capability_mismatch` ⇒ 该通道的 durable 投递恒为 `unsupported`。
+ *
+ * 推导口径（openclaw `deriveDurableFinalDeliveryRequirements`）：
+ * - `text` —— **恒要求**（任何文本 payload）；
+ * - `messageSendingHooks` —— **恒要求**（`messageSendingHooks !== false`）；
+ * - `replyTo` —— `replyToId` 非空时要求；
+ * - `media` / `silent` / `thread` —— 按 payload 形态追加。
+ *
+ * 本通道只声明**能兑现**的三项：
+ * - `text` —— `sendText` 直发平台，成功即有平台消息 id；
+ * - `replyTo` —— 显式锚点原样透传给平台（`msg_id` 被动回复）；
+ * - `messageSendingHooks` —— `message_sending` hook 在插件 deliver 之前
+ *   生效，可取消整条 payload（core 侧的前置闸门，与通道实现无关）。
+ *
+ * ⚠️ **刻意不**声明 `media` / `payload` / `silent` / `thread`：
+ * - `thread` —— QQ 没有 thread 概念，无法兑现；
+ * - `silent` —— QQ 无「静默投递」平台语义，无法兑现；
+ * - `media` / `payload` —— 文本之外的 durable 投递形态尚未验证，刻意留着
+ *   不声明 ⇒ core 判 `capability_mismatch` ⇒ 这些形态退回**非** durable
+ *   路径（与本改动前的行为一致），而不是被半吊子地当作已支持。
+ */
+export const qqbotDurableFinalCapabilities = {
+  text: true,
+  replyTo: true,
+  messageSendingHooks: true,
+} as const;
+
+/**
  * QQBot Message Adapter
  *
  * 出站实现本体在 `qqbotChannelOutbound`（同时挂在 `base.outbound`）；
@@ -85,6 +118,7 @@ export const qqbotMessageReceiveAdapter = {
 export const qqbotMessageAdapter = createChannelMessageAdapterFromOutbound<OpenClawConfig>({
   id: 'qqbot',
   outbound: qqbotChannelOutbound,
+  capabilities: { ...qqbotDurableFinalCapabilities },
   live: qqbotMessageLiveAdapter,
   receive: qqbotMessageReceiveAdapter,
 });
