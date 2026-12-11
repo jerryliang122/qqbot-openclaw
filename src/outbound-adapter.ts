@@ -21,7 +21,8 @@ import { peekMsgIdReceivedAt } from './features/msgid-cache.js';
 import type { PluginLogger } from './utils/plugin-logger.js';
 import type { InlineKeyboard, ResolvedQQBotAccount } from './types.js';
 import type { SendMediaParams, SendMediaResult } from './outbound/media-send.js';
-import type { SendResult } from './outbound/outbound-service.js';
+import { formatMediaFailureNotice, resolveMediaUrls } from './outbound/deliver-pipeline.js';
+import type { MediaKind, SendResult } from './outbound/outbound-service.js';
 import type { OpenClawConfig } from 'openclaw/plugin-sdk';
 import type { MessagePresentation } from 'openclaw/plugin-sdk/interactive-runtime';
 import { resolveQQBotAccount, resolveQQBotInlineButtonsScope, DEFAULT_ACCOUNT_ID, isQQBotInlineButtonsEnabledForTarget } from './config.js';
@@ -89,6 +90,8 @@ export interface QQBotOutboundAdapter {
     to: string;
     source: string;
     text?: string;
+    /** 显式媒体类型（payload.audioAsVoice 时传 voice，优先于扩展名/MIME 推断） */
+    mediaKind?: MediaKind;
     accountId?: string;
     replyToId?: string;
     account: ResolvedQQBotAccount;
@@ -176,7 +179,7 @@ export function createQQBotOutboundAdapter(params: QQBotOutboundAdapterParams): 
       return result;
     },
 
-    sendMediaWithQuota: async ({ to, source, text, accountId, replyToId, account, agentId, log }) => {
+    sendMediaWithQuota: async ({ to, source, text, mediaKind, accountId, replyToId, account, agentId, log }) => {
       const scope = inferQQBotScope(to);
       const resolvedAccountId = accountId || account.accountId;
 
@@ -195,6 +198,7 @@ export function createQQBotOutboundAdapter(params: QQBotOutboundAdapterParams): 
         to,
         source,
         text,
+        ...(mediaKind ? { mediaKind } : {}),
         replyToId: canReply ? replyToId : undefined,
         accountId: resolvedAccountId,
         agentId,
@@ -255,10 +259,23 @@ export interface ChannelOutboundSendContext {
   cfg: OpenClawConfig;
 }
 
-/** 框架 payload 上下文（带完整 ReplyPayload —— 承载 channelData 里的按钮） */
+/**
+ * 框架 payload 上下文（带完整 ReplyPayload —— 承载 channelData 里的按钮）。
+ *
+ * 框架契约（ChannelMessageSendPayloadContext）继承媒体上下文：payload 含
+ * mediaUrl / mediaUrls / attachments / audioAsVoice，ctx 顶层也可能带
+ * mediaUrl / audioAsVoice（core 在 payload 需要持久 payload 传输——含
+ * channelData / 交互控件 / 语音意图——时把整包路由到 sendPayload）。
+ */
 export interface ChannelOutboundPayloadContext extends ChannelOutboundSendContext {
+  /** 语音意图（payload.audioAsVoice 缺省时的顶层回退，同框架 sendTextMediaPayload 口径） */
+  audioAsVoice?: boolean;
   payload: {
     text?: string;
+    mediaUrl?: string;
+    mediaUrls?: string[];
+    attachments?: ReadonlyArray<{ url?: string; path?: string }>;
+    audioAsVoice?: boolean;
     channelData?: Record<string, unknown>;
   };
 }
@@ -398,36 +415,101 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
     /**
      * 带原生按钮的 payload 发送。
      *
-     * 框架在 payload 含 `channelData` 时走本路径（见框架
+     * 框架在 payload 含 `channelData`（或声明了语音意图 / 多媒体且声明
+     * `supportsMediaPayload`）时走本路径（见框架
      * `payloadRequiresDurablePayloadTransport` → `hasReplyPayloadContent`
      * 对 `channelData` 的判定），因此 QQ 原生按钮由这里下发。
      *
-     * 无 keyboard 的 payload 退化为普通文本发送（等价于 `sendText`），
+     * 媒体处理（issue #193）：框架契约里 payload 含媒体
+     * （payload.mediaUrls / mediaUrl / attachments，顶层 mediaUrl 回退），
+     * 路由到本路径时**必须**由这里下发——此前只发文本 + 按钮，媒体被静默
+     * 丢弃。口径与默认路径（deliver-pipeline）一致：
+     * - 媒体先行，正文（+按钮）随后（框架 sendTextMediaPayload 与
+     *   deliver-pipeline 同序）；
+     * - 逐项调 sendMediaWithQuota；audioAsVoice 时显式 mediaKind:'voice'
+     *   （QQ 语音气泡；无扩展名的音频 URL 不再误判为文件）；
+     * - 媒体失败不抛错，按既有「媒体失败提示」口径回告（正文不因媒体
+     *   失败而丢失）。
+     *
+     * 无按钮且无媒体的 payload 退化为普通文本发送（等价于 `sendText`），
      * 保证该路径对普通消息完全透明。
      */
     sendPayload: async (ctx: ChannelOutboundPayloadContext): Promise<ChannelOutboundDeliveryResult> => {
       const payload = ctx.payload;
       const keyboard = readQQBotKeyboardFromChannelData(payload.channelData);
       const text = payload.text ?? ctx.text ?? '';
+      // 语音意图：payload 级优先，顶层回退（对齐框架 sendTextMediaPayload 的
+      // `payload.audioAsVoice ?? ctx.audioAsVoice`）
+      const audioAsVoice = payload.audioAsVoice ?? ctx.audioAsVoice;
+      // 媒体解析与默认路径同源（resolveMediaUrls：mediaUrls → mediaUrl →
+      // attachments），去重口径一致——两条路径对同一 payload 必须解析出
+      // 同一组媒体（PR #81 评审 N4/N7 同款约束）。
+      const mediaUrls = resolveMediaUrls({
+        ...payload,
+        mediaUrl: payload.mediaUrl ?? ctx.mediaUrl,
+      });
 
-      // 无按钮 → 走普通文本路径（不引入行为差异）
-      if (!keyboard) {
+      // 无按钮且无媒体 → 走普通文本路径（不引入行为差异）
+      if (!keyboard && mediaUrls.length === 0) {
         return sendPlainText(ctx);
       }
 
       const account = resolveQQBotAccount(ctx.cfg, ctx.accountId ?? undefined);
       const resolvedAccountId = ctx.accountId ?? account.accountId;
-      const result = await quotaAdapter.sendTextWithQuota({
-        to: ctx.to,
-        text,
-        accountId: resolvedAccountId,
-        replyToId: resolveExplicitReplyToId(ctx.replyToId),
-        account,
-        keyboard,
-        log: alog,
-      });
-      if (result.error) throw new Error(result.error);
-      return { channel: 'qqbot', messageId: result.messageId ?? '' };
+
+      // ── 媒体先行（逐项发送；失败记数并回告，不抛错）──
+      let mediaFailed = 0;
+      let firstMediaMessageId: string | undefined;
+      for (const url of mediaUrls) {
+        const result = await quotaAdapter.sendMediaWithQuota({
+          to: ctx.to,
+          source: url,
+          accountId: resolvedAccountId,
+          replyToId: resolveExplicitReplyToId(ctx.replyToId),
+          account,
+          agentId: resolveMCPAgentId(ctx.to, resolvedAccountId, ctx.cfg, alog),
+          log: alog,
+          ...(audioAsVoice ? { mediaKind: 'voice' as MediaKind } : {}),
+        });
+        if (result.error) {
+          alog.error(`[payload] media send failed: ${result.error}`);
+          mediaFailed++;
+          continue;
+        }
+        firstMediaMessageId ??= result.messageId;
+      }
+      if (mediaFailed > 0) {
+        // 既有口径（deliver-pipeline 的 formatMediaFailureNotice）
+        const noticeResult = await quotaAdapter.sendTextWithQuota({
+          to: ctx.to,
+          text: formatMediaFailureNotice(mediaFailed, mediaUrls.length),
+          accountId: resolvedAccountId,
+          replyToId: resolveExplicitReplyToId(ctx.replyToId),
+          account,
+          log: alog,
+        });
+        if (noticeResult.error) {
+          alog.error(`[payload] failed to send media failure notice: ${noticeResult.error}`);
+        }
+      }
+
+      // ── 正文 + 按钮 ──
+      if (keyboard || text) {
+        const result = await quotaAdapter.sendTextWithQuota({
+          to: ctx.to,
+          text,
+          accountId: resolvedAccountId,
+          replyToId: resolveExplicitReplyToId(ctx.replyToId),
+          account,
+          ...(keyboard ? { keyboard } : {}),
+          log: alog,
+        });
+        if (result.error) throw new Error(result.error);
+        return { channel: 'qqbot', messageId: result.messageId ?? firstMediaMessageId ?? '' };
+      }
+
+      // 纯媒体（无文本无按钮）：主 id 取首个成功媒体
+      return { channel: 'qqbot', messageId: firstMediaMessageId ?? '' };
     },
 
     sanitizeText: ({ text }: { text: string }) => sanitizeQQBotText(text),
