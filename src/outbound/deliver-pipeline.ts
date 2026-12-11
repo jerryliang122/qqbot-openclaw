@@ -44,8 +44,8 @@ export interface DeliverContext {
   replyToId: string;
   /** 会话类型（用于判断语音是否可用） */
   chatScope?: 'direct' | 'group';
-  /** 发送文本 */
-  sendText: (to: string, text: string) => Promise<SendResult>;
+  /** 发送文本（opts.auxiliary = 辅助提示如「媒体发送失败」回告——参与发送结算但不进正文 content） */
+  sendText: (to: string, text: string, opts?: { auxiliary?: boolean }) => Promise<SendResult>;
   /** 发送媒体 */
   sendMedia: (to: string, source: string, opts?: { text?: string; mediaKind?: MediaKind }) => Promise<SendResult>;
   /** TTS 文字转语音（返回本地音频路径，失败返回 null） */
@@ -185,12 +185,13 @@ async function sendMediaUrls(ctx: DeliverContext, urls: string[]): Promise<void>
     }
   }
 
-  // 媒体发送失败时通知用户
+  // 媒体发送失败时通知用户（辅助提示：进发送结算、不进正文 content——
+  // dispatch 侧 sendText 包装按 auxiliary 排除，issue #205 审查 minor）
   if (failedUrls.length > 0) {
     const count = failedUrls.length;
     const total = urls.length;
     const failMsg = formatMediaFailureNotice(count, total);
-    const textResult = await ctx.sendText(ctx.qualifiedTarget, failMsg);
+    const textResult = await ctx.sendText(ctx.qualifiedTarget, failMsg, { auxiliary: true });
     if (textResult.error) {
       ctx.log?.error(`[media] failed to send failure notification: ${textResult.error}`);
     }

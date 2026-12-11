@@ -11,7 +11,8 @@
  */
 import type { MiddlewareContext, QQBotInboundMessage } from '@tencent-connect/qqbot-nodejs';
 import type { PluginRuntime } from 'openclaw/plugin-sdk';
-import { bindIngressLifecycleToReplyOptions } from 'openclaw/plugin-sdk/channel-outbound';
+import { bindIngressLifecycleToReplyOptions, createMessageReceiptFromOutboundResults } from 'openclaw/plugin-sdk/channel-outbound';
+import type { MessageReceipt } from 'openclaw/plugin-sdk/channel-outbound';
 import type { ResolvedQQBotAccount } from '../types.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
 import { buildEnvelope } from './envelope-builder.js';
@@ -654,7 +655,8 @@ export async function dispatchToOpenClaw(
     chatScope: envelope.chatScope === 'group' ? 'group' : 'direct',
     cfg,
     debouncer: debouncer?.enabled ? debouncer : undefined,
-    sendText: (to, text) => sendText({ to, text, accountId: account.accountId, replyToId: envelope.messageId, account })
+    // opts.auxiliary 由收集器包装消费（辅助提示不进正文 content）；base 层只透传
+    sendText: (to, text, _opts) => sendText({ to, text, accountId: account.accountId, replyToId: envelope.messageId, account })
       .then((result) => trackOutbound(result, 'deliverCtx.sendText')),
     sendMedia: (to, source, opts) => sendMedia({
       to,
@@ -768,10 +770,12 @@ export async function dispatchToOpenClaw(
    * 投递结果回传（v1.2）：同步发送路径按「本次调用内实际发生的事」回传结算
    * 对象（结算规则见 resolveDeliveryResult）；防抖窗口首条文本在 deliver 返回
    * 前已实际发出（enqueue 在 flush 后 resolve），其结果如实回传；并入窗口的
-   * 后续文本、流式承接 / ask_user 卡片等结算时刻结果未知的路径维持 undefined
-   * （框架记 delivered，与改动前一致）。v1 不使用框架 finalization：本通道
-   * 没有「返回时发送尚未发生、之后能拿到结果」的场景——是否用 finalization
-   * 承接并入窗口的后续文本属后续设计，须单测验证时序后再定。
+   * 后续文本、流式承接等结算时刻结果未知的路径维持 undefined；ask_user 问题卡
+   * 成功经 recordCard 登记走规则 1（审查 blocker 修复——直发不经收集器，此前
+   * 被规则 6 误判「有意不发」）。（框架记 delivered，与改动前一致）。v1 不使用
+   * 框架 finalization：本通道没有「返回时发送尚未发生、之后能拿到结果」的场景
+   * ——是否用 finalization 承接并入窗口的后续文本属后续设计，须单测验证时序
+   * 后再定。
    */
   const deliverHandler = async (payload: DeliverPayload, info?: DeliverInfo): Promise<DeliveryResult | undefined> => {
     // 按调用作用域收集：多次 deliver 调用可能交错，禁止用模块级「当前调用」变量
@@ -887,6 +891,11 @@ export async function dispatchToOpenClaw(
           });
           if (!cardResult.error) {
             outboundSendOk++;
+            // 问题卡是**已成功发出的可见消息**：显式登记进收集器参与结算
+            // （issue #205 审查 blocker——此前直发不经收集器，规则 6 会把
+            // 「卡已发出」误判成「有意不发」，框架把 ask_user 投递结算成
+            // delivered-not-visible ⇒ 工具侧 prompt delivery failed）
+            delivery.recordCard(cardResult);
             // 标记流式控制器：内容已通过外部通道投递，finalize 不走 fallback
             // （前置文本没能送达时不标记——否则终稿救不回来）
             if (!preambleFailed) streamingController?.markDeliveredExternally();
@@ -991,6 +1000,8 @@ export async function dispatchToOpenClaw(
               if (cardResult.error) {
                 throw new Error(`question card send failed: ${cardResult.error}`);
               }
+              // 已成功发出的第 1 题卡登记进收集器（同单问题卡，issue #205 审查 blocker）
+              delivery.recordCard(cardResult);
               outboundSendOk++;
             } else {
               for (const [index, question] of questions.entries()) {
@@ -1010,6 +1021,8 @@ export async function dispatchToOpenClaw(
                 if (cardResult.error) {
                   throw new Error(`question card send failed: ${cardResult.error}`);
                 }
+                // 逐卡登记（同单问题卡，issue #205 审查 blocker）
+                delivery.recordCard(cardResult);
                 outboundSendOk++;
               }
             }
@@ -1056,7 +1069,7 @@ export async function dispatchToOpenClaw(
       if (streamingController?.hasStarted && !streamingController?.shouldFallbackToStatic) {
         // 本次调用把文本发送委托给了流式控制器（absorbFinalText / flushSegment /
         // finalize / closeSegment / sendFinalTailRemainder 都在本块内）——那些
-        // 发送不在收集器视野，结算时刻不能断言「不可见」（resolveDeliveryResult 规则 3）
+        // 发送不在收集器视野，结算时刻不能断言「不可见」（resolveDeliveryResult 规则 4）
         delivery.unobserved = true;
         // final 的未流出尾巴（usage footer 等）先**并入流式通道**，与正文合成
         // 同一条消息（QQ 无消息编辑 API，正文发出后不可追加；telegram 靠编辑
@@ -1161,6 +1174,10 @@ export async function dispatchToOpenClaw(
 
       // ── 3. 文本去重：同文本已发过 -> 跳过 ──
       if (kind === 'final' && !hasMedia && text && deliveredTexts.has(text)) {
+        // 内容已在此前调用中发出并可见 ⇒ **不属「有意不发」**：置位 dedupSkipped
+        // 让结算回 undefined（框架维持 delivered 记法）。若判 suppression，框架
+        // 账本会把该 final 结算成 missing（issue #205 审查 major）
+        delivery.dedupSkipped = true;
         return;
       }
 
@@ -1627,14 +1644,33 @@ function createStreamingController(
 
 /**
  * deliver 单次调用的回传结果——框架 ChannelDeliveryResult 的子集。
- * v1 只允许 messageIds / visibleReplySent 两个字段：suppression / ambiguous /
- * finalization / receipt / content 都不回传（不用 finalization 的理由见
- * deliverHandler 注释：本通道没有「返回时发送尚未发生、之后能拿到结果」的
- * 场景；其余字段会改变框架对该 payload 的结算语义）。
+ *
+ * v1.2（issue #195）在 v1 的 messageIds / visibleReplySent 基础上补：
+ * - `receipt`：平台发送回执（平台 id 从这里进 core 的 receipt.parts，而不是只
+ *   留在 resultIdentityKey 的 JSON 里）；
+ * - `content`：本次调用实际发出的最终可见文本（core 终态观察不再用「准备好的
+ *   payload 文本」兜底）；
+ * - `suppression`：**有意不发**（空 payload / turn 取消 / tool 纯文本摘要跳过）
+ *   ⇒ `{ reason: 'no_visible_result' }`，框架记 intentional suppression 而非
+ *   no_identity——这是规范要求的表达（有意不发 ≠ 结果未知）。注意边界：
+ *   同文本去重跳过**不属**有意不发（内容已在此前调用中可见 ⇒ dedupSkipped，
+ *   维持 delivered 记法）；ask_user 问题卡成功是**已发出**（recordCard 登记 ⇒
+ *   规则 1），都不是 suppression。
+ *
+ * 仍不回传 `finalization`（本通道没有「返回时发送尚未发生、之后能拿到结果」的
+ * 场景）与 `deliveryIntent`；并入防抖窗口的后续文本、流式承接等结算时刻结果
+ * 未知的路径维持 undefined（框架记 delivered，与改动前一致）。
  */
 type DeliveryResult = {
   messageIds?: string[];
+  receipt?: MessageReceipt;
+  /** 本次调用实际发出的最终可见文本（core 终态观察用） */
+  content?: string;
   visibleReplySent: boolean;
+  /** 有意不发（intentional suppression）；结果未知的路径不置位（回传 undefined） */
+  suppression?: {
+    reason: 'no_visible_result';
+  };
 };
 
 /** deliver 单次调用的同步发送结果收集器（作用域 = 一次 deliverHandler 调用） */
@@ -1647,39 +1683,87 @@ interface SyncDeliveryScope {
   unobserved: boolean;
   /** 本次调用内 deliver 抛错（catch 已计数 + 记日志）⇒ 结算时刻结果不明 */
   threw: boolean;
+  /** 本次调用成功发出的**正文**可见文本（含防抖窗口首条；content 结算用；辅助提示如「媒体发送失败」不在此列） */
+  deliveredBodyTexts: string[];
+  /** 本次调用成功发出的 ask_user 问题卡张数（直发不经收集器，由 recordCard 显式登记） */
+  cardSends: number;
+  /** 本次调用成功发出的媒体条数（ctx.sendMedia / onSendResult 登记路径；receipt kind 判定用） */
+  mediaSends: number;
+  /** 同文本去重跳过（内容已在此前调用中可见 ⇒ 维持 delivered 记法，不判有意不发） */
+  dedupSkipped: boolean;
+  /** ask_user 问题卡结果登记（卡经 sendQuestionMessage 直发，不经 ctx.sendText/sendMedia） */
+  recordCard: (result: SendResult) => void;
   /** 按规则表结算本次调用的回传值 */
   resolve: () => DeliveryResult | undefined;
 }
 
 /**
  * 结算规则（按序判定，先命中先返回）：
- * 1. 有观测到的同步发送成功 ⇒ `{ messageIds, visibleReplySent: true }`（部分
- *    失败 / 存在不可观测的委托发送都不影响——用户已能看到至少一条真实消息，
- *    含「媒体发送失败」提示这类可见消息；防抖首条文本的成功结果也在此列）；
- * 2. 只有并入防抖窗口的后续文本（enqueued 且无任何观测结果）⇒ undefined：
+ * 1. 有观测到的同步发送成功 ⇒ `{ messageIds, receipt, content?, visibleReplySent: true }`
+ *    （receipt 汇总全部成功的发送——平台 id 由此进 core 的 receipt.parts；content
+ *    取最后一条成功发出的**正文**可见文本。ask_user 问题卡经 recordCard 登记。
+ *    receipt kind：有正文文本归 text、只有问题卡归 card、只有媒体归 media、
+ *    只剩辅助提示（媒体全败 + 回告成功）也归 text——按本次调用**成功**子发送
+ *    的形态判定。部分失败 / 存在不可观测的委托发送都不影响——用户已能看到
+ *    至少一条真实消息，含「媒体发送失败」提示这类可见消息；防抖首条文本的
+ *    成功结果也在此列）；
+ * 2. 同文本去重跳过（dedupSkipped）⇒ undefined：内容已在此前调用中发出并可见，
+ *    维持 delivered 记法——判「有意不发」会让框架账本把该 final 结算成 missing；
+ * 3. 只有并入防抖窗口的后续文本（enqueued 且无任何观测结果）⇒ undefined：
  *    真正的发送在窗口到期，此刻结果未知，框架维持 delivered 记法（改动前现状）；
- * 3. 有不可观测的委托发送（流式控制器承接 / sendFinalTailRemainder）⇒ undefined：
+ * 4. 有不可观测的委托发送（流式控制器承接 / sendFinalTailRemainder）⇒ undefined：
  *    用户可能已看到那些发送的内容，此刻不能断言「不可见」；
- * 4. 无并入、观测到的同步发送全部失败且无委托 ⇒ `{ visibleReplySent: false }`
- *    （防抖首条文本 flush 失败也在此列——发送确实发生且失败）；
- * 5. 无任何发送 ⇒ undefined。
+ * 5. 无并入、观测到的同步发送全部失败且无委托 ⇒ `{ visibleReplySent: false }`
+ *    （防抖首条文本 flush 失败也在此列——发送确实发生且失败；**不带 suppression**
+ *    ：发送失败 ≠ 有意不发，维持框架对失败/歧义的既有处理）；
+ * 6. 无任何发送 ⇒ `{ visibleReplySent: false, suppression: { reason:
+ *    'no_visible_result' } }`：空 payload / turn 取消 / tool 纯文本摘要跳过都是
+ *    **有意不发**（issue #195：规范要求用 suppression 表达。⚠️ 行为面如实说明：
+ *    钉版通用结算对该对象与裸 `{ visibleReplySent: false }` 同判——
+ *    `delivered-not-visible` + shouldRetry；suppression 的差异要到 core 消费
+ *    ChannelDeliveryResult.suppression 的版本才体现，本字段按 SDK 契约补齐语义）。
  */
 function resolveDeliveryResult(
   results: readonly SendResult[],
+  deliveredBodyTexts: readonly string[],
+  cardSends: number,
+  mediaSends: number,
   enqueued: boolean,
   unobserved: boolean,
+  dedupSkipped: boolean,
 ): DeliveryResult | undefined {
   const ok = results.filter((r) => !r.error);
   if (ok.length > 0) {
     const ids = [...new Set(
       ok.map((r) => r.messageId).filter((id): id is string => typeof id === 'string' && id.length > 0),
     )];
-    return ids.length > 0 ? { messageIds: ids, visibleReplySent: true } : { visibleReplySent: true };
+    // receipt 只收「平台已接受的发送」（对齐框架 createChannelDeliveryAccumulator
+    // 口径：失败尝试不记 text / identity）。kind 归属按成功子发送形态（part 级
+    // kind 为咨询性元数据）：正文文本 > 问题卡 > 媒体；只剩辅助提示归 text
+    const kind: 'text' | 'card' | 'media' = deliveredBodyTexts.length > 0
+      ? 'text'
+      : cardSends > 0
+        ? 'card'
+        : mediaSends > 0
+          ? 'media'
+          : 'text';
+    const receipt = createMessageReceiptFromOutboundResults({
+      results: ok.map((r) => ({ channel: 'qqbot' as const, ...(r.messageId ? { messageId: r.messageId } : {}) })),
+      kind,
+    });
+    const content = deliveredBodyTexts.length > 0 ? deliveredBodyTexts[deliveredBodyTexts.length - 1] : undefined;
+    return {
+      ...(ids.length > 0 ? { messageIds: ids } : {}),
+      receipt,
+      ...(content ? { content } : {}),
+      visibleReplySent: true,
+    };
   }
+  if (dedupSkipped) return undefined;
   if (enqueued && results.length === 0) return undefined;
   if (unobserved) return undefined;
   if (results.length > 0) return { visibleReplySent: false };
-  return undefined;
+  return { visibleReplySent: false, suppression: { reason: 'no_visible_result' } };
 }
 
 /**
@@ -1700,7 +1784,23 @@ function createSyncDeliveryScope(base: DeliverContext): SyncDeliveryScope {
     enqueued: false,
     unobserved: false,
     threw: false,
-    resolve: () => resolveDeliveryResult(results, scope.enqueued, scope.unobserved),
+    deliveredBodyTexts: [],
+    cardSends: 0,
+    mediaSends: 0,
+    dedupSkipped: false,
+    recordCard: (result: SendResult) => {
+      scope.cardSends++;
+      record(result);
+    },
+    resolve: () => resolveDeliveryResult(
+      results,
+      scope.deliveredBodyTexts,
+      scope.cardSends,
+      scope.mediaSends,
+      scope.enqueued,
+      scope.unobserved,
+      scope.dedupSkipped,
+    ),
   };
   // DeliverDebouncer 有私有字段，结构化拷贝不可行；以原实例为原型建影子对象、
   // 仅覆写 enqueue，其余成员（enabled / flushAll / 私有状态）走原型链原样可用。
@@ -1713,15 +1813,32 @@ function createSyncDeliveryScope(base: DeliverContext): SyncDeliveryScope {
       // 首条文本 / 超 maxWait 直发：flush 结果随 enqueue resolve——真发送已发生，
       // 登记后参与结算；并入窗口（resolve undefined）保持「结果未知」
       const result = await original.enqueue(targetId, text);
-      if (result) record(result);
+      if (result) {
+        record(result);
+        if (!result.error && text) scope.deliveredBodyTexts.push(text);
+      }
       return result;
     };
   }
   scope.ctx = {
     ...base,
-    sendText: (to, text) => base.sendText(to, text).then(record),
-    sendMedia: (to, source, opts) => base.sendMedia(to, source, opts).then(record),
-    onSendResult: record,
+    sendText: (to, text, opts) => base.sendText(to, text, opts).then((r) => {
+      record(r);
+      // 辅助提示（如「媒体发送失败」回告）不是正文，不进 content 结算
+      if (!r.error && text && !opts?.auxiliary) scope.deliveredBodyTexts.push(text);
+      return r;
+    }),
+    sendMedia: (to, source, opts) => base.sendMedia(to, source, opts).then((r) => {
+      record(r);
+      if (!r.error) scope.mediaSends++;
+      return r;
+    }),
+    // onSendResult 只承接媒体路径（sendMediaUrls / forwardMediaUrls 的模块级
+    // sendMedia 直发），成功计数供 receipt kind 判定
+    onSendResult: (result: SendResult) => {
+      record(result);
+      if (!result.error) scope.mediaSends++;
+    },
     debouncer: shadowDebouncer,
   };
   return scope;
@@ -1788,7 +1905,9 @@ async function forwardMediaUrls(
   if (failures > 0) {
     const notice = formatMediaFailureNotice(failures, urls.length);
     try {
-      const result = await ctx.sendText(ctx.qualifiedTarget, notice);
+      // auxiliary：辅助提示参与发送结算，但不冒充正文 content
+      // （审查复核 K/L/S2：tool / block / 流式早退三条路径的回告此前漏标）
+      const result = await ctx.sendText(ctx.qualifiedTarget, notice, { auxiliary: true });
       if (result.error) {
         log?.error(`media failure notice send failed: ${result.error}`);
       }

@@ -25,6 +25,8 @@ import { formatMediaFailureNotice, resolveMediaUrls } from './outbound/deliver-p
 import type { MediaKind, SendResult } from './outbound/outbound-service.js';
 import type { OpenClawConfig } from 'openclaw/plugin-sdk';
 import type { MessagePresentation } from 'openclaw/plugin-sdk/interactive-runtime';
+import { createMessageReceiptFromOutboundResults } from 'openclaw/plugin-sdk/channel-outbound';
+import type { MessageReceipt, MessageReceiptPartKind } from 'openclaw/plugin-sdk/channel-outbound';
 import { resolveQQBotAccount, resolveQQBotInlineButtonsScope, DEFAULT_ACCOUNT_ID, isQQBotInlineButtonsEnabledForTarget } from './config.js';
 import { parseTarget } from './outbound/target.js';
 import { sanitizeQQBotText } from './outbound/sanitize.js';
@@ -280,9 +282,59 @@ export interface ChannelOutboundPayloadContext extends ChannelOutboundSendContex
   };
 }
 
+/**
+ * 框架发送结果（issue #195：补 receipt——平台 id 由这里进 core 的
+ * `receipt.parts`，此前只留在 resultIdentityKey 的 JSON 里）。
+ *
+ * - `receipt`：归一化投递回执，**必填**（对齐框架契约 receipt 必填的口径）；
+ *   receipt.sourceResults 保留全部接受发送的证据（含无平台 id 的接受发送）；
+ * - `messageId`：平台主 id。legacy `OutboundDeliveryResult` 契约要求 string
+ *   必填，无平台 id 时沿用 `''` 兜底——「接受但无 id」的分类（no_identity）
+ *   是 SDK 文档明确的既有行为（omitted outcome 时不变），receipt 在场即可证
+ *   明「平台已接受、非有意不发」；
+ * - `messageIds`：全部平台 id（与 receipt.platformMessageIds 同源）。
+ *
+ * 有意不发（intentional non-send）不在本适配器表达：三个入口要么发送成功
+ * 要么抛错，不存在「静默跳过」分支——框架的 `outcome: 'not_sent'` 语义
+ * （not_sent + 空 receipt，绝不配 messageId）保留给真正的不发场景；deliver
+ * 层的有意不发经 dispatch.ts 的 `suppression` 表达。
+ */
 export interface ChannelOutboundDeliveryResult {
   channel: 'qqbot';
   messageId: string;
+  messageIds?: string[];
+  receipt: MessageReceipt;
+}
+
+/**
+ * 从若干次平台子发送构建框架发送结果（issue #195）。
+ *
+ * receipt 只收「平台已接受的发送」：调用方保证传入的是成功结果（失败在
+ * 各入口已经抛错）；无平台 id 的接受发送也进 receipt.sourceResults（归一化
+ * 物理发送证据）。messageId 取首个非空平台 id（legacy 契约 string 必填）。
+ */
+function buildChannelDeliveryResult(
+  kind: MessageReceiptPartKind,
+  subResults: ReadonlyArray<{ messageId?: string }>,
+): ChannelOutboundDeliveryResult {
+  const receipt = createMessageReceiptFromOutboundResults({
+    results: subResults.map((r) => ({
+      channel: 'qqbot' as const,
+      ...(r.messageId ? { messageId: r.messageId } : {}),
+    })),
+    kind,
+  });
+  const ids = [...new Set(
+    subResults
+      .map((r) => r.messageId)
+      .filter((id): id is string => typeof id === 'string' && id.length > 0),
+  )];
+  return {
+    channel: 'qqbot',
+    receipt,
+    messageId: ids[0] ?? '',
+    ...(ids.length > 0 ? { messageIds: ids } : {}),
+  };
 }
 
 /** 恢复 MCP agentId 路由：media-send 用它解析相对路径的工作区 */
@@ -385,7 +437,7 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
       log: alog,
     });
     if (result.error) throw new Error(result.error);
-    return { channel: 'qqbot', messageId: result.messageId ?? '' };
+    return buildChannelDeliveryResult('text', [result]);
   };
 
   return {
@@ -409,7 +461,7 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
         log: alog,
       });
       if (result.error) throw new Error(result.error);
-      return { channel: 'qqbot', messageId: result.messageId ?? '' };
+      return buildChannelDeliveryResult('media', [result]);
     },
 
     /**
@@ -456,8 +508,9 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
 
       const account = resolveQQBotAccount(ctx.cfg, ctx.accountId ?? undefined);
       const resolvedAccountId = ctx.accountId ?? account.accountId;
-
       // ── 媒体先行（逐项发送；失败记数并回告，不抛错）──
+      // 成功子发送收集（receipt 只收平台已接受的发送；失败媒体不记）
+      const subResults: Array<{ messageId?: string }> = [];
       let mediaFailed = 0;
       let firstMediaMessageId: string | undefined;
       for (const url of mediaUrls) {
@@ -477,6 +530,7 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
           continue;
         }
         firstMediaMessageId ??= result.messageId;
+        subResults.push(result);
       }
       if (mediaFailed > 0) {
         // 既有口径（deliver-pipeline 的 formatMediaFailureNotice）
@@ -490,6 +544,8 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
         });
         if (noticeResult.error) {
           alog.error(`[payload] failed to send media failure notice: ${noticeResult.error}`);
+        } else {
+          subResults.push(noticeResult);
         }
       }
 
@@ -505,11 +561,15 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
           log: alog,
         });
         if (result.error) throw new Error(result.error);
-        return { channel: 'qqbot', messageId: result.messageId ?? firstMediaMessageId ?? '' };
+        subResults.push(result);
+        // receipt kind：带 keyboard 归 card（卡片形态），纯文本正文归 text
+        const delivery = buildChannelDeliveryResult(keyboard ? 'card' : 'text', subResults);
+        // 主 id 口径（#204）：正文优先，无正文 id 时回退首个成功媒体
+        return { ...delivery, messageId: result.messageId ?? firstMediaMessageId ?? '' };
       }
 
-      // 纯媒体（无文本无按钮）：主 id 取首个成功媒体
-      return { channel: 'qqbot', messageId: firstMediaMessageId ?? '' };
+      // 纯媒体（无文本无按钮）：receipt kind media，主 id 取首个成功媒体
+      return { ...buildChannelDeliveryResult('media', subResults), messageId: firstMediaMessageId ?? '' };
     },
 
     sanitizeText: ({ text }: { text: string }) => sanitizeQQBotText(text),
