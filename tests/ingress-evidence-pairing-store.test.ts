@@ -49,8 +49,9 @@ async function test(name: string, fn: () => Promise<void> | void) {
 // ── 真实模块 ──
 
 const { getAdapters, _resetAdaptersCache } = await import('../src/adapter/resolve.ts');
-const { resolveIngressEvidence } = await import('../src/dispatch/ingress-evidence.ts');
-const { getPairingApi } = await import('../src/adapter/pairing.ts');
+const { resolveIngressEvidence, createPairingStoreReader } = await import('../src/dispatch/ingress-evidence.ts');
+const { defineStableChannelIngressIdentity } = await import('openclaw/plugin-sdk/channel-ingress-runtime');
+const { createChannelIngressResolver } = await import('openclaw/plugin-sdk/channel-ingress-runtime');
 
 // ── 桩 ──
 
@@ -177,14 +178,40 @@ await test('resolver 入参含 readStoreAllowFrom 函数（修复前缺失 ⇒ c
   assert.equal(typeof captured[0].readStoreAllowFrom, 'function', 'readStoreAllowFrom 必须随 resolver 调用传入');
 });
 
-await test('缺省 reader 与 getPairingApi().readAllowFromStore 同源同参（与 checkPairingMode 一致）', async () => {
-  const { captured } = await runEvidence({ policy: { c2cMode: 'pairing', allowFrom: [] }, subjectId: 'USER_1' });
-  const reader = captured[0].readStoreAllowFrom as (p: { channelId: string; accountId: string }) => Promise<string[]>;
-  const [viaResolver, direct] = await Promise.all([
-    reader({ channelId: 'qqbot', accountId: 'acc-1' }),
-    getPairingApi().readAllowFromStore({ channel: 'qqbot', accountId: 'acc-1' }),
-  ]);
-  assert.deepEqual(viaResolver, direct, '同一底层存储，结果必须一致（两侧口径不再分叉）');
+// ── 1b. 缺省 reader 工厂：实参形状 / 错误路径（不触碰真实 pairing store）──
+
+group('缺省 reader 工厂（createPairingStoreReader）: 实参转发 + 错误降级 + WARN');
+
+await test('工厂按 {channel, accountId} 转发实参（与 checkPairingMode 的调用形状一致）', async () => {
+  // 审查 F1：旧「双读真实 store 比对结果」的用例在两侧为空名单时恒真，检不出
+  // 参数转发错误。工厂化后注入假 api 断言**实参本身**。
+  const capturedArgs: Array<Record<string, unknown>> = [];
+  const fakeApi = {
+    readAllowFromStore: async (params: { channel: string; accountId: string }) => {
+      capturedArgs.push({ ...params });
+      return ['USER_FROM_STORE'];
+    },
+  };
+  const reader = createPairingStoreReader(fakeApi);
+  const result = await reader({ channelId: 'qqbot', accountId: 'acc-1' });
+  assert.deepEqual(result, ['USER_FROM_STORE'], '名单原样透传');
+  assert.deepEqual(capturedArgs, [{ channel: 'qqbot', accountId: 'acc-1' }],
+    'channel=channelId、accountId 同参转发——与 checkPairingMode（api.readAllowFromStore({channel:"qqbot", accountId})）同形状');
+});
+
+await test('工厂错误路径：api 抛错 ⇒ 返回 [] + WARN（审查 F2：插件自身降级分支此前零覆盖）', async () => {
+  const warns: string[] = [];
+  const fakeLog = { warn: (msg: string) => warns.push(msg) } as any;
+  const reader = createPairingStoreReader({
+    readAllowFromStore: async () => {
+      throw new Error('store unavailable');
+    },
+  }, fakeLog);
+  const result = await reader({ channelId: 'qqbot', accountId: 'named-account-long-id' });
+  assert.deepEqual(result, [], '错误 ⇒ 空名单（core 侧判 pairing_required，evidence 降级不阻断）');
+  assert.equal(warns.length, 1, '应有一条 WARN');
+  assert.match(warns[0]!, /readAllowFromStore failed/);
+  assert.match(warns[0]!, /named-ac…/, 'accountId 经 shortId 脱敏（截断 + 省略号，日志惯例）');
 });
 
 // ── 2. 端到端：pairing 模式下已配对 sender 拿到 evidence ──
@@ -280,6 +307,79 @@ await test('群消息（conversation.kind=group）→ core 不读 store', async 
     injectedReader: async () => { throw new Error('must not be called'); },
   });
   assert.equal(readerCalls.length, 0, '群轮次 reader 不得被调用（core 只在 direct 读）');
+});
+
+// ── 5. 真 core resolver 端到端（审查 F3：桩无法感知 core 契约漂移）──
+
+group('真 core resolver（createChannelIngressResolver）: 注入 reader 零读盘端到端');
+
+/**
+ * 审查 F3：core 忠实桩是「测试自己定义契约」，core 改判定语义时桩不会红。
+ * 本组直接走**真实 core resolver**（openclaw/plugin-sdk/channel-ingress-runtime
+ * 的 createChannelIngressResolver，与生产同源判定逻辑），注入 reader（零读盘），
+ * 验证插件传入的 readStoreAllowFrom 形状被真 core 消费、名单命中即放行。
+ */
+const testIdentity = defineStableChannelIngressIdentity({
+  key: 'qqbot-openid',
+  authentication: 'verified',
+  normalize: (value: string) => {
+    const v = value.trim().toUpperCase();
+    return v ? v : null;
+  },
+  sensitivity: 'pii' as const,
+});
+
+function makeRealResolver(readerCalls: any[], storeNames: string[]) {
+  return createChannelIngressResolver({
+    channelId: 'qqbot',
+    accountId: 'acc-1',
+    identity: testIdentity as never,
+    readStoreAllowFrom: async (p: any) => {
+      readerCalls.push({ ...p });
+      return storeNames;
+    },
+  } as never);
+}
+
+await test('真 core：pairing + store 名单命中 ⇒ admission dispatch（reader 实参为 core 契约形状）', async () => {
+  const readerCalls: any[] = [];
+  const resolver = makeRealResolver(readerCalls, ['USER_OK']);
+  const result = await (resolver as any).message({
+    subject: { stableId: 'USER_OK' },
+    conversation: { kind: 'direct', id: 'USER_OK' },
+    event: { kind: 'message', authMode: 'inbound', mayPair: true },
+    dmPolicy: 'pairing',
+    groupPolicy: 'open',
+  });
+  assert.equal(
+    (result as any)?.ingress?.admission,
+    'dispatch',
+    `真 core 判定应放行（实际 ${JSON.stringify((result as any)?.ingress)}）`,
+  );
+  assert.deepEqual(
+    readerCalls[0],
+    { channelId: 'qqbot', accountId: 'acc-1', dmPolicy: 'pairing' },
+    '真 core 以 {channelId, accountId, dmPolicy} 调 reader——插件侧 reader 签名必须与之匹配',
+  );
+});
+
+await test('真 core：pairing + store 未命中 ⇒ 不放行（pairing_required 族，不放松准入）', async () => {
+  const readerCalls: any[] = [];
+  const resolver = makeRealResolver(readerCalls, ['USER_OTHER']);
+  const result = await (resolver as any).message({
+    subject: { stableId: 'USER_OK' },
+    conversation: { kind: 'direct', id: 'USER_OK' },
+    event: { kind: 'message', authMode: 'inbound', mayPair: true },
+    dmPolicy: 'pairing',
+    groupPolicy: 'open',
+  });
+  const decision = (result as any)?.ingress;
+  assert.notEqual(decision?.admission, 'dispatch', '未命中不得放行');
+  assert.match(
+    String(decision?.reasonCode ?? ''),
+    /pairing_required|pairing-required|pairing/,
+    `拒绝理由应落在 pairing_required 族（实际 ${decision?.reasonCode}）`,
+  );
 });
 
 // ── 汇总 ──

@@ -66,7 +66,7 @@
  */
 import { defineStableChannelIngressIdentity } from 'openclaw/plugin-sdk/channel-ingress-runtime';
 import type { RuntimeAdapters } from '../adapter/resolve.js';
-import { getPairingApi } from '../adapter/pairing.js';
+import { getPairingApi, type PairingApi } from '../adapter/pairing.js';
 import { foldQqbotDmPolicy } from '../middleware/access-policy.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
 import { normalizeAllowFromEntry } from '../utils/allow-from.js';
@@ -122,6 +122,38 @@ export interface IngressPolicyParams {
   /** 恒为 open：core 的群 open 是无条件放行（senderGateForGroup）；插件在服务群内没有 sender 级限制 */
   groupPolicy: 'open';
   allowFrom?: string[];
+}
+
+/**
+ * 生产配对存储 reader 工厂（issue #197；审查 F1/F2 拆出以便测试注入）。
+ *
+ * 与 access-control 的 `checkPairingMode` 同源：都走 `PairingApi.readAllowFromStore`
+ * （`openclaw/plugin-sdk/conversation-runtime` 的 `readChannelAllowFromStore`），
+ * `channel` / `accountId` 实参形状一致——两侧口径不分叉。错误路径按「名单为空」
+ * 降级 + WARN（accountId 经 shortId 脱敏，对齐日志惯例）。
+ *
+ * 测试注入假 `PairingApi` 即可断言实参与错误路径，不触碰真实 pairing store
+ * （对齐 `tests/access-notice.test.ts` 的「单测不读真实 store」惯例）。
+ */
+export function createPairingStoreReader(
+  api: Pick<PairingApi, 'readAllowFromStore'>,
+  log?: PluginLogger,
+): (p: { channelId: string; accountId: string }) => Promise<string[]> {
+  return async (p) => {
+    try {
+      return await api.readAllowFromStore({
+        channel: p.channelId,
+        accountId: p.accountId,
+      });
+    } catch (err) {
+      log?.warn(
+        `[ingress-evidence] readAllowFromStore failed (account=${shortId(p.accountId)}): ${
+          err instanceof Error ? err.message : String(err)
+        } — pairing names unavailable for resolver`,
+      );
+      return [];
+    }
+  };
 }
 
 /**
@@ -322,33 +354,17 @@ export async function resolveIngressEvidence(
    * `readAllowFromStore`）放行、resolver 判不准入，两侧口径分叉。
    *
    * 修法：给 resolver 传 `readStoreAllowFrom`，缺省实现**与 checkPairingMode
-   * 同源**（同一个 `getPairingApi().readAllowFromStore`），避免两处口径再次
-   * 分叉。何时真正读由 core 自门控：`readChannelIngressStoreAllowFrom` 只在
-   * direct + 非 allowlist/open（= pairing）模式调用本钩子（其余短路为空、
+   * 同源**（`createPairingStoreReader(getPairingApi())`——同一个
+   * `readAllowFromStore`、同样的 `channel` / `accountId` 实参形状），避免两处
+   * 口径再次分叉。何时真正读由 core 自门控：`readChannelIngressStoreAllowFrom`
+   * 只在 direct + 非 allowlist/open（= pairing）模式调用本钩子（其余短路为空、
    * 自带 catch），因此无条件携带是安全的，单一代码路径。
    *
    * 失败语义：读取抛错时按「名单为空」降级（记 WARN 留痕）——resolver 侧
    * 拿不到名单 ⇒ core 判 pairing_required ⇒ evidence 降级不阻断派发，绝不
    * 比 access-control 中间件侧更严格。
    */
-  const readStoreAllowFrom = params.readStoreAllowFrom ?? (async (p: {
-    channelId: string;
-    accountId: string;
-  }): Promise<string[]> => {
-    try {
-      return await getPairingApi().readAllowFromStore({
-        channel: p.channelId,
-        accountId: p.accountId,
-      });
-    } catch (err) {
-      params.log?.warn(
-        `[ingress-evidence] readAllowFromStore failed (account=${p.accountId}): ${
-          err instanceof Error ? err.message : String(err)
-        } — pairing names unavailable for resolver`,
-      );
-      return [];
-    }
-  });
+  const readStoreAllowFrom = params.readStoreAllowFrom ?? createPairingStoreReader(getPairingApi(), params.log);
 
   const resolveParticipant = async (stableId: string, budgetMs: number): Promise<unknown | undefined> => {
     try {
