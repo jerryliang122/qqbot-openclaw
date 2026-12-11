@@ -138,7 +138,7 @@ function makeAccount(opts: AccountOpts = {}): any {
 }
 
 /** 注册 fake gateway：文本 / 媒体 / 语音 / 文件分别记账，可独立指定文本或媒体失败 */
-function installFakeGateway(opts: { failTexts?: boolean; failMedia?: boolean } = {}) {
+function installFakeGateway(opts: { failTexts?: boolean; failMedia?: boolean; failTextsMatching?: (text: string) => boolean } = {}) {
   const sentTexts: Array<{ text: string; opts: any }> = [];
   const sentMedia: string[] = [];
   const sentVoices: string[] = [];
@@ -146,7 +146,7 @@ function installFakeGateway(opts: { failTexts?: boolean; failMedia?: boolean } =
   const gw = {
     sendText: async (target: any, text: string, sendOpts: any) => {
       sentTexts.push({ text, opts: sendOpts });
-      if (opts.failTexts) throw new Error('QQ API unavailable');
+      if (opts.failTexts || opts.failTextsMatching?.(text)) throw new Error('QQ API unavailable');
       return { id: `txt-${sentTexts.length}` };
     },
     sendMedia: async (target: any, source: string) => {
@@ -230,8 +230,8 @@ await test('返回对象字段白名单：messageIds / receipt / content / visib
   assert.ok(result && typeof result === 'object', '应是对象（非对象会被框架一律记 delivered）');
   const keys = Object.keys(result as object).sort();
   assert.ok(
-    keys.every((k) => ['content', 'messageIds', 'messageId', 'receipt', 'suppression', 'visibleReplySent'].includes(k)),
-    `只允许 ChannelDeliveryResult 子集字段，实际: ${keys.join(',')}`,
+    keys.every((k) => ['content', 'messageIds', 'receipt', 'suppression', 'visibleReplySent'].includes(k)),
+    `只允许 ChannelDeliveryResult 子集字段（无 messageId——它不属于 ChannelDeliveryResult），实际: ${keys.join(',')}`,
   );
   assert.ok((result as any).suppression === undefined, '发送成功不得带 suppression');
 });
@@ -324,7 +324,7 @@ await test('空 payload（无文本无媒体）→ suppression no_visible_result
   assert.equal(sentTexts.length, 0, '不应有任何出站');
 });
 
-await test('同文本去重跳过（第二次 deliver）→ suppression no_visible_result', async () => {
+await test('同文本去重跳过（第二次 deliver）→ undefined（内容已可见，不判有意不发）', async () => {
   const { sentTexts } = installFakeGateway();
   _resetAdaptersCache();
   const results: unknown[] = [];
@@ -342,10 +342,10 @@ await test('同文本去重跳过（第二次 deliver）→ suppression no_visib
   const first = results[0] as any;
   assert.deepEqual(first.messageIds, ['txt-1'], '首次发送成功');
   assert.equal(first.visibleReplySent, true);
-  assert.deepEqual(
+  assert.equal(
     results[1],
-    { visibleReplySent: false, suppression: { reason: 'no_visible_result' } },
-    '同文本去重跳过 ⇒ 有意不发 ⇒ suppression',
+    undefined,
+    '去重跳过的内容已在此前调用中可见 ⇒ 维持 delivered 记法（issue #205 审查 major：判 suppression 会把框架账本的 final 结算成 missing）',
   );
   assert.equal(sentTexts.length, 1, '文本只发一次');
 });
@@ -580,6 +580,122 @@ await test('平台无 id 的接受发送 → receipt.sourceResults 留证（不�
   );
   assert.equal((result.receipt.sourceResults as any[])[0].channel, 'qqbot');
   assert.equal((result.receipt.sourceResults as any[])[0].outcome, undefined, '接受发送不得标 not_sent');
+});
+
+// ── ask_user 卡片 / tool 文本 / content 排除（issue #205 审查修复）──
+
+group('ask_user 问题卡：直发成功 ⇒ 规则 1（修复前被判 suppression 打断 ask_user）');
+
+const ASK_ID = `ask_${'ab'.repeat(16)}`;
+
+await test('单题卡直发成功 → { messageIds, receipt(kind=card), visibleReplySent: true }（blocker 修复）', async () => {
+  installFakeGateway();
+  const { result } = await runDeliver({
+    account: makeAccount(),
+    payload: {
+      text: '请选择一个选项：',
+      channelData: { askUser: { questionId: ASK_ID, optionValues: ['选项一', '选项二'] } },
+    },
+  });
+
+  const r = result as any;
+  assert.equal(r.visibleReplySent, true, '问题卡已成功发出 ⇒ 规则 1（修复前规则 6 误判 suppression ⇒ 框架结算 delivered-not-visible ⇒ ask_user prompt delivery failed）');
+  assert.equal(r.suppression, undefined, '已发出的卡绝不是有意不发');
+  assert.deepEqual(r.messageIds, ['txt-1']);
+  assert.equal(r.receipt.parts[0].kind, 'card', '问题卡 receipt kind 归 card');
+  assert.equal(r.content, undefined, '卡走 recordCard 登记，不占正文 content');
+});
+
+await test('多题 sequential 首卡直发成功 → 规则 1（多题逐卡登记）', async () => {
+  installFakeGateway();
+  // 框架 formatAgentHarnessUserInputPrompt 多问题格式（docstring 契约）
+  const multiText = [
+    '请回答以下问题：',
+    '',
+    '1. 基本信息1092',
+    '你的称呼是？',
+    '1. 张三 - 描述',
+    '2. 李四 - 描述',
+    '',
+    '2. 饮品偏好',
+    '你想喝什么？',
+    '1. 咖啡 - 描述',
+    '2. 茶 - 描述',
+    '',
+    'Reply by number or question id...',
+  ].join('\n');
+  // 前置自证：fixture 必须能被 parseMultiQuestionPrompt 解析（否则走纯文本
+  // 兜底，用例会静默测到另一条路径）
+  const { parseMultiQuestionPrompt } = await import('../src/features/question-helpers.ts');
+  const parsed = parseMultiQuestionPrompt(multiText);
+  assert.ok(parsed && parsed.length === 2, `fixture 必须可解析为 2 题（实际 ${parsed?.length ?? 'null'}）`);
+
+  const { result } = await runDeliver({
+    account: makeAccount(),
+    payload: {
+      text: multiText,
+      channelData: { askUser: { questionId: ASK_ID } }, // 无 optionValues ⇒ 非单问题
+    },
+  });
+
+  const r = result as any;
+  assert.equal(r.visibleReplySent, true, 'sequential 首卡已发出 ⇒ 规则 1');
+  assert.equal(r.suppression, undefined);
+  assert.deepEqual(r.messageIds, ['txt-1'], 'c2c sequential 只发第 1 题');
+  assert.equal(r.receipt.parts[0].kind, 'card');
+});
+
+await test('tool 纯文本摘要（无媒体）→ suppression no_visible_result（有意不发：工具摘要不作消息投递）', async () => {
+  const { sentTexts } = installFakeGateway();
+  const { result } = await runDeliver({
+    account: makeAccount(),
+    payload: { text: '工具进度摘要' },
+    info: { kind: 'tool' },
+  });
+
+  assert.deepEqual(
+    result,
+    { visibleReplySent: false, suppression: { reason: 'no_visible_result' } },
+    'tool 文本按既有设计不作消息投递 ⇒ 有意不发（框架记 intentional suppression；重试无害——媒体经 deliveredMediaUrls 去重）',
+  );
+  assert.equal(sentTexts.length, 0, 'tool 文本确实未发送');
+});
+
+await test('tool 携带媒体 → 媒体经 forwardMediaUrls 观测 ⇒ 规则 1（不误判 suppression）', async () => {
+  const { sentFiles } = installFakeGateway();
+  const dataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const { result } = await runDeliver({
+    account: makeAccount(),
+    payload: { text: '工具进度', mediaUrl: dataUrl },
+    info: { kind: 'tool' },
+  });
+
+  const r = result as any;
+  assert.equal(sentFiles.length, 1, 'tool 媒体确实转发');
+  assert.equal(r.visibleReplySent, true);
+  assert.deepEqual(r.messageIds, ['file-1']);
+});
+
+await test('媒体失败 + caption 失败 + 失败提示成功 → content 为 undefined（辅助提示不冒充正文）', async () => {
+  const { sentTexts, sentFiles } = installFakeGateway({
+    failMedia: true,
+    failTextsMatching: (text) => text === 'caption', // caption 失败、失败提示成功
+  });
+  const dataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const { result } = await runDeliver({
+    account: makeAccount(),
+    payload: { text: 'caption', mediaUrl: dataUrl },
+  });
+
+  assert.ok(sentTexts.some((s) => s.text === 'caption') && sentTexts.some((s) => s.text.includes('媒体发送失败')), 'caption 与失败提示都尝试过');
+  const r = result as any;
+  assert.equal(r.visibleReplySent, true, '失败提示是用户看到的消息 ⇒ 规则 1');
+  assert.deepEqual(r.messageIds, ['txt-1']);
+  assert.equal(
+    r.content,
+    undefined,
+    '「⚠️ 媒体发送失败」是辅助提示，不得冒充终态正文（issue #205 审查 minor：契约定义 content 为最终正文）',
+  );
 });
 
 // ── 汇总 ──

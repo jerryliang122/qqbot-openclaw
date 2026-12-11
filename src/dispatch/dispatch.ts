@@ -655,7 +655,8 @@ export async function dispatchToOpenClaw(
     chatScope: envelope.chatScope === 'group' ? 'group' : 'direct',
     cfg,
     debouncer: debouncer?.enabled ? debouncer : undefined,
-    sendText: (to, text) => sendText({ to, text, accountId: account.accountId, replyToId: envelope.messageId, account })
+    // opts.auxiliary 由收集器包装消费（辅助提示不进正文 content）；base 层只透传
+    sendText: (to, text, _opts) => sendText({ to, text, accountId: account.accountId, replyToId: envelope.messageId, account })
       .then((result) => trackOutbound(result, 'deliverCtx.sendText')),
     sendMedia: (to, source, opts) => sendMedia({
       to,
@@ -888,6 +889,11 @@ export async function dispatchToOpenClaw(
           });
           if (!cardResult.error) {
             outboundSendOk++;
+            // 问题卡是**已成功发出的可见消息**：显式登记进收集器参与结算
+            // （issue #205 审查 blocker——此前直发不经收集器，规则 6 会把
+            // 「卡已发出」误判成「有意不发」，框架把 ask_user 投递结算成
+            // delivered-not-visible ⇒ 工具侧 prompt delivery failed）
+            delivery.recordCard(cardResult);
             // 标记流式控制器：内容已通过外部通道投递，finalize 不走 fallback
             // （前置文本没能送达时不标记——否则终稿救不回来）
             if (!preambleFailed) streamingController?.markDeliveredExternally();
@@ -992,6 +998,8 @@ export async function dispatchToOpenClaw(
               if (cardResult.error) {
                 throw new Error(`question card send failed: ${cardResult.error}`);
               }
+              // 已成功发出的第 1 题卡登记进收集器（同单问题卡，issue #205 审查 blocker）
+              delivery.recordCard(cardResult);
               outboundSendOk++;
             } else {
               for (const [index, question] of questions.entries()) {
@@ -1011,6 +1019,8 @@ export async function dispatchToOpenClaw(
                 if (cardResult.error) {
                   throw new Error(`question card send failed: ${cardResult.error}`);
                 }
+                // 逐卡登记（同单问题卡，issue #205 审查 blocker）
+                delivery.recordCard(cardResult);
                 outboundSendOk++;
               }
             }
@@ -1162,6 +1172,10 @@ export async function dispatchToOpenClaw(
 
       // ── 3. 文本去重：同文本已发过 -> 跳过 ──
       if (kind === 'final' && !hasMedia && text && deliveredTexts.has(text)) {
+        // 内容已在此前调用中发出并可见 ⇒ **不属「有意不发」**：置位 dedupSkipped
+        // 让结算回 undefined（框架维持 delivered 记法）。若判 suppression，框架
+        // 账本会把该 final 结算成 missing（issue #205 审查 major）
+        delivery.dedupSkipped = true;
         return;
       }
 
@@ -1634,9 +1648,12 @@ function createStreamingController(
  *   留在 resultIdentityKey 的 JSON 里）；
  * - `content`：本次调用实际发出的最终可见文本（core 终态观察不再用「准备好的
  *   payload 文本」兜底）；
- * - `suppression`：**有意不发**（空 payload / turn 取消 / 文本去重跳过）⇒
- *   `{ reason: 'no_visible_result' }`，框架记 intentional suppression 而非
- *   no_identity——这是规范要求的表达（有意不发 ≠ 结果未知）。
+ * - `suppression`：**有意不发**（空 payload / turn 取消 / tool 纯文本摘要跳过）
+ *   ⇒ `{ reason: 'no_visible_result' }`，框架记 intentional suppression 而非
+ *   no_identity——这是规范要求的表达（有意不发 ≠ 结果未知）。注意边界：
+ *   同文本去重跳过**不属**有意不发（内容已在此前调用中可见 ⇒ dedupSkipped，
+ *   维持 delivered 记法）；ask_user 问题卡成功是**已发出**（recordCard 登记 ⇒
+ *   规则 1），都不是 suppression。
  *
  * 仍不回传 `finalization`（本通道没有「返回时发送尚未发生、之后能拿到结果」的
  * 场景）与 `deliveryIntent`；并入防抖窗口的后续文本、流式承接 / ask_user 卡片
@@ -1664,8 +1681,14 @@ interface SyncDeliveryScope {
   unobserved: boolean;
   /** 本次调用内 deliver 抛错（catch 已计数 + 记日志）⇒ 结算时刻结果不明 */
   threw: boolean;
-  /** 本次调用成功发出的可见文本（含防抖窗口首条；content 结算用） */
-  deliveredTexts: string[];
+  /** 本次调用成功发出的**正文**可见文本（含防抖窗口首条；content 结算用；辅助提示如「媒体发送失败」不在此列） */
+  deliveredBodyTexts: string[];
+  /** 本次调用成功发出的 ask_user 问题卡张数（直发不经收集器，由 recordCard 显式登记） */
+  cardSends: number;
+  /** 同文本去重跳过（内容已在此前调用中可见 ⇒ 维持 delivered 记法，不判有意不发） */
+  dedupSkipped: boolean;
+  /** ask_user 问题卡结果登记（卡经 sendQuestionMessage 直发，不经 ctx.sendText/sendMedia） */
+  recordCard: (result: SendResult) => void;
   /** 按规则表结算本次调用的回传值 */
   resolve: () => DeliveryResult | undefined;
 }
@@ -1674,26 +1697,31 @@ interface SyncDeliveryScope {
  * 结算规则（按序判定，先命中先返回）：
  * 1. 有观测到的同步发送成功 ⇒ `{ messageIds, receipt, content?, visibleReplySent: true }`
  *    （receipt 汇总全部成功的发送——平台 id 由此进 core 的 receipt.parts；content
- *    取最后一条成功发出的可见文本。部分失败 / 存在不可观测的委托发送都不影响
- *    ——用户已能看到至少一条真实消息，含「媒体发送失败」提示这类可见消息；防抖
- *    首条文本的成功结果也在此列）；
- * 2. 只有并入防抖窗口的后续文本（enqueued 且无任何观测结果）⇒ undefined：
+ *    取最后一条成功发出的**正文**可见文本。ask_user 问题卡经 recordCard 登记，
+ *    receipt kind 归 card。部分失败 / 存在不可观测的委托发送都不影响——用户已
+ *    能看到至少一条真实消息，含「媒体发送失败」提示这类可见消息；防抖首条
+ *    文本的成功结果也在此列）；
+ * 2. 同文本去重跳过（dedupSkipped）⇒ undefined：内容已在此前调用中发出并可见，
+ *    维持 delivered 记法——判「有意不发」会让框架账本把该 final 结算成 missing；
+ * 3. 只有并入防抖窗口的后续文本（enqueued 且无任何观测结果）⇒ undefined：
  *    真正的发送在窗口到期，此刻结果未知，框架维持 delivered 记法（改动前现状）；
- * 3. 有不可观测的委托发送（流式控制器承接 / sendFinalTailRemainder）⇒ undefined：
+ * 4. 有不可观测的委托发送（流式控制器承接 / sendFinalTailRemainder）⇒ undefined：
  *    用户可能已看到那些发送的内容，此刻不能断言「不可见」；
- * 4. 无并入、观测到的同步发送全部失败且无委托 ⇒ `{ visibleReplySent: false }`
+ * 5. 无并入、观测到的同步发送全部失败且无委托 ⇒ `{ visibleReplySent: false }`
  *    （防抖首条文本 flush 失败也在此列——发送确实发生且失败；**不带 suppression**
  *    ：发送失败 ≠ 有意不发，维持框架对失败/歧义的既有处理）；
- * 5. 无任何发送 ⇒ `{ visibleReplySent: false, suppression: { reason:
- *    'no_visible_result' } }`：空 payload / turn 取消 / 文本去重跳过都是**有意
- *    不发**（issue #195：规范要求用 suppression 表达，框架记 intentional
+ * 6. 无任何发送 ⇒ `{ visibleReplySent: false, suppression: { reason:
+ *    'no_visible_result' } }`：空 payload / turn 取消 / tool 纯文本摘要跳过都是
+ *    **有意不发**（issue #195：规范要求用 suppression 表达，框架记 intentional
  *    suppression 而非 no_identity）。
  */
 function resolveDeliveryResult(
   results: readonly SendResult[],
-  deliveredTexts: readonly string[],
+  deliveredBodyTexts: readonly string[],
+  cardSends: number,
   enqueued: boolean,
   unobserved: boolean,
+  dedupSkipped: boolean,
 ): DeliveryResult | undefined {
   const ok = results.filter((r) => !r.error);
   if (ok.length > 0) {
@@ -1701,13 +1729,13 @@ function resolveDeliveryResult(
       ok.map((r) => r.messageId).filter((id): id is string => typeof id === 'string' && id.length > 0),
     )];
     // receipt 只收「平台已接受的发送」（对齐框架 createChannelDeliveryAccumulator
-    // 口径：失败尝试不记 text / identity）。混合结果（媒体 + 文本）时 kind 归
-    // text——可见回复的主体是文本，媒体部件是辅助（part 级 kind 为咨询性元数据）。
+    // 口径：失败尝试不记 text / identity）。kind 归属：有正文文本归 text；
+    // 只有问题卡归 card；只有媒体归 media（part 级 kind 为咨询性元数据）。
     const receipt = createMessageReceiptFromOutboundResults({
       results: ok.map((r) => ({ channel: 'qqbot' as const, ...(r.messageId ? { messageId: r.messageId } : {}) })),
-      kind: deliveredTexts.length > 0 ? 'text' : 'media',
+      kind: deliveredBodyTexts.length > 0 ? 'text' : cardSends > 0 ? 'card' : 'media',
     });
-    const content = deliveredTexts.length > 0 ? deliveredTexts[deliveredTexts.length - 1] : undefined;
+    const content = deliveredBodyTexts.length > 0 ? deliveredBodyTexts[deliveredBodyTexts.length - 1] : undefined;
     return {
       ...(ids.length > 0 ? { messageIds: ids } : {}),
       receipt,
@@ -1715,6 +1743,7 @@ function resolveDeliveryResult(
       visibleReplySent: true,
     };
   }
+  if (dedupSkipped) return undefined;
   if (enqueued && results.length === 0) return undefined;
   if (unobserved) return undefined;
   if (results.length > 0) return { visibleReplySent: false };
@@ -1739,8 +1768,21 @@ function createSyncDeliveryScope(base: DeliverContext): SyncDeliveryScope {
     enqueued: false,
     unobserved: false,
     threw: false,
-    deliveredTexts: [],
-    resolve: () => resolveDeliveryResult(results, scope.deliveredTexts, scope.enqueued, scope.unobserved),
+    deliveredBodyTexts: [],
+    cardSends: 0,
+    dedupSkipped: false,
+    recordCard: (result: SendResult) => {
+      scope.cardSends++;
+      record(result);
+    },
+    resolve: () => resolveDeliveryResult(
+      results,
+      scope.deliveredBodyTexts,
+      scope.cardSends,
+      scope.enqueued,
+      scope.unobserved,
+      scope.dedupSkipped,
+    ),
   };
   // DeliverDebouncer 有私有字段，结构化拷贝不可行；以原实例为原型建影子对象、
   // 仅覆写 enqueue，其余成员（enabled / flushAll / 私有状态）走原型链原样可用。
@@ -1755,16 +1797,17 @@ function createSyncDeliveryScope(base: DeliverContext): SyncDeliveryScope {
       const result = await original.enqueue(targetId, text);
       if (result) {
         record(result);
-        if (!result.error && text) scope.deliveredTexts.push(text);
+        if (!result.error && text) scope.deliveredBodyTexts.push(text);
       }
       return result;
     };
   }
   scope.ctx = {
     ...base,
-    sendText: (to, text) => base.sendText(to, text).then((r) => {
+    sendText: (to, text, opts) => base.sendText(to, text, opts).then((r) => {
       record(r);
-      if (!r.error && text) scope.deliveredTexts.push(text);
+      // 辅助提示（如「媒体发送失败」回告）不是正文，不进 content 结算
+      if (!r.error && text && !opts?.auxiliary) scope.deliveredBodyTexts.push(text);
       return r;
     }),
     sendMedia: (to, source, opts) => base.sendMedia(to, source, opts).then(record),
