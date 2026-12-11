@@ -9,16 +9,19 @@
  *
  * 规则表（resolveDeliveryResult，按序判定）：
  *   1. 有观测到的同步发送成功 ⇒ { messageIds, receipt, content?, visibleReplySent: true }
- *      （receipt 聚合全部成功子发送；content 取最后一条成功可见文本；媒体发送经
+ *      （receipt 聚合全部成功子发送——ask_user 问题卡经 recordCard 登记、kind
+ *      归 card；content 取最后一条成功正文（辅助提示不冒充正文）；媒体发送经
  *      onSendResult 钩子观测；防抖窗口首条文本在 deliver 返回前已实际发出，
  *      其结果同样在此列）
- *   2. 只有并入防抖窗口的后续文本（enqueued 且无任何观测结果）⇒ undefined
+ *   2. 同文本去重跳过（dedupSkipped）⇒ undefined（内容已可见，维持 delivered；
+ *      判 suppression 会让框架账本把该 final 结算成 missing）
+ *   3. 只有并入防抖窗口的后续文本（enqueued 且无任何观测结果）⇒ undefined
  *      （真发送在窗口到期，此刻结果未知）
- *   3. 存在不可观测的委托发送（流式控制器承接 / sendFinalTailRemainder）⇒ undefined
- *   4. 无并入、观测到的同步发送全部失败且无委托 ⇒ { visibleReplySent: false }
+ *   4. 存在不可观测的委托发送（流式控制器承接 / sendFinalTailRemainder）⇒ undefined
+ *   5. 无并入、观测到的同步发送全部失败且无委托 ⇒ { visibleReplySent: false }
  *      （发送失败 ≠ 有意不发，不带 suppression）
- *   5. 无任何发送 ⇒ { visibleReplySent: false, suppression: { reason:
- *      'no_visible_result' } }（空 payload / turn 取消 / 文本去重跳过）
+ *   6. 无任何发送 ⇒ { visibleReplySent: false, suppression: { reason:
+ *      'no_visible_result' } }（空 payload / turn 取消 / tool 纯文本摘要跳过）
  *   deliver 抛错 ⇒ undefined（结算时刻结果不明）
  *
  * 流式控制器 / sendFinalTailRemainder 的调用点置位 unobserved：hasStarted 块
@@ -238,7 +241,7 @@ await test('返回对象字段白名单：messageIds / receipt / content / visib
 
 // ── 规则 2：无入队、同步发送全部失败 ──
 
-group('规则 2: 无入队、同步发送全部失败 → { visibleReplySent: false }');
+group('规则 5: 无入队、同步发送全部失败 → { visibleReplySent: false }');
 
 await test('底层 sendText 失败（返回 {error} 不抛错）→ visibleReplySent: false', async () => {
   const { sentTexts } = installFakeGateway({ failTexts: true });
@@ -307,7 +310,7 @@ await test('并入防抖窗口的后续文本 → enqueue resolve undefined（�
 
 // ── 规则 5：无任何发送 → 有意不发（intentional suppression）──
 
-group('规则 5: 无任何发送 → { visibleReplySent: false, suppression: no_visible_result }（issue #195）');
+group('规则 6: 无任何发送 → { visibleReplySent: false, suppression: no_visible_result }（issue #195）');
 
 await test('空 payload（无文本无媒体）→ suppression no_visible_result', async () => {
   const { sentTexts } = installFakeGateway();
@@ -696,6 +699,27 @@ await test('媒体失败 + caption 失败 + 失败提示成功 → content 为 u
     undefined,
     '「⚠️ 媒体发送失败」是辅助提示，不得冒充终态正文（issue #205 审查 minor：契约定义 content 为最终正文）',
   );
+});
+
+await test('tool + 媒体失败（提示成功）→ content undefined（forwardMediaUrls 回告也是辅助提示，审查复核 K）', async () => {
+  const { sentTexts, sentFiles } = installFakeGateway({ failMedia: true });
+  const dataUrl = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  const { result } = await runDeliver({
+    account: makeAccount(),
+    payload: { text: '工具进度', mediaUrl: dataUrl },
+    info: { kind: 'tool' },
+  });
+
+  assert.equal(sentFiles.length, 1, 'tool 媒体尝试过（失败）');
+  assert.ok(sentTexts.some((s) => s.text.includes('媒体发送失败')), '失败提示确实发出');
+  const r = result as any;
+  assert.equal(r.visibleReplySent, true, '回告是用户看到的消息 ⇒ 规则 1');
+  assert.equal(
+    r.content,
+    undefined,
+    'forwardMediaUrls 的回告同样是辅助提示——不冒充正文（复核 K：tool / block / 流式早退三条路径共用此口径）',
+  );
+  assert.equal(r.receipt.parts[0].kind, 'text', '只剩辅助提示文本 ⇒ kind 归 text（复核 J2：不再误标 media）');
 });
 
 // ── 汇总 ──

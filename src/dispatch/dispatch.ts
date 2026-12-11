@@ -770,10 +770,12 @@ export async function dispatchToOpenClaw(
    * 投递结果回传（v1.2）：同步发送路径按「本次调用内实际发生的事」回传结算
    * 对象（结算规则见 resolveDeliveryResult）；防抖窗口首条文本在 deliver 返回
    * 前已实际发出（enqueue 在 flush 后 resolve），其结果如实回传；并入窗口的
-   * 后续文本、流式承接 / ask_user 卡片等结算时刻结果未知的路径维持 undefined
-   * （框架记 delivered，与改动前一致）。v1 不使用框架 finalization：本通道
-   * 没有「返回时发送尚未发生、之后能拿到结果」的场景——是否用 finalization
-   * 承接并入窗口的后续文本属后续设计，须单测验证时序后再定。
+   * 后续文本、流式承接等结算时刻结果未知的路径维持 undefined；ask_user 问题卡
+   * 成功经 recordCard 登记走规则 1（审查 blocker 修复——直发不经收集器，此前
+   * 被规则 6 误判「有意不发」）。（框架记 delivered，与改动前一致）。v1 不使用
+   * 框架 finalization：本通道没有「返回时发送尚未发生、之后能拿到结果」的场景
+   * ——是否用 finalization 承接并入窗口的后续文本属后续设计，须单测验证时序
+   * 后再定。
    */
   const deliverHandler = async (payload: DeliverPayload, info?: DeliverInfo): Promise<DeliveryResult | undefined> => {
     // 按调用作用域收集：多次 deliver 调用可能交错，禁止用模块级「当前调用」变量
@@ -1067,7 +1069,7 @@ export async function dispatchToOpenClaw(
       if (streamingController?.hasStarted && !streamingController?.shouldFallbackToStatic) {
         // 本次调用把文本发送委托给了流式控制器（absorbFinalText / flushSegment /
         // finalize / closeSegment / sendFinalTailRemainder 都在本块内）——那些
-        // 发送不在收集器视野，结算时刻不能断言「不可见」（resolveDeliveryResult 规则 3）
+        // 发送不在收集器视野，结算时刻不能断言「不可见」（resolveDeliveryResult 规则 4）
         delivery.unobserved = true;
         // final 的未流出尾巴（usage footer 等）先**并入流式通道**，与正文合成
         // 同一条消息（QQ 无消息编辑 API，正文发出后不可追加；telegram 靠编辑
@@ -1656,8 +1658,8 @@ function createStreamingController(
  *   规则 1），都不是 suppression。
  *
  * 仍不回传 `finalization`（本通道没有「返回时发送尚未发生、之后能拿到结果」的
- * 场景）与 `deliveryIntent`；并入防抖窗口的后续文本、流式承接 / ask_user 卡片
- * 等结算时刻结果未知的路径维持 undefined（框架记 delivered，与改动前一致）。
+ * 场景）与 `deliveryIntent`；并入防抖窗口的后续文本、流式承接等结算时刻结果
+ * 未知的路径维持 undefined（框架记 delivered，与改动前一致）。
  */
 type DeliveryResult = {
   messageIds?: string[];
@@ -1685,6 +1687,8 @@ interface SyncDeliveryScope {
   deliveredBodyTexts: string[];
   /** 本次调用成功发出的 ask_user 问题卡张数（直发不经收集器，由 recordCard 显式登记） */
   cardSends: number;
+  /** 本次调用成功发出的媒体条数（ctx.sendMedia / onSendResult 登记路径；receipt kind 判定用） */
+  mediaSends: number;
   /** 同文本去重跳过（内容已在此前调用中可见 ⇒ 维持 delivered 记法，不判有意不发） */
   dedupSkipped: boolean;
   /** ask_user 问题卡结果登记（卡经 sendQuestionMessage 直发，不经 ctx.sendText/sendMedia） */
@@ -1697,10 +1701,12 @@ interface SyncDeliveryScope {
  * 结算规则（按序判定，先命中先返回）：
  * 1. 有观测到的同步发送成功 ⇒ `{ messageIds, receipt, content?, visibleReplySent: true }`
  *    （receipt 汇总全部成功的发送——平台 id 由此进 core 的 receipt.parts；content
- *    取最后一条成功发出的**正文**可见文本。ask_user 问题卡经 recordCard 登记，
- *    receipt kind 归 card。部分失败 / 存在不可观测的委托发送都不影响——用户已
- *    能看到至少一条真实消息，含「媒体发送失败」提示这类可见消息；防抖首条
- *    文本的成功结果也在此列）；
+ *    取最后一条成功发出的**正文**可见文本。ask_user 问题卡经 recordCard 登记。
+ *    receipt kind：有正文文本归 text、只有问题卡归 card、只有媒体归 media、
+ *    只剩辅助提示（媒体全败 + 回告成功）也归 text——按本次调用**成功**子发送
+ *    的形态判定。部分失败 / 存在不可观测的委托发送都不影响——用户已能看到
+ *    至少一条真实消息，含「媒体发送失败」提示这类可见消息；防抖首条文本的
+ *    成功结果也在此列）；
  * 2. 同文本去重跳过（dedupSkipped）⇒ undefined：内容已在此前调用中发出并可见，
  *    维持 delivered 记法——判「有意不发」会让框架账本把该 final 结算成 missing；
  * 3. 只有并入防抖窗口的后续文本（enqueued 且无任何观测结果）⇒ undefined：
@@ -1712,13 +1718,16 @@ interface SyncDeliveryScope {
  *    ：发送失败 ≠ 有意不发，维持框架对失败/歧义的既有处理）；
  * 6. 无任何发送 ⇒ `{ visibleReplySent: false, suppression: { reason:
  *    'no_visible_result' } }`：空 payload / turn 取消 / tool 纯文本摘要跳过都是
- *    **有意不发**（issue #195：规范要求用 suppression 表达，框架记 intentional
- *    suppression 而非 no_identity）。
+ *    **有意不发**（issue #195：规范要求用 suppression 表达。⚠️ 行为面如实说明：
+ *    钉版通用结算对该对象与裸 `{ visibleReplySent: false }` 同判——
+ *    `delivered-not-visible` + shouldRetry；suppression 的差异要到 core 消费
+ *    ChannelDeliveryResult.suppression 的版本才体现，本字段按 SDK 契约补齐语义）。
  */
 function resolveDeliveryResult(
   results: readonly SendResult[],
   deliveredBodyTexts: readonly string[],
   cardSends: number,
+  mediaSends: number,
   enqueued: boolean,
   unobserved: boolean,
   dedupSkipped: boolean,
@@ -1729,11 +1738,18 @@ function resolveDeliveryResult(
       ok.map((r) => r.messageId).filter((id): id is string => typeof id === 'string' && id.length > 0),
     )];
     // receipt 只收「平台已接受的发送」（对齐框架 createChannelDeliveryAccumulator
-    // 口径：失败尝试不记 text / identity）。kind 归属：有正文文本归 text；
-    // 只有问题卡归 card；只有媒体归 media（part 级 kind 为咨询性元数据）。
+    // 口径：失败尝试不记 text / identity）。kind 归属按成功子发送形态（part 级
+    // kind 为咨询性元数据）：正文文本 > 问题卡 > 媒体；只剩辅助提示归 text
+    const kind: 'text' | 'card' | 'media' = deliveredBodyTexts.length > 0
+      ? 'text'
+      : cardSends > 0
+        ? 'card'
+        : mediaSends > 0
+          ? 'media'
+          : 'text';
     const receipt = createMessageReceiptFromOutboundResults({
       results: ok.map((r) => ({ channel: 'qqbot' as const, ...(r.messageId ? { messageId: r.messageId } : {}) })),
-      kind: deliveredBodyTexts.length > 0 ? 'text' : cardSends > 0 ? 'card' : 'media',
+      kind,
     });
     const content = deliveredBodyTexts.length > 0 ? deliveredBodyTexts[deliveredBodyTexts.length - 1] : undefined;
     return {
@@ -1770,6 +1786,7 @@ function createSyncDeliveryScope(base: DeliverContext): SyncDeliveryScope {
     threw: false,
     deliveredBodyTexts: [],
     cardSends: 0,
+    mediaSends: 0,
     dedupSkipped: false,
     recordCard: (result: SendResult) => {
       scope.cardSends++;
@@ -1779,6 +1796,7 @@ function createSyncDeliveryScope(base: DeliverContext): SyncDeliveryScope {
       results,
       scope.deliveredBodyTexts,
       scope.cardSends,
+      scope.mediaSends,
       scope.enqueued,
       scope.unobserved,
       scope.dedupSkipped,
@@ -1810,8 +1828,17 @@ function createSyncDeliveryScope(base: DeliverContext): SyncDeliveryScope {
       if (!r.error && text && !opts?.auxiliary) scope.deliveredBodyTexts.push(text);
       return r;
     }),
-    sendMedia: (to, source, opts) => base.sendMedia(to, source, opts).then(record),
-    onSendResult: record,
+    sendMedia: (to, source, opts) => base.sendMedia(to, source, opts).then((r) => {
+      record(r);
+      if (!r.error) scope.mediaSends++;
+      return r;
+    }),
+    // onSendResult 只承接媒体路径（sendMediaUrls / forwardMediaUrls 的模块级
+    // sendMedia 直发），成功计数供 receipt kind 判定
+    onSendResult: (result: SendResult) => {
+      record(result);
+      if (!result.error) scope.mediaSends++;
+    },
     debouncer: shadowDebouncer,
   };
   return scope;
@@ -1878,7 +1905,9 @@ async function forwardMediaUrls(
   if (failures > 0) {
     const notice = formatMediaFailureNotice(failures, urls.length);
     try {
-      const result = await ctx.sendText(ctx.qualifiedTarget, notice);
+      // auxiliary：辅助提示参与发送结算，但不冒充正文 content
+      // （审查复核 K/L/S2：tool / block / 流式早退三条路径的回告此前漏标）
+      const result = await ctx.sendText(ctx.qualifiedTarget, notice, { auxiliary: true });
       if (result.error) {
         log?.error(`media failure notice send failed: ${result.error}`);
       }
