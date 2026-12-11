@@ -69,31 +69,56 @@ const { _resetAdaptersCache } = await import('../src/adapter/resolve.ts');
 
 interface CapturedDispatch {
   replyOptions?: any;
-  dispatcherOptions?: { deliver?: (payload: any, info?: any) => Promise<unknown> };
+  delivery?: { deliver?: (payload: any, info?: any) => Promise<unknown> };
 }
 
 function makeFakeRuntime(opts: {
   dispatchReply?: (params: any) => any;
 } = {}) {
+    // routed 派发入口（测试桩）：对应 core 的 dispatchRoutedChannelTurn
+  // ——issue #196 起插件的 resolveTurn 结果带 route + delivery，core 自己驱动
+  // routed 派发；测试桩在这里扮演 core 的角色。
+  const dispatchTurn = async (params: any) => {
+            if (!opts.dispatchReply) {
+              throw new Error('test dispatchReply not configured');
+            }
+            return opts.dispatchReply(params);
+          };
+
   return {
     version: 'test',
     channel: {
       inbound: {
+        dispatch: dispatchTurn,
         run: async (params: any) => {
+
+          // 测试桩：模拟 core 的 **routed** 派发——core 见到 resolveTurn 结果里的
+          // `route` 且没有 `runDispatch` 时，自己走 dispatchRoutedChannelTurn。
+          // 这里给 resolveTurn 的结果挂一个 runDispatch 包装，让既有测试写法
+          // （plan.runDispatch()）继续可用，同时把派发入口换成 routed 形状。
+          const adapter = params.adapter;
+          const originalResolveTurn = adapter.resolveTurn;
+          adapter.resolveTurn = (...args: any[]) => {
+            // 插件的 resolveTurn 是**同步**的（返回对象而非 Promise）——
+            // 包装必须保持同步语义，否则既有测试里 `const plan = resolveTurn(...)`
+            // 会拿到 Promise。
+            const plan = originalResolveTurn(...args);
+            if (plan && typeof plan.then === 'function') {
+              return plan.then((resolved: any) => {
+                resolved.runDispatch = () => dispatchTurn(resolved);
+                return resolved;
+              });
+            }
+            plan.runDispatch = () => dispatchTurn(plan);
+            return plan;
+          };
+
           // 对齐 dispatch-lifecycle.test.ts：入站 run 驱动 resolveTurn → runDispatch
           const plan = params.adapter.resolveTurn({}, 'provider_message_sending', {});
           await plan.runDispatch();
           return { dispatched: true };
         },
         buildContext: (params: any) => ({ ...params, __built: true }),
-      },
-      reply: {
-        dispatchReplyWithBufferedBlockDispatcher: (params: any) => {
-          if (!opts.dispatchReply) {
-            throw new Error('test dispatchReply not configured');
-          }
-          return opts.dispatchReply(params);
-        },
       },
       routing: {
         resolveAgentRoute: (params: any) => ({
@@ -206,7 +231,7 @@ async function runDeliver(opts: RunOpts): Promise<{
     dispatchReply: async (params2: any) => {
       captured = params2;
       try {
-        result = await params2.dispatcherOptions?.deliver?.(opts.payload, opts.info ?? { kind: 'final' });
+        result = await params2.delivery?.deliver?.(opts.payload, opts.info ?? { kind: 'final' });
       } catch (err) {
         error = err;
       }
@@ -360,7 +385,7 @@ await test('同文本去重跳过（第二次 deliver）→ undefined（内容�
   const results: unknown[] = [];
   const runtime = makeFakeRuntime({
     dispatchReply: async (params2: any) => {
-      const deliver = params2.dispatcherOptions?.deliver;
+      const deliver = params2.delivery?.deliver;
       results.push(await deliver?.({ text: 'same text' }, { kind: 'final' }));
       results.push(await deliver?.({ text: 'same text' }, { kind: 'final' }));
       return { queuedFinal: true, counts: { final: 2 } };
@@ -467,7 +492,7 @@ await test('流式控制器承接的调用 + 观测到的媒体失败 → undefi
     dispatchReply: async (params2: any) => {
       // 流式启动：partial 进入 static 缓冲（controller.hasStarted ⇒ true）
       await params2.replyOptions?.onPartialReply?.({ text: '已流出内容' });
-      result = await params2.dispatcherOptions?.deliver?.(
+      result = await params2.delivery?.deliver?.(
         { text: '已流出内容', mediaUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==' },
         { kind: 'final' },
       );
@@ -529,7 +554,7 @@ await test('deliver 失败抛给框架（错误类型决定 core 记什么）；
   let deliverError: unknown;
   const runtime = makeFakeRuntime({
     dispatchReply: async (params2: any) => {
-      const deliver = params2.dispatcherOptions?.deliver;
+      const deliver = params2.delivery?.deliver;
       try {
         deliverResult = await deliver?.({ text: 'boom payload' }, { kind: 'final' });
       } catch (err) {

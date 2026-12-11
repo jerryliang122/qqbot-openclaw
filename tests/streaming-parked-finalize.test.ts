@@ -258,19 +258,44 @@ const { _resetAdaptersCache } = await import('../src/adapter/resolve.ts');
 
 interface CapturedDispatch {
   replyOptions?: any;
-  dispatcherOptions?: { deliver?: (payload: any, info?: any) => Promise<void> };
+  delivery?: { deliver?: (payload: any, info?: any) => Promise<void> };
 }
 
 function makeFakeRuntime(opts: { onInboundRun?: (params: any) => Promise<any> } = {}) {
-  return {
+  // 测试桩：扮演 core 的 routed 派发——issue #196 起插件的 resolveTurn 结果带
+  // route + delivery，core 自己驱动 dispatchRoutedChannelTurn。
+  //
+  // ⚠️ dispatch 必须**按调用时**从 runtime 上取（不能提前捕获局部函数）：
+  // 既有用例会在 makeFakeRuntime 之后覆写 `channel.inbound.dispatch` 来捕获
+  // replyOptions / delivery，提前捕获会绕过这些覆写。
+  const runtime: any = {
     version: 'test',
     channel: {
       inbound: {
-        ...(opts.onInboundRun ? { run: (params: any) => opts.onInboundRun!(params) } : {}),
+        dispatch: async (_turn: any) => {
+          throw new Error('test inbound.dispatch not configured');
+        },
+        run: async (params: any) => {
+          // 模拟 core 的 runChannelTurn：resolveTurn → routed 派发。
+          // 给 resolveTurn 的结果挂一个 runDispatch 包装，让既有测试写法
+          // （plan.runDispatch()）继续可用，同时把派发入口换成 routed 形状。
+          const adapter = params.adapter;
+          const originalResolveTurn = adapter.resolveTurn;
+          adapter.resolveTurn = (...args: any[]) => {
+            // 插件的 resolveTurn 是**同步**的（返回对象而非 Promise）——
+            // 包装必须保持同步语义，否则既有测试里 `const plan = resolveTurn(...)`
+            // 会拿到 Promise。
+            const plan = originalResolveTurn(...args);
+            const attach = (resolved: any) => {
+              resolved.runDispatch = () => runtime.channel.inbound.dispatch(resolved);
+              return resolved;
+            };
+            if (plan && typeof plan.then === 'function') return plan.then(attach);
+            return attach(plan);
+          };
+          return await opts.onInboundRun!(params);
+        },
         buildContext: (params: any) => ({ ...params, __built: true }),
-      },
-      reply: {
-        dispatchReplyWithBufferedBlockDispatcher: (params: any) => params.__dispatch(params),
       },
       routing: {
         resolveAgentRoute: (params: any) => ({
@@ -285,7 +310,8 @@ function makeFakeRuntime(opts: { onInboundRun?: (params: any) => Promise<any> } 
       },
     },
     config: { current: {} },
-  } as any;
+  };
+  return runtime;
 }
 
 function installFakeGateway(opts: { failFirstTextSend?: boolean; failFirstMediaSend?: boolean } = {}) {
@@ -395,10 +421,10 @@ async function runDispatch(opts: {
       await plan.runDispatch();
     },
   });
-  (runtime.channel.reply as any).dispatchReplyWithBufferedBlockDispatcher = async (params: any) => {
+  (runtime.channel.inbound as any).dispatch = async (params: any) => {
     captured = {
       replyOptions: params.replyOptions,
-      dispatcherOptions: params.dispatcherOptions,
+      delivery: params.delivery,
     };
     await opts.simulate(captured);
     return { ok: true };
@@ -437,7 +463,7 @@ await test('issue #80 复现：提前收尾后长跑投递 → 前置消息与�
   await captured.replyOptions?.onPartialReply?.({ text: '前置消息2' });
   await captured.replyOptions?.onAssistantMessageStart?.(); // 段边界2 → flush 前置消息2
   await captured.replyOptions?.onPartialReply?.({ text: '终稿正文' });
-  await captured.dispatcherOptions?.deliver?.({ text: '终稿正文' }, { kind: 'final' }); // absorb + 补位 finalize
+  await captured.delivery?.deliver?.({ text: '终稿正文' }, { kind: 'final' }); // absorb + 补位 finalize
 
   assert.deepStrictEqual(
     sentTexts,
@@ -469,7 +495,7 @@ await test('评审1: parked 补位收尾发送失败 → final 落回默认路�
     simulate: async () => {},
   });
   await captured.replyOptions?.onPartialReply?.({ text: '终稿正文' });
-  await captured.dispatcherOptions?.deliver?.({ text: '终稿正文' }, { kind: 'final' });
+  await captured.delivery?.deliver?.({ text: '终稿正文' }, { kind: 'final' });
   assert.ok(
     sentTexts.includes('终稿正文'),
     '补位 finalize 发送失败（failed）后，final 应经默认路径整段补发而非被早退 return 吞掉',
@@ -482,7 +508,7 @@ await test('评审2: 纯空白 partial 不算内容 → final 走默认路径送
     simulate: async () => {},
   });
   await captured.replyOptions?.onPartialReply?.({ text: '   \n  ' });
-  await captured.dispatcherOptions?.deliver?.({ text: '终稿' }, { kind: 'final' });
+  await captured.delivery?.deliver?.({ text: '终稿' }, { kind: 'final' });
   assert.deepStrictEqual(
     sentTexts,
     ['终稿'],
@@ -509,7 +535,7 @@ await test('评审3: 已中止 turn 的迟到 partial/final 不再发出任何�
   });
   await captured.replyOptions?.onPartialReply?.({ text: '迟到内容' });
   await captured.replyOptions?.onToolStart?.();
-  await captured.dispatcherOptions?.deliver?.({ text: '终稿' }, { kind: 'final' });
+  await captured.delivery?.deliver?.({ text: '终稿' }, { kind: 'final' });
   // 迟到 partial 被信号守卫拦下（评审关注点：park 不复活已取消 turn 的输出）；
   // final 文本经默认路径送达是既有语义（默认路径不按 signal 门控），不在本修复面
   assert.ok(!sentTexts.includes('迟到内容'), '已取消 turn 的迟到 partial 不得承接/发出');
@@ -522,7 +548,7 @@ await test('评审4: parked 流式早退前转发 final 携带的媒体', async 
     simulate: async () => {},
   });
   await captured.replyOptions?.onPartialReply?.({ text: '见附图' });
-  await captured.dispatcherOptions?.deliver?.(
+  await captured.delivery?.deliver?.(
     { text: '见附图', mediaUrls: ['https://example.com/img.png'] },
     { kind: 'final' },
   );
@@ -539,8 +565,8 @@ await test('评审5: stream parked + 段已封口 → final 尾巴直接补发',
     simulate: async () => {},
   });
   await captured.replyOptions?.onPartialReply?.({ text: '段A' });
-  await captured.dispatcherOptions?.deliver?.({ text: '段A' }, { kind: 'tool' }); // closeSegment 封口，会话关闭
-  await captured.dispatcherOptions?.deliver?.({ text: '段A\nUsage: 66k in / 9.8k out' }, { kind: 'final' });
+  await captured.delivery?.deliver?.({ text: '段A' }, { kind: 'tool' }); // closeSegment 封口，会话关闭
+  await captured.delivery?.deliver?.({ text: '段A\nUsage: 66k in / 9.8k out' }, { kind: 'final' });
   assert.ok(
     sentTexts.some((t) => t.includes('Usage:')),
     '段已封口无会话时 absorb 接不住 extension，usage footer 尾巴应在 park 场景直接补发（dispatch 末尾兜底已跑过）',
@@ -562,9 +588,9 @@ await test('回归锚点：dispatch 存活期间的正常 static 多段流行为
     streaming: { mode: 'partial', sendMode: 'static' },
     simulate: async (c) => {
       await c.replyOptions?.onPartialReply?.({ text: '段A' });
-      await c.dispatcherOptions?.deliver?.({ text: '段A' }, { kind: 'tool' });   // flush 段A
+      await c.delivery?.deliver?.({ text: '段A' }, { kind: 'tool' });   // flush 段A
       await c.replyOptions?.onPartialReply?.({ text: '段B' });
-      await c.dispatcherOptions?.deliver?.({ text: '段B' }, { kind: 'final' });  // absorb + dispatch 末尾 finalize
+      await c.delivery?.deliver?.({ text: '段B' }, { kind: 'final' });  // absorb + dispatch 末尾 finalize
     },
   });
   assert.deepStrictEqual(sentTexts, ['段A', '段B'], '正常流：段A 工具边界即时发，段B 兜底 finalize 发');
@@ -580,8 +606,8 @@ await test('M1: 媒体转发失败不标记已投递 → 后续投递重试送�
     simulate: async () => {},
   });
   await captured.replyOptions?.onPartialReply?.({ text: '见附图' });
-  await captured.dispatcherOptions?.deliver?.({ text: '见附图', mediaUrls: [URL] }, { kind: 'tool' }); // flush 文本 + 媒体首发失败
-  await captured.dispatcherOptions?.deliver?.({ text: '终稿', mediaUrls: [URL] }, { kind: 'final' }); // 媒体应重试成功
+  await captured.delivery?.deliver?.({ text: '见附图', mediaUrls: [URL] }, { kind: 'tool' }); // flush 文本 + 媒体首发失败
+  await captured.delivery?.deliver?.({ text: '终稿', mediaUrls: [URL] }, { kind: 'final' }); // 媒体应重试成功
   assert.ok(sentTexts.includes('见附图'), '前置文本 flush 送达');
   assert.ok(
     sentMedia.some((m) => m.includes('m1-img.png')),
@@ -600,7 +626,7 @@ await test('M2: static ask_user 前置文本在问题卡片之前送达', async 
     simulate: async () => {},
   });
   await captured.replyOptions?.onPartialReply?.({ text: '前置说明' });
-  await captured.dispatcherOptions?.deliver?.(ASK_USER_PAYLOAD('要继续吗？'), { kind: 'final' });
+  await captured.delivery?.deliver?.(ASK_USER_PAYLOAD('要继续吗？'), { kind: 'final' });
   assert.deepStrictEqual(sentTexts, ['前置说明'], '前置文本应在卡片前 flush 送达（不悬挂到作答后）');
   assert.deepStrictEqual(botCardTexts, ['要继续吗？'], '问题卡片经网关 sendText（带 keyboard）送达');
   // 顺序断言必须落在同一事件序列上：分开断言只能证明「都发生过」，
@@ -617,7 +643,7 @@ await test('M2: stream ask_user 前封口当前段（DONE 帧）再发卡片', a
     simulate: async () => {},
   });
   await captured.replyOptions?.onPartialReply?.({ text: '前置说明' });
-  await captured.dispatcherOptions?.deliver?.(ASK_USER_PAYLOAD('要继续吗？'), { kind: 'final' });
+  await captured.delivery?.deliver?.(ASK_USER_PAYLOAD('要继续吗？'), { kind: 'final' });
   assert.strictEqual(streamSessions.length, 1, '应已开流式会话承接前置文本');
   assert.deepStrictEqual(streamSessions[0]!.updates, ['前置说明']);
   assert.strictEqual(streamSessions[0]!.completes, 1, 'ask_user 前应收尾会话（DONE 帧）——草稿气泡不悬挂');
@@ -639,12 +665,12 @@ await test('N1: ask_user 前置文本 flush 失败 → 答案正文仍送达', a
     simulate: async () => {},
   });
   await captured.replyOptions?.onPartialReply?.({ text: '前置说明' });
-  await captured.dispatcherOptions?.deliver?.(ASK_USER_PAYLOAD('要继续吗？'), { kind: 'final' });
+  await captured.delivery?.deliver?.(ASK_USER_PAYLOAD('要继续吗？'), { kind: 'final' });
   assert.deepStrictEqual(botCardTexts, ['要继续吗？'], '前置文本发送失败不应挡住问题卡片');
 
   // 用户作答后 run 续跑：答案正文必须送达
   await captured.replyOptions?.onPartialReply?.({ text: '答案正文' });
-  await captured.dispatcherOptions?.deliver?.({ text: '答案正文' }, { kind: 'final' });
+  await captured.delivery?.deliver?.({ text: '答案正文' }, { kind: 'final' });
   assert.ok(
     sentTexts.includes('答案正文'),
     '答案正文必须送达（修复前：flush 失败 → controller 终态化 → 答案被 isTerminal 守卫丢弃）',
@@ -659,7 +685,7 @@ await test('N2: parked 尾巴发送失败 → 重试后送达（不静默丢 foo
   });
   await captured.replyOptions?.onPartialReply?.({ text: '正文' });
   await captured.replyOptions?.onAssistantMessageStart?.(); // 封口当前段（无活动 session）
-  await captured.dispatcherOptions?.deliver?.({ text: '正文\nUsage: 1 in / 2 out' }, { kind: 'final' });
+  await captured.delivery?.deliver?.({ text: '正文\nUsage: 1 in / 2 out' }, { kind: 'final' });
   assert.ok(
     sentTexts.some((t) => t.includes('Usage')),
     '尾巴发送失败应重试并送达（修复前：{error} 被当成功 → footer 静默丢失）',
@@ -672,7 +698,7 @@ await test('N3: parked stream 的 isError final 不产生重复内容', async ()
     simulate: async () => {},
   });
   await captured.replyOptions?.onPartialReply?.({ text: '正文ABC' });
-  await captured.dispatcherOptions?.deliver?.({ text: '正文ABC发生错误', isError: true }, { kind: 'final' });
+  await captured.delivery?.deliver?.({ text: '正文ABC发生错误', isError: true }, { kind: 'final' });
   assert.deepStrictEqual(
     sentTexts,
     ['正文ABC发生错误'],
@@ -688,8 +714,8 @@ await test('N4: 两个重叠 final → footer 只发一次', async () => {
   await captured.replyOptions?.onPartialReply?.({ text: '正文' });
   await captured.replyOptions?.onAssistantMessageStart?.(); // 封口段（absorb 接不住 extension）
   await Promise.all([
-    captured.dispatcherOptions?.deliver?.({ text: '正文\nUsage: 1 in / 2 out' }, { kind: 'final' }),
-    captured.dispatcherOptions?.deliver?.({ text: '正文\nUsage: 1 in / 2 out' }, { kind: 'final' }),
+    captured.delivery?.deliver?.({ text: '正文\nUsage: 1 in / 2 out' }, { kind: 'final' }),
+    captured.delivery?.deliver?.({ text: '正文\nUsage: 1 in / 2 out' }, { kind: 'final' }),
   ]);
   assert.strictEqual(
     sentTexts.filter((t) => t.includes('Usage')).length,
@@ -705,7 +731,7 @@ await test('N5: 流式早退路径转发 attachments', async () => {
     simulate: async () => {},
   });
   await captured.replyOptions?.onPartialReply?.({ text: '前置' }); // 让 hasStarted=true 走流式早退路径
-  await captured.dispatcherOptions?.deliver?.(
+  await captured.delivery?.deliver?.(
     { text: '前置', attachments: [{ url: ATT }] } as any,
     { kind: 'final' },
   );
@@ -720,7 +746,7 @@ await test('N6: 流式路径媒体发送失败 → 用户可见提示', async ()
     simulate: async () => {},
   });
   await captured.replyOptions?.onPartialReply?.({ text: '见附图' });
-  await captured.dispatcherOptions?.deliver?.({ text: '见附图', mediaUrls: [URL] }, { kind: 'final' });
+  await captured.delivery?.deliver?.({ text: '见附图', mediaUrls: [URL] }, { kind: 'final' });
   assert.ok(
     sentTexts.some((t) => t.includes('媒体发送失败')),
     '媒体失败应通知用户（修复前：流式路径只记日志，附件静默丢失）',
@@ -736,7 +762,7 @@ await test('N7: 已取消的 turn 不发排队内容与 ask_user 卡片', async 
   });
   await captured.replyOptions?.onPartialReply?.({ text: '取消前的文本' });
   ac.abort(); // turn 被取消（用户插嘴）
-  await captured.dispatcherOptions?.deliver?.(ASK_USER_PAYLOAD('要继续吗？'), { kind: 'final' });
+  await captured.delivery?.deliver?.(ASK_USER_PAYLOAD('要继续吗？'), { kind: 'final' });
   assert.deepStrictEqual(botCardTexts, [], '取消后不发问题卡片');
   assert.ok(!sentTexts.includes('取消前的文本'), '取消后不发取消前累积的文本');
 });
@@ -753,7 +779,7 @@ await test('N8: 已取消的 turn 不转发媒体', async () => {
   // deliverHandler 跳过终稿吸收，但仍会调 forwardMediaUrls 把附件发出去
   await captured.replyOptions?.onPartialReply?.({ text: 'x' });
   ac.abort();
-  await captured.dispatcherOptions?.deliver?.({ text: 'x', mediaUrls: [URL] }, { kind: 'final' });
+  await captured.delivery?.deliver?.({ text: 'x', mediaUrls: [URL] }, { kind: 'final' });
   assert.deepStrictEqual(sentMedia, [], '取消后不发附件');
 });
 
@@ -764,7 +790,7 @@ await test('N9: mediaUrls 内重复 URL 只发一次', async () => {
     simulate: async () => {},
   });
   await captured.replyOptions?.onPartialReply?.({ text: 'x' });
-  await captured.dispatcherOptions?.deliver?.({ text: 'x', mediaUrls: [URL, URL] }, { kind: 'final' });
+  await captured.delivery?.deliver?.({ text: 'x', mediaUrls: [URL, URL] }, { kind: 'final' });
   assert.strictEqual(sentMedia.filter((u) => u === URL).length, 1, '重复 URL 只发一次');
 });
 
@@ -778,10 +804,10 @@ await test('R1: ask_user 前置 flush 失败 + 续跑只有 final → 答案正�
     simulate: async () => {},
   });
   await captured.replyOptions?.onPartialReply?.({ text: '前置说明' });
-  await captured.dispatcherOptions?.deliver?.(ASK_USER_PAYLOAD('要继续吗？'), { kind: 'final' });
+  await captured.delivery?.deliver?.(ASK_USER_PAYLOAD('要继续吗？'), { kind: 'final' });
   assert.deepStrictEqual(botCardTexts, ['要继续吗？'], '问题卡片照发');
   // 续跑：只投 final，没有 partial（此前这条路径下答案永久丢失）
-  await captured.dispatcherOptions?.deliver?.({ text: '答案正文' }, { kind: 'final' });
+  await captured.delivery?.deliver?.({ text: '答案正文' }, { kind: 'final' });
   assert.ok(
     sentTexts.includes('答案正文'),
     `答案正文必须送达（修复前：只发出过期的「前置说明」，答案=${JSON.stringify(sentTexts)}）`,
@@ -816,7 +842,7 @@ await test('R3: 已取消的 turn → block 语音路径不再额外投递一次
     ctxSignal: ac.signal,
     simulate: async () => {},
   });
-  await captured.dispatcherOptions?.deliver?.({ text: '语音内容', audioAsVoice: true }, { kind: 'block' });
+  await captured.delivery?.deliver?.({ text: '语音内容', audioAsVoice: true }, { kind: 'block' });
   // 默认路径的文本投递是既有语义（评审3 已锁定）；此处锁定的是「block 语音
   // 路径不再绕过取消检查额外发一次」
   assert.strictEqual(

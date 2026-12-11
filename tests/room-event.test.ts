@@ -56,18 +56,44 @@ function makeFakeRuntime(opts: {
   onInboundRun?: (params: any) => Promise<any>;
   dispatchReply?: (params: any) => any;
 } = {}) {
-  return {
+  // 测试桩：扮演 core 的 routed 派发——issue #196 起插件的 resolveTurn 结果带
+  // route + delivery，core 自己驱动 dispatchRoutedChannelTurn。
+  //
+  // ⚠️ dispatch 必须**按调用时**从 runtime 上取（不能提前捕获局部函数）：
+  // 既有用例会在 makeFakeRuntime 之后覆写 `channel.inbound.dispatch` 来捕获
+  // replyOptions / delivery，提前捕获会绕过这些覆写。
+  const runtime: any = {
     version: 'test',
     channel: {
       inbound: {
-        ...(opts.onInboundRun ? { run: (params: any) => opts.onInboundRun!(params) } : {}),
-        buildContext: (params: any) => ({ ...params, __built: true }),
-      },
-      reply: {
-        dispatchReplyWithBufferedBlockDispatcher: (params: any) => {
+        dispatch: async (turn: any) => {
           if (!opts.dispatchReply) throw new Error('test dispatchReply not configured');
-          return opts.dispatchReply(params);
+          return opts.dispatchReply(turn);
         },
+        run: async (params: any) => {
+          // 模拟 core 的 runChannelTurn：resolveTurn → routed 派发。
+          // 给 resolveTurn 的结果挂一个 runDispatch 包装，让既有测试写法
+          // （plan.runDispatch()）继续可用，同时把派发入口换成 routed 形状。
+          const adapter = params.adapter;
+          const originalResolveTurn = adapter.resolveTurn;
+          adapter.resolveTurn = (...args: any[]) => {
+            // 插件的 resolveTurn 是**同步**的（返回对象而非 Promise）——
+            // 包装必须保持同步语义，否则既有测试里 `const plan = resolveTurn(...)`
+            // 会拿到 Promise。
+            const plan = originalResolveTurn(...args);
+            const attach = (resolved: any) => {
+              resolved.runDispatch = () => runtime.channel.inbound.dispatch(resolved);
+              return resolved;
+            };
+            if (plan && typeof plan.then === 'function') return plan.then(attach);
+            return attach(plan);
+          };
+          if (opts.onInboundRun) return await opts.onInboundRun(params);
+          const turn = params.adapter.resolveTurn({}, 'provider_message_sending', {});
+          await runtime.channel.inbound.dispatch(turn);
+          return { dispatched: true };
+        },
+        buildContext: (params: any) => ({ ...params, __built: true }),
       },
       routing: {
         resolveAgentRoute: (params: any) => ({
@@ -82,7 +108,8 @@ function makeFakeRuntime(opts: {
       },
     },
     config: { current: {} },
-  } as any;
+  };
+  return runtime;
 }
 
 function makeGroupMsgAndCtx(overrides: {
@@ -199,13 +226,13 @@ async function runDispatch(opts: {
   let captured: CapturedDispatch = {};
   const runtime = makeFakeRuntime({
     onInboundRun: async (params) => {
-      const plan = params.adapter.resolveTurn({}, 'provider_message_sending', {});
-      captured.ctxPayload = plan;
-      await plan.runDispatch();
+      const turn = params.adapter.resolveTurn({}, 'provider_message_sending', {});
+      captured.ctxPayload = turn.ctxPayload;
+      await turn.runDispatch();
       return { dispatched: true };
     },
-    dispatchReply: (params2: any) => {
-      captured = { ...captured, replyOptions: params2.replyOptions, ctxPayload: params2.ctx };
+    dispatchReply: (turn: any) => {
+      captured = { ...captured, replyOptions: turn.replyOptions, ctxPayload: turn.ctxPayload };
       return { queuedFinal: true, counts: { final: 1 } };
     },
   });
@@ -254,14 +281,10 @@ await test('room_event 群 + 称呼唤醒（mentionPatterns 命中「沈处」�
     },
   } as any;
   let captured: CapturedDispatch = {};
-  patchedRuntime.channel.inbound.run = async (params: any) => {
-    const plan = params.adapter.resolveTurn({}, 'provider_message_sending', {});
-    captured.ctxPayload = plan;
-    await plan.runDispatch();
-    return { dispatched: true };
-  };
-  patchedRuntime.channel.reply.dispatchReplyWithBufferedBlockDispatcher = (params2: any) => {
-    captured = { ...captured, replyOptions: params2.replyOptions, ctxPayload: params2.ctx };
+  // 只覆写 routed 派发入口：默认 run 已模拟 core 的
+  // resolveTurn → dispatchRoutedChannelTurn 流程。
+  patchedRuntime.channel.inbound.dispatch = (turn: any) => {
+    captured = { ...captured, replyOptions: turn.replyOptions, ctxPayload: turn.ctxPayload };
     return { queuedFinal: true, counts: { final: 1 } };
   };
   installFakeGateway();
@@ -302,7 +325,7 @@ await test('群聊 turn 不传 abortSignal（不打断正在处理的任务）',
   const runtime = makeFakeRuntime({
     onInboundRun: async (params) => {
       const plan = params.adapter.resolveTurn({}, 'provider_message_sending', {});
-      lifecycle = plan.runDispatchLifecycle?.turnAdoptionLifecycle;
+      lifecycle = plan.replyOptions?.turnAdoptionLifecycle;
       await plan.runDispatch();
       return { dispatched: true };
     },
@@ -446,14 +469,10 @@ await test('全局 messages.groupChat.unmentionedInbound=room_event → 群未�
       current: () => ({ messages: { groupChat: { unmentionedInbound: 'room_event' } } }),
     },
   } as any;
-  patchedRuntime.channel.inbound.run = async (params: any) => {
-    const plan = params.adapter.resolveTurn({}, 'provider_message_sending', {});
-    captured.ctxPayload = plan;
-    await plan.runDispatch();
-    return { dispatched: true };
-  };
-  patchedRuntime.channel.reply.dispatchReplyWithBufferedBlockDispatcher = (params2: any) => {
-    captured = { ...captured, replyOptions: params2.replyOptions, ctxPayload: params2.ctx };
+  // 只覆写 routed 派发入口：默认 run 已模拟 core 的
+  // resolveTurn → dispatchRoutedChannelTurn 流程。
+  patchedRuntime.channel.inbound.dispatch = (turn: any) => {
+    captured = { ...captured, replyOptions: turn.replyOptions, ctxPayload: turn.ctxPayload };
     return { queuedFinal: true, counts: { final: 1 } };
   };
   installFakeGateway();
@@ -476,14 +495,10 @@ await test('群工具白名单不含 message → 自动降级为 user_request（
       }),
     },
   } as any;
-  patchedRuntime.channel.inbound.run = async (params: any) => {
-    const plan = params.adapter.resolveTurn({}, 'provider_message_sending', {});
-    captured.ctxPayload = plan;
-    await plan.runDispatch();
-    return { dispatched: true };
-  };
-  patchedRuntime.channel.reply.dispatchReplyWithBufferedBlockDispatcher = (params2: any) => {
-    captured = { ...captured, replyOptions: params2.replyOptions, ctxPayload: params2.ctx };
+  // 只覆写 routed 派发入口：默认 run 已模拟 core 的
+  // resolveTurn → dispatchRoutedChannelTurn 流程。
+  patchedRuntime.channel.inbound.dispatch = (turn: any) => {
+    captured = { ...captured, replyOptions: turn.replyOptions, ctxPayload: turn.ctxPayload };
     return { queuedFinal: true, counts: { final: 1 } };
   };
   installFakeGateway();
@@ -561,14 +576,10 @@ await test('私聊 turn 不受 messages.groupChat.visibleReplies 影响（DM 终
       current: () => ({ messages: { groupChat: { visibleReplies: 'message_tool' } } }),
     },
   } as any;
-  patchedRuntime.channel.inbound.run = async (params: any) => {
-    const plan = params.adapter.resolveTurn({}, 'provider_message_sending', {});
-    captured.ctxPayload = plan;
-    await plan.runDispatch();
-    return { dispatched: true };
-  };
-  patchedRuntime.channel.reply.dispatchReplyWithBufferedBlockDispatcher = (params2: any) => {
-    captured = { ...captured, replyOptions: params2.replyOptions, ctxPayload: params2.ctx };
+  // 只覆写 routed 派发入口：默认 run 已模拟 core 的
+  // resolveTurn → dispatchRoutedChannelTurn 流程。
+  patchedRuntime.channel.inbound.dispatch = (turn: any) => {
+    captured = { ...captured, replyOptions: turn.replyOptions, ctxPayload: turn.ctxPayload };
     return { queuedFinal: true, counts: { final: 1 } };
   };
   installFakeGateway();
@@ -595,14 +606,10 @@ await test('群 turn 在 messages.groupChat.visibleReplies=message_tool 时走�
       current: () => ({ messages: { groupChat: { visibleReplies: 'message_tool' } } }),
     },
   } as any;
-  patchedRuntime.channel.inbound.run = async (params: any) => {
-    const plan = params.adapter.resolveTurn({}, 'provider_message_sending', {});
-    captured.ctxPayload = plan;
-    await plan.runDispatch();
-    return { dispatched: true };
-  };
-  patchedRuntime.channel.reply.dispatchReplyWithBufferedBlockDispatcher = (params2: any) => {
-    captured = { ...captured, replyOptions: params2.replyOptions, ctxPayload: params2.ctx };
+  // 只覆写 routed 派发入口：默认 run 已模拟 core 的
+  // resolveTurn → dispatchRoutedChannelTurn 流程。
+  patchedRuntime.channel.inbound.dispatch = (turn: any) => {
+    captured = { ...captured, replyOptions: turn.replyOptions, ctxPayload: turn.ctxPayload };
     return { queuedFinal: true, counts: { final: 1 } };
   };
   installFakeGateway();

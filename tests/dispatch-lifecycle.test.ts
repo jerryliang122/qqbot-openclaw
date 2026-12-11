@@ -2,8 +2,11 @@
  * Dispatch lifecycle 回归测试
  *
  * 验证本次对齐 telegram 的三项修复（真实调用 dispatchToOpenClaw，不做逻辑复制）：
- * 1. turnAdoptionLifecycle 双透传：runDispatchLifecycle.turnAdoptionLifecycle 与
- *    replyOptions.turnAdoptionLifecycle 必须是同一对象（框架所有权校验要求）。
+ * 1. turnAdoptionLifecycle 透传：issue #196 起插件的 resolveTurn 结果走 routed
+ *    形状（route + delivery，无 runDispatch）⇒ lifecycle 由
+ *    **replyOptions.turnAdoptionLifecycle** 单点承载，core 侧从它派生
+ *    `runDispatchLifecycle`（openclaw dist/lifecycle-*.mjs 的
+ *    `t.turnAdoptionLifecycle ?? t.replyOptions?.turnAdoptionLifecycle`）。
  * 2. onAbandoned → abortSignal 中止：排队 turn 被取代时 replyOptions.abortSignal 生效。
  * 3. 失败兜底：底层发送全部失败且无可见回复时，向用户发送兜底消息而非静默失败。
  *
@@ -42,13 +45,17 @@ const { isGroupBusy, resetGroupBusyStateForTests } = await import('../src/featur
 // ── 测试基础设施 ──
 
 interface CapturedPlan {
-  runDispatchLifecycle?: { turnAdoptionLifecycle?: any; onDispatchSkipped?: (r: string) => void };
+  /** routed 形状：lifecycle 由 replyOptions 单点承载（core 侧再派生 runDispatchLifecycle） */
+  replyOptions?: { turnAdoptionLifecycle?: any };
+  route?: { agentId?: string; sessionKey?: string };
+  delivery?: { deliver?: (payload: any, info?: any) => Promise<unknown> };
+  /** 测试桩挂上的派发入口（真实 core 自己驱动 routed 派发） */
   runDispatch: () => Promise<any>;
 }
 
 interface CapturedDispatch {
   replyOptions?: any;
-  dispatcherOptions?: { deliver?: (payload: any, info?: any) => Promise<void> };
+  delivery?: { deliver?: (payload: any, info?: any) => Promise<void> };
 }
 
 function makeFakeRuntime(opts: {
@@ -59,24 +66,49 @@ function makeFakeRuntime(opts: {
   /** 可选：捕获 buildContext 入参 */
   onBuildContext?: (params: any) => void;
 } = {}) {
+    // routed 派发入口（测试桩）：对应 core 的 dispatchRoutedChannelTurn
+  // ——issue #196 起插件的 resolveTurn 结果带 route + delivery，core 自己驱动
+  // routed 派发；测试桩在这里扮演 core 的角色。
+  const dispatchTurn = async (params: any) => {
+            if (!opts.dispatchReply) {
+              throw new Error('test dispatchReply not configured');
+            }
+            return opts.dispatchReply(params);
+          };
+
   return {
     version: 'test',
     channel: {
       inbound: {
-        ...(opts.onInboundRun ? { run: (params: any) => opts.onInboundRun!(params) } : {}),
+        dispatch: dispatchTurn,
+        run: async (params: any) => {
+          // 测试桩：模拟 core 的 **routed** 派发——core 见到 resolveTurn 结果里的
+          // `route` 且没有 `runDispatch` 时，自己走 dispatchRoutedChannelTurn。
+          // 这里给 resolveTurn 的结果挂一个 runDispatch 包装，让既有测试写法
+          // （plan.runDispatch()）继续可用，同时把派发入口换成 routed 形状。
+          const adapter = params.adapter;
+          const originalResolveTurn = adapter.resolveTurn;
+          adapter.resolveTurn = (...args: any[]) => {
+            // 插件的 resolveTurn 是**同步**的（返回对象而非 Promise）——
+            // 包装必须保持同步语义，否则既有测试里 `const plan = resolveTurn(...)`
+            // 会拿到 Promise。
+            const plan = originalResolveTurn(...args);
+            if (plan && typeof plan.then === 'function') {
+              return plan.then((resolved: any) => {
+                resolved.runDispatch = () => dispatchTurn(resolved);
+                return resolved;
+              });
+            }
+            plan.runDispatch = () => dispatchTurn(plan);
+            return plan;
+          };
+          return await opts.onInboundRun!(params);
+        },
         buildContext: (params: any) => {
           opts.onBuildContext?.(params);
           return { ...params, __built: true };
         },
         ...(opts.ingressResolve ? { ingress: { resolve: opts.ingressResolve } } : {}),
-      },
-      reply: {
-        dispatchReplyWithBufferedBlockDispatcher: (params: any) => {
-          if (!opts.dispatchReply) {
-            throw new Error('test dispatchReply not configured');
-          }
-          return opts.dispatchReply(params);
-        },
       },
       routing: {
         resolveAgentRoute: (params: any) => ({
@@ -146,7 +178,7 @@ function installFakeGateway(opts: { failTexts?: boolean } = {}) {
 
 group('修1: turnAdoptionLifecycle 双透传');
 
-await test('runDispatchLifecycle 与 replyOptions 持有同一 lifecycle 对象', async () => {
+await test('turnAdoptionLifecycle 由 replyOptions 单点承载（routed 形状）', async () => {
   _resetAdaptersCache();
   const { msg, ctx } = makeMsgAndCtx();
   let capturedPlan: CapturedPlan | undefined;
@@ -170,21 +202,28 @@ await test('runDispatchLifecycle 与 replyOptions 持有同一 lifecycle 对象'
   await dispatchToOpenClaw(ctx, msg, account, runtime);
 
   assert.ok(capturedPlan, 'resolveTurn plan 应被调用');
-  const lifecycle = (capturedPlan as any).runDispatchLifecycle?.turnAdoptionLifecycle;
-  assert.ok(lifecycle, 'runDispatchLifecycle.turnAdoptionLifecycle 必须存在（不能是 undefined）');
+  const lifecycle = (capturedPlan as any).replyOptions?.turnAdoptionLifecycle;
+  assert.ok(lifecycle, 'replyOptions.turnAdoptionLifecycle 必须存在（core 侧从它派生 runDispatchLifecycle）');
   assert.equal(lifecycle.admission, 'exclusive');
   assert.ok(lifecycle.abortSignal instanceof AbortSignal);
   assert.equal(typeof lifecycle.onAdopted, 'function');
   assert.equal(typeof lifecycle.onDeferred, 'function');
   assert.equal(typeof lifecycle.onAbandoned, 'function');
 
-  assert.ok((capturedDispatch as any), 'runDispatch 应调用 dispatchReply');
+  assert.ok((capturedDispatch as any), '派发应进入 routed 派发入口');
   const replyLifecycle = (capturedDispatch as any).replyOptions?.turnAdoptionLifecycle;
   assert.ok(replyLifecycle, 'replyOptions.turnAdoptionLifecycle 必须存在');
   assert.strictEqual(
     replyLifecycle,
     lifecycle,
-    '两个位置必须是同一对象（框架校验 runDispatchLifecycle 拥有顶层 lifecycle）',
+    'resolveTurn 结果与派发入口拿到的必须是同一对象（core 侧所有权校验要求）',
+  );
+  // routed 形状的另一半：core 见到 route 且没有 runDispatch ⇒ 自己驱动派发
+  assert.ok((capturedPlan as any).route?.sessionKey, 'routed 形状必须带 route.sessionKey');
+  assert.strictEqual(
+    typeof (capturedPlan as any).delivery?.deliver,
+    'function',
+    'routed 形状必须带 delivery.deliver（core 的派发入口）',
   );
 });
 
@@ -197,7 +236,7 @@ await test('onAbandoned 触发后 replyOptions.abortSignal 中止（排队 turn 
   const runtime = makeFakeRuntime({
     onInboundRun: async (params) => {
       const plan = params.adapter.resolveTurn({}, 'provider_message_sending', {});
-      lifecycle = plan.runDispatchLifecycle?.turnAdoptionLifecycle;
+      lifecycle = plan.replyOptions?.turnAdoptionLifecycle;
       // 模拟：turn 先被 deferred，随后被新消息取代（abandoned）
       lifecycle.onDeferred?.();
       lifecycle.onAbandoned?.();
@@ -242,7 +281,7 @@ await test('底层 sendText 全部失败 → 发送兜底消息', async () => {
       // 「失败兜底消息」那段。插件的 deliver 自 issue #194 起把失败抛给框架，
       // mock 不 catch 就测不到兜底逻辑。
       try {
-        await params2.dispatcherOptions.deliver?.({ text: 'final answer' }, { kind: 'final' });
+        await params2.delivery.deliver?.({ text: 'final answer' }, { kind: 'final' });
       } catch {
         // 框架侧结算失败（不中断本次 dispatch）
       }
@@ -276,7 +315,7 @@ await test('正常回复成功 → 不发送兜底消息', async () => {
       return { dispatched: true };
     },
     dispatchReply: async (params2: any) => {
-      await params2.dispatcherOptions.deliver?.({ text: 'here is your answer' }, { kind: 'final' });
+      await params2.delivery.deliver?.({ text: 'here is your answer' }, { kind: 'final' });
       return { queuedFinal: true, counts: { final: 1 } };
     },
   });
@@ -344,7 +383,7 @@ await test('群聊 turn：admission=exclusive、无 abortSignal（不打断）�
   installFakeGateway();
   await dispatchToOpenClaw(ctx, msg, account, runtime);
 
-  const lifecycle = (capturedPlan as any)?.runDispatchLifecycle?.turnAdoptionLifecycle;
+  const lifecycle = (capturedPlan as any)?.replyOptions?.turnAdoptionLifecycle;
   assert.ok(lifecycle, '群聊 turn lifecycle 应存在');
   assert.equal(lifecycle.admission, 'exclusive', '群聊 admission 应为 exclusive（durable ingress 约定）');
   assert.equal(lifecycle.abortSignal, undefined, '群聊不传 abortSignal（不打断正在处理的 turn）');

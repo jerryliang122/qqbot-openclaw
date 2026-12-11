@@ -256,19 +256,44 @@ await test('T9 平台 update 失败 → 终稿仍必须送达（普通消息兜�
 
 interface CapturedDispatch {
   replyOptions?: any;
-  dispatcherOptions?: { deliver?: (payload: any, info?: any) => Promise<void> };
+  delivery?: { deliver?: (payload: any, info?: any) => Promise<void> };
 }
 
 function makeFakeRuntime(opts: { onInboundRun?: (params: any) => Promise<any> } = {}) {
-  return {
+  // 测试桩：扮演 core 的 routed 派发——issue #196 起插件的 resolveTurn 结果带
+  // route + delivery，core 自己驱动 dispatchRoutedChannelTurn。
+  //
+  // ⚠️ dispatch 必须**按调用时**从 runtime 上取（不能提前捕获局部函数）：
+  // 既有用例会在 makeFakeRuntime 之后覆写 `channel.inbound.dispatch` 来捕获
+  // replyOptions / delivery，提前捕获会绕过这些覆写。
+  const runtime: any = {
     version: 'test',
     channel: {
       inbound: {
-        ...(opts.onInboundRun ? { run: (params: any) => opts.onInboundRun!(params) } : {}),
+        dispatch: async (_turn: any) => {
+          throw new Error('test inbound.dispatch not configured');
+        },
+        run: async (params: any) => {
+          // 模拟 core 的 runChannelTurn：resolveTurn → routed 派发。
+          // 给 resolveTurn 的结果挂一个 runDispatch 包装，让既有测试写法
+          // （plan.runDispatch()）继续可用，同时把派发入口换成 routed 形状。
+          const adapter = params.adapter;
+          const originalResolveTurn = adapter.resolveTurn;
+          adapter.resolveTurn = (...args: any[]) => {
+            // 插件的 resolveTurn 是**同步**的（返回对象而非 Promise）——
+            // 包装必须保持同步语义，否则既有测试里 `const plan = resolveTurn(...)`
+            // 会拿到 Promise。
+            const plan = originalResolveTurn(...args);
+            const attach = (resolved: any) => {
+              resolved.runDispatch = () => runtime.channel.inbound.dispatch(resolved);
+              return resolved;
+            };
+            if (plan && typeof plan.then === 'function') return plan.then(attach);
+            return attach(plan);
+          };
+          return await opts.onInboundRun!(params);
+        },
         buildContext: (params: any) => ({ ...params, __built: true }),
-      },
-      reply: {
-        dispatchReplyWithBufferedBlockDispatcher: (params: any) => params.__dispatch(params),
       },
       routing: {
         resolveAgentRoute: (params: any) => ({
@@ -283,7 +308,8 @@ function makeFakeRuntime(opts: { onInboundRun?: (params: any) => Promise<any> } 
       },
     },
     config: { current: {} },
-  } as any;
+  };
+  return runtime;
 }
 
 function installFakeGateway(opts: { failFirstUpdate?: boolean } = {}) {
@@ -336,10 +362,10 @@ async function runDispatch(opts: {
       await plan.runDispatch();
     },
   });
-  (runtime.channel.reply as any).dispatchReplyWithBufferedBlockDispatcher = async (params: any) => {
+  (runtime.channel.inbound as any).dispatch = async (params: any) => {
     captured = {
       replyOptions: params.replyOptions,
-      dispatcherOptions: params.dispatcherOptions,
+      delivery: params.delivery,
     };
     await opts.simulate(captured);
     return { ok: true };
@@ -367,7 +393,7 @@ await test('端到端：同轮第二次模型调用 → 两段各自一条消息
     simulate: async (c) => {
       await c.replyOptions?.onPartialReply?.({ text: SEG_A1 });
       await c.replyOptions?.onPartialReply?.({ text: SEG_A2 });
-      await c.dispatcherOptions?.deliver?.({ text: SEG_A2 }, { kind: 'final' });
+      await c.delivery?.deliver?.({ text: SEG_A2 }, { kind: 'final' });
     },
   });
 
@@ -385,9 +411,9 @@ await test('端到端：tool payload = 段边界 → 工具后的正文另起一
     streaming: { mode: 'stream' },
     simulate: async (c) => {
       await c.replyOptions?.onPartialReply?.({ text: '工具调用前的抬头' });
-      await c.dispatcherOptions?.deliver?.({ text: '' }, { kind: 'tool' });
+      await c.delivery?.deliver?.({ text: '' }, { kind: 'tool' });
       await c.replyOptions?.onPartialReply?.({ text: '工具调用后的正文' });
-      await c.dispatcherOptions?.deliver?.({ text: '工具调用后的正文' }, { kind: 'final' });
+      await c.delivery?.deliver?.({ text: '工具调用后的正文' }, { kind: 'final' });
     },
   });
 
@@ -406,7 +432,7 @@ await test('端到端：首片 update 失败 → 终稿走普通消息送达（�
     failFirstUpdate: true,
     simulate: async (c) => {
       await c.replyOptions?.onPartialReply?.({ text: '正文开头' });
-      await c.dispatcherOptions?.deliver?.({ text: '正文开头与结尾' }, { kind: 'final' });
+      await c.delivery?.deliver?.({ text: '正文开头与结尾' }, { kind: 'final' });
     },
   });
 
