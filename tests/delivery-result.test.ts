@@ -722,6 +722,53 @@ await test('tool + 媒体失败（提示成功）→ content undefined（forward
   assert.equal(r.receipt.parts[0].kind, 'text', '只剩辅助提示文本 ⇒ kind 归 text（复核 J2：不再误标 media）');
 });
 
+await test('sendPayload（#204+#205 合并语义）：keyboard + 媒体 → receipt 聚合媒体与正文、主 id 正文优先', async () => {
+  const { createQQBotChannelOutbound } = await import('../src/outbound-adapter.ts');
+  let mediaSeq = 0;
+  const outbound = createQQBotChannelOutbound({
+    sendText: async () => ({ messageId: 'body-1' }),
+    sendMedia: async () => ({ messageId: `media-${++mediaSeq}` }),
+  }) as any;
+  const result = await outbound.sendPayload({
+    to: 'qqbot:c2c:U1',
+    cfg: {},
+    payload: {
+      text: '审批结果',
+      mediaUrls: ['https://example.com/a.png', 'https://example.com/b.png'],
+      channelData: { qqbot: { keyboard: { content: { rows: [{ buttons: [] }] } } } },
+    },
+  });
+
+  // 主 id 正文优先（#204 口径），receipt 聚合全部成功子发送（媒体…→正文）
+  assert.equal(result.messageId, 'body-1');
+  assert.deepEqual(result.messageIds, ['media-1', 'media-2', 'body-1'], '按发送顺序聚合（正文在末）');
+  assert.equal(result.receipt.parts.length, 3);
+  assert.equal(result.receipt.parts[0].kind, 'card', '带 keyboard ⇒ 整包 kind 归 card');
+  assert.equal(result.receipt.primaryPlatformMessageId, 'media-1', 'receipt 主 id 取首个子发送（媒体先行）');
+});
+
+await test('sendPayload（合并语义）：全部媒体失败 + 回告成功 + 正文成功 → 失败媒体不入 receipt、主 id 正文优先', async () => {
+  const { createQQBotChannelOutbound } = await import('../src/outbound-adapter.ts');
+  const outbound = createQQBotChannelOutbound({
+    sendText: async () => ({ messageId: 'body-1' }),
+    sendMedia: async () => ({ error: 'upload failed' }),
+  }) as any;
+  const result = await outbound.sendPayload({
+    to: 'qqbot:c2c:U1',
+    cfg: {},
+    payload: {
+      text: '正文',
+      mediaUrls: ['https://example.com/x.png'],
+      channelData: { qqbot: { keyboard: { content: { rows: [{ buttons: [] }] } } } },
+    },
+  });
+
+  assert.equal(result.messageId, 'body-1', '媒体全败 ⇒ 主 id 回退正文');
+  assert.deepEqual(result.messageIds, ['body-1'], '失败媒体与失败回告都不入 receipt（只收平台已接受的发送）');
+  assert.equal(result.receipt.parts.length, 2, '回告（text）+ 正文（card 包）两条成功子发送');
+  assert.equal(result.receipt.parts[0].kind, 'card');
+});
+
 // ── 汇总 ──
 
 console.log(`\n=== 结果: ${passed} passed, ${failed} failed ===`);
