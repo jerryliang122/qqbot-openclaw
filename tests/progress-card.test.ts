@@ -723,7 +723,7 @@ function makeFakeRuntime(captured: CapturedDispatch, midRun?: (captured: Capture
     // routed 派发入口（测试桩）：对应 core 的 dispatchRoutedChannelTurn
   // ——issue #196 起插件的 resolveTurn 结果带 route + delivery，core 自己驱动
   // routed 派发；测试桩在这里扮演 core 的角色。
-  const dispatchTurn = async async (params: any) => {
+  const dispatchTurn = async (params: any) => {
             captured.replyOptions = params.replyOptions;
             captured.delivery = params.delivery;
             if (midRun) await midRun(captured);
