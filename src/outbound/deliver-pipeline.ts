@@ -141,6 +141,19 @@ export async function deliverReply(
       if (result.error) {
         ctx.log?.error(`[media] sendText failed: ${result.error}`);
         outcome.textFailure = result;
+      } else {
+        // 正文已成功送达 ⇒ 这是「部分可见」的证据，必须计入 accepted +
+        // accumulator（issue #194 审查回归）：
+        // 否则「媒体被平台业务拒绝（not_dispatched / 可重试）+ 正文成功」
+        // 会被 throwDeliveryOutcome 判成 accepted=0 ⇒ 抛 retryable 的
+        // PlatformMessageNotDispatchedError ⇒ core 以为「什么都没发出去」而
+        // 重试整条 payload ⇒ 用户重复收到正文。计入后走 partialError，core
+        // 记 partial_failed 并保留已送达的正文 id，不再重试。
+        outcome.accepted++;
+        outcome.accumulator.add({
+          channel: 'qqbot' as const,
+          ...(result.messageId ? { messageId: result.messageId } : {}),
+        });
       }
     }
     throwDeliveryOutcome(outcome, ctx);
@@ -170,7 +183,8 @@ export async function deliverReply(
 /**
  * 一次媒体投递的结果（issue #194）。
  *
- * - `accepted` —— 平台已接受的媒体条数（有它才有「部分可见」的证据）；
+ * - `accepted` —— 平台已接受的可见内容条数（媒体 + 随附正文；「媒体发送失败」
+ *   辅助提示不冒充正文、不计入），有它才有「部分可见」的证据；
  * - `failed` —— 失败的媒体条数；
  * - `firstError` —— 首个失败的原始结果（用于抛可判定的错误）；
  * - `textFailure` —— 正文发送失败的结果（媒体路径下正文是第二段发送）；
