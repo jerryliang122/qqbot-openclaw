@@ -10,9 +10,9 @@ concurrency:
   cancel-in-progress: true
 
 # 最小权限：CI 只读代码，不写仓库。
-# 关键理由：smoke-latest job 会装 registry 上的 **latest** openclaw 并 import 它
-# ——若 latest 被投毒，包代码可从 .git/config 读到 checkout 持久化的 GITHUB_TOKEN，
-# 凭写权限篡改仓库。收窄到 contents: read + 不持久化凭据把这条路径堵死。
+# 关键理由：smoke job 会从 registry 安装 openclaw 并 import 它——若包被投毒，
+# 包代码可从 .git/config 读到 checkout 持久化的 GITHUB_TOKEN，凭写权限篡改仓库。
+# 收窄到 contents: read + 不持久化凭据把这条路径堵死。
 permissions:
   contents: read
 
@@ -82,20 +82,23 @@ jobs:
             | tee -a "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
 
-  # 冒烟 job：peerDependencies.openclaw 无上界（>=2026.11.12），用户实际装到的
-  # 是 registry latest——本 job 用 latest stable 验证「新版 SDK 是否破坏插件」。
-  # 通知型（continue-on-error）：失败不阻塞 PR，只暴露兼容性回归；钉版 job 不受影响。
-  # devDependency 钉版不动（钉版 ≡ peer 最低版本红线），latest 仅经 --no-save 覆盖
-  # node_modules，package.json / package-lock.json 保持零改动。
-  smoke-latest:
-    name: Smoke · openclaw latest stable (non-blocking)
+  # 冒烟 job：验证「npm install --no-save 覆盖安装 openclaw」这条用户侧安装路径。
+  # 目标版本 = **仓库钉版**（package.json 的 devDependencies.openclaw，与地板守卫同源），
+  # 不向 registry 查询「最新版」——那是随上游发版漂移的移动靶，CI 会因与 PR 无关的
+  # 上游变化无故变红（2026-12-12 openclaw 2026.12.10 发布当天即如此）。
+  # 上游兼容性改为**主动**验证：要试某个新版，把下方 Resolve 步骤的目标改成具体
+  # 版本号，得出结论后再抬钉版（守卫：tests/repo-conventions.test.ts）。
+  # 通知型（continue-on-error）：失败不阻塞 PR；钉版 job 不受影响。
+  # package.json / package-lock.json 保持零改动（--no-save）。
+  smoke-pinned:
+    name: Smoke · openclaw pinned (non-blocking)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     continue-on-error: true
 
     steps:
       # persist-credentials: false ⇒ 不把 GITHUB_TOKEN 写进 .git/config。
-      # 本 job 会 import 从 registry 装的 latest openclaw，投毒的包不该拿到令牌。
+      # 本 job 会 import 从 registry 安装的 openclaw，投毒的包不该拿到令牌。
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -108,26 +111,28 @@ jobs:
       - name: Install dependencies (pinned)
         run: npm install --no-fund --no-audit
 
-      - name: Resolve openclaw latest stable
+      - name: Resolve openclaw smoke target (repo pin)
         run: |
-          latest="$(npm view openclaw dist-tags --json | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).latest")"
-          if [ -z "$latest" ]; then
-            echo "::error::could not resolve 'latest' dist-tag for openclaw"
+          # 目标 = 仓库钉版。定向验证某个新版：把下一行改成具体版本号（如 2026.12.10），
+          # 结论出来后改回钉版解析，并按结论决定是否抬钉版。
+          target="$(node -p "require('./package.json').devDependencies.openclaw")"
+          if [ -z "$target" ]; then
+            echo "::error::could not read the pinned openclaw version from package.json"
             exit 1
           fi
-          echo "openclaw latest stable = $latest"
-          echo "openclaw latest stable = $latest" >> "$GITHUB_STEP_SUMMARY"
-          echo "OPENCLAW_LATEST=$latest" >> "$GITHUB_ENV"
+          echo "openclaw smoke target (pinned) = $target"
+          echo "openclaw smoke target (pinned) = $target" >> "$GITHUB_STEP_SUMMARY"
+          echo "OPENCLAW_SMOKE_VERSION=$target" >> "$GITHUB_ENV"
 
-      - name: Install openclaw latest stable (no-save)
+      - name: Install openclaw smoke target (no-save)
         run: |
-          npm install --no-fund --no-audit --no-save "openclaw@$OPENCLAW_LATEST"
+          npm install --no-fund --no-audit --no-save "openclaw@$OPENCLAW_SMOKE_VERSION"
           # openclaw 的 exports 不暴露 ./package.json 子路径，禁止 require 读版本；
           # 与 tests/sdk-surface.test.ts 同法：直接读 node_modules 里的文件。
           installed="$(node -p "JSON.parse(require('fs').readFileSync('node_modules/openclaw/package.json','utf8')).version")"
           echo "installed openclaw = $installed"
-          if [ "$installed" != "$OPENCLAW_LATEST" ]; then
-            echo "::error::installed openclaw@$installed != expected latest stable @$OPENCLAW_LATEST"
+          if [ "$installed" != "$OPENCLAW_SMOKE_VERSION" ]; then
+            echo "::error::installed openclaw@$installed != smoke target @$OPENCLAW_SMOKE_VERSION"
             exit 1
           fi
           git diff --exit-code -- package.json package-lock.json \
@@ -143,14 +148,11 @@ jobs:
         run: npm run build
 
       - name: Test
-        # 冒烟环境把 node_modules 的 openclaw 覆盖成 latest，「installed ≡ 钉版」
-        # 的地板守卫（tests/fallback-route-key.test.ts）以冒烟目标为期望值，
-        # 等强度断言、不跳过；钉版 job 的 Test 步骤不设此变量、行为不变。
-        # 用 shell export 而非 step 级 `env: ${{ env.OPENCLAW_LATEST }}`：
-        # OPENCLAW_LATEST 由前一 step 写入 $GITHUB_ENV，shell 环境里必然可见，
-        # 而 step 级 env 引用 $GITHUB_ENV 变量的渲染行为不必依赖。
+        # 冒烟目标经 $GITHUB_ENV 的 OPENCLAW_SMOKE_VERSION 传给测试：「installed ≡ 钉版」
+        # 的地板守卫（tests/fallback-route-key.test.ts）在目标 ≠ 钉版（定向验证新版）时
+        # 以冒烟目标为期望值，等强度断言、不跳过；目标 = 钉版时该变量不改变断言结果。
+        # 钉版 job 的 Test 步骤不设此变量、行为不变。
         run: |
-          export OPENCLAW_SMOKE_LATEST="$OPENCLAW_LATEST"
           status=0
           for f in tests/*.test.ts; do
             echo "::group::$f"
@@ -166,8 +168,10 @@ jobs:
         if: failure()
         run: |
           {
-            echo "### ⚠️ openclaw latest stable 冒烟失败"
+            echo "### ⚠️ openclaw 冒烟失败"
             echo
-            echo "openclaw latest stable = \`${OPENCLAW_LATEST:-unknown}\`——新版 SDK 可能破坏插件"
-            echo "（钉版 job 不受影响；请开「钉版 X 与 latest Y 不兼容」跟进 issue）。"
+            echo "openclaw smoke target = \`${OPENCLAW_SMOKE_VERSION:-unknown}\`"
+            echo "目标 = 仓库钉版且钉版 job 为绿 ⇒ 问题出在「--no-save 覆盖安装」这条路径本身；"
+            echo "目标 ≠ 钉版（定向验证新版）⇒ 可能是该新版破坏了插件，据此决定是否抬钉版。"
+            echo "（本 job 不阻塞 PR；钉版 job 不受影响。）"
           } >> "$GITHUB_STEP_SUMMARY"

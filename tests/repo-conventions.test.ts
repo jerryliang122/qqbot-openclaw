@@ -166,6 +166,40 @@ await test('devDependency openclaw 钉版 === peer 最低版本', () => {
   assert.equal(pkg.devDependencies?.openclaw, pkg.peerDependencies?.openclaw?.replace(/^>=/, ''));
 });
 
+/**
+ * CI 冒烟的 openclaw 目标必须是**仓库钉版**（或显式写死的版本号），不得向 registry
+ * 查询「最新版」。为什么守：那是随上游发版漂移的移动靶，CI 会因与 PR 无关的上游
+ * 变化无故变红（2026-12-12 openclaw 2026.12.10 发布当天即如此）。上游兼容性改为
+ * 主动验证——要试某个新版，在 ci.yml 的冒烟 Resolve 步骤里写具体版本号。
+ */
+const LATEST_TRACKING_RE = /\b(?:view|show|info)\s+['"]?openclaw['"]?\b|dist-tags|openclaw@latest\b/;
+
+function scanLatestTracking(text: string): string[] {
+  const hits: string[] = [];
+  text.split('\n').forEach((line, i) => {
+    if (LATEST_TRACKING_RE.test(line)) hits.push(`${i + 1}: ${line.trim().slice(0, 100)}`);
+  });
+  return hits;
+}
+
+await test('CI 冒烟按钉版测：不向 registry 查 openclaw 最新版', () => {
+  const hits = scanLatestTracking(read('.github/workflows/ci.yml'));
+  assert.equal(
+    hits.length,
+    0,
+    `ci.yml 在追 openclaw 最新版：\n${hits.map((h) => `  ${h}`).join('\n')}\n` +
+      '冒烟目标 = 仓库钉版（package.json devDependencies.openclaw）；定向验证新版须写具体版本号。',
+  );
+});
+
+await test('自检：最新版追踪扫描器能红', () => {
+  assert.equal(scanLatestTracking('latest="$(npm view openclaw dist-tags --json)"').length, 1);
+  assert.equal(scanLatestTracking('npm install --no-save "openclaw@latest"').length, 1);
+  assert.equal(scanLatestTracking('v="$(npm show \'openclaw\' version)"').length, 1);
+  assert.equal(scanLatestTracking('npm install --no-save "openclaw@2026.12.10"').length, 0);
+  assert.equal(scanLatestTracking('runs-on: ubuntu-latest').length, 0);
+});
+
 // ── 密钥 / 日志 ──
 
 const SECRET_RE = /(?:appSecret|clientSecret|appId|secret|token)\s*[:=]\s*['"][^'"$\s{][^'"$\s{]{7,}['"]/i;
