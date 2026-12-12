@@ -183,8 +183,8 @@ export async function deliverReply(
 /**
  * 一次媒体投递的结果（issue #194）。
  *
- * - `accepted` —— 平台已接受的可见内容条数（媒体 + 随附正文；「媒体发送失败」
- *   辅助提示不冒充正文、不计入），有它才有「部分可见」的证据；
+ * - `accepted` —— 平台已接受的可见内容条数（媒体 + 随附正文 + 媒体失败提示；
+ *   三者任一成功即构成「部分可见」的证据，防止 core 重投已送达的内容）；
  * - `failed` —— 失败的媒体条数；
  * - `firstError` —— 首个失败的原始结果（用于抛可判定的错误）；
  * - `textFailure` —— 正文发送失败的结果（媒体路径下正文是第二段发送）；
@@ -279,6 +279,16 @@ async function sendMediaUrls(ctx: DeliverContext, urls: string[]): Promise<Media
     const textResult = await ctx.sendText(ctx.qualifiedTarget, failMsg, { auxiliary: true });
     if (textResult.error) {
       ctx.log?.error(`[media] failed to send failure notification: ${textResult.error}`);
+    } else {
+      // issue #194 审查回归（发现 3）：失败提示是**用户可见的已送达内容**。
+      // 不计入 ⇒ 「媒体 not_dispatched + 提示成功 + 无正文」被判 accepted=0
+      // ⇒ 抛 retryable not_dispatched ⇒ core 重投整条 payload ⇒ 提示在
+      // 退避重试中被反复发送。计入后走 partialError，不再重试。
+      outcome.accepted++;
+      accumulator.add({
+        channel: 'qqbot' as const,
+        ...(textResult.messageId ? { messageId: textResult.messageId } : {}),
+      });
     }
   }
   return outcome;

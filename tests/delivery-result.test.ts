@@ -735,7 +735,7 @@ await test('tool 携带媒体 → 媒体经 forwardMediaUrls 观测 ⇒ 规则 1
   assert.deepEqual(r.messageIds, ['file-1']);
 });
 
-await test('媒体失败 + caption 失败 + 失败提示成功 → 抛失败错误（辅助提示不冒充正文）', async () => {
+await test('媒体失败 + caption 失败 + 失败提示成功 → 部分投递（提示已送达，不得让 core 重试重发提示）', async () => {
   const { sentTexts, sentFiles } = installFakeGateway({
     failMedia: true,
     failTextsMatching: (text) => text === 'caption', // caption 失败、失败提示成功
@@ -749,9 +749,23 @@ await test('媒体失败 + caption 失败 + 失败提示成功 → 抛失败错�
   assert.ok(sentTexts.some((s) => s.text === 'caption') && sentTexts.some((s) => s.text.includes('媒体发送失败')), 'caption 与失败提示都尝试过');
   assert.equal(result, undefined, '媒体与正文都失败 ⇒ 抛给框架');
   assert.ok(error instanceof Error, '失败必须以错误形式交给框架');
+  // PR #209 审查发现 3：失败提示是**用户已经看到的消息**，构成「部分可见」的
+  // 证据。此前它不计入 accepted ⇒ throwDeliveryOutcome 判 accepted=0 ⇒ 抛
+  // retryable not_dispatched ⇒ core 重投整条 payload ⇒ 「⚠️ 媒体发送失败」在
+  // 退避重试中被反复发送。计入后走 partialError，core 记 partial_failed、不重试。
   assert.ok(
-    !isChannelPartialDeliveryError(error),
-    '没有任何内容被平台接受 ⇒ 不是部分投递，是整体失败',
+    isChannelPartialDeliveryError(error),
+    '失败提示已送达 ⇒ 部分投递错误（core 据此记 partial_failed，不再重试）',
+  );
+  assert.ok(
+    !(error instanceof PlatformMessageNotDispatchedError),
+    '不得抛 retryable not_dispatched：提示已送达，重试只会把提示重复发给用户',
+  );
+  const partial = error as any;
+  assert.deepEqual(
+    partial.deliveryResult.receipt.platformMessageIds,
+    ['txt-1'],
+    '已送达提示的 id 必须留在证据里（媒体与 caption 均失败 ⇒ 证据里只有提示）',
   );
 });
 

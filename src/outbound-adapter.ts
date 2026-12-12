@@ -26,7 +26,7 @@ import { formatMediaFailureNotice, resolveMediaUrls } from './outbound/deliver-p
 import type { MediaKind, SendResult } from './outbound/outbound-service.js';
 import type { OpenClawConfig } from 'openclaw/plugin-sdk';
 import type { MessagePresentation } from 'openclaw/plugin-sdk/interactive-runtime';
-import { createMessageReceiptFromOutboundResults } from 'openclaw/plugin-sdk/channel-outbound';
+import { createChannelDeliveryAccumulator, createMessageReceiptFromOutboundResults } from 'openclaw/plugin-sdk/channel-outbound';
 import type { MessageReceipt, MessageReceiptPartKind } from 'openclaw/plugin-sdk/channel-outbound';
 import { resolveQQBotAccount, resolveQQBotInlineButtonsScope, DEFAULT_ACCOUNT_ID, isQQBotInlineButtonsEnabledForTarget } from './config.js';
 import { parseTarget } from './outbound/target.js';
@@ -561,7 +561,25 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
           ...(keyboard ? { keyboard } : {}),
           log: alog,
         });
-        if (result.error) throwSendFailure(result);
+        if (result.error) {
+          // issue #194 审查回归（发现 2）：媒体/失败提示已送达后再失败，
+          // 必须抛「部分投递」错误并保留已送达 id——否则 retryable 的
+          // not_dispatched 会让 core 以为整条 payload 没发出去而重投，
+          // 已接受的媒体/提示被重复发送。没有已接受内容时仍按分类抛错。
+          const accepted = createChannelDeliveryAccumulator({
+            kind: firstMediaMessageId ? 'media' : 'text',
+          });
+          for (const sub of subResults) {
+            accepted.add({
+              channel: 'qqbot' as const,
+              ...(sub.messageId ? { messageId: sub.messageId } : {}),
+            });
+          }
+          if (accepted.size > 0) {
+            throw accepted.partialError(result.cause ?? new Error(result.error));
+          }
+          throwSendFailure(result);
+        }
         subResults.push(result);
         // receipt kind：带 keyboard 归 card（卡片形态），纯文本正文归 text
         const delivery = buildChannelDeliveryResult(keyboard ? 'card' : 'text', subResults);
