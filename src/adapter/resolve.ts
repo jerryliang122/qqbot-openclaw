@@ -16,8 +16,18 @@ import type { PluginLogger } from '../utils/plugin-logger.js';
 export interface RuntimeAdapters {
   /** 入站事件处理 */
   inboundRun: ((params: any) => Promise<any>) | null;
-  /** 回复分发（带 block buffer） */
-  dispatchReply: ((params: any) => Promise<any>) | null;
+  /**
+   * routed 回复派发（`runtime.channel.inbound.dispatch`）。
+   *
+   * issue #196：入站回复改走 routed API——core 独占 message_sending /
+   * durable 分支 / delivery custody。插件**不直接调用**它：core 在
+   * `inbound.run` 的 resolveTurn 结果里读到 `route` 且没有 `runDispatch` 时，
+   * 内部就会走 routed 派发（`dispatchRoutedChannelTurn`）。
+   *
+   * 这里只做**能力探测**：钉版基线（2026.11.12）必须有它，否则插件的
+   * resolveTurn 形状与 core 的期望对不上。
+   */
+  dispatchInbound: ((params: any) => Promise<any>) | null;
   /** Agent 路由解析 */
   resolveAgentRoute: ((params: any) => any) | null;
   /**
@@ -38,8 +48,6 @@ export interface RuntimeAdapters {
    * 缺失时调用方不传 `channelIngress`（行为=旧版：无 custody，其余功能不受影响）。
    */
   resolveChannelMessageIngress: ((params: any) => Promise<any>) | null;
-  /** Session store path 解析 */
-  resolveStorePath: ((storeConfig: any, opts: any) => string) | null;
   /** Session 记录 */
   recordInboundSession: ((params: any) => Promise<void>) | null;
   /** 格式化 envelope */
@@ -105,8 +113,8 @@ export function resolveRuntimeAdapters(
     ['channel', 'inbound', 'run'],
   ]);
 
-  const dispatchReply = probeFunction(rt, [
-    ['channel', 'reply', 'dispatchReplyWithBufferedBlockDispatcher'],
+  const dispatchInbound = probeFunction(rt, [
+    ['channel', 'inbound', 'dispatch'],
   ]);
 
   const resolveAgentRoute = probeFunction(rt, [
@@ -127,10 +135,6 @@ export function resolveRuntimeAdapters(
 
   const resolveChannelMessageIngress = probeFunction(rt, [
     ['channel', 'inbound', 'ingress', 'resolve'],
-  ]);
-
-  const resolveStorePath = probeFunction(rt, [
-    ['channel', 'session', 'resolveStorePath'],
   ]);
 
   const recordInboundSession = probeFunction(rt, [
@@ -171,12 +175,11 @@ export function resolveRuntimeAdapters(
   // 日志汇总
   const resolved = [
     inboundRun && 'inboundRun',
-    dispatchReply && 'dispatchReply',
+    dispatchInbound && 'dispatchInbound',
     resolveAgentRoute && 'resolveAgentRoute',
     buildAgentSessionKey && 'buildAgentSessionKey',
     buildInboundContext && 'buildInboundContext',
     resolveChannelMessageIngress && 'resolveChannelMessageIngress',
-    resolveStorePath && 'resolveStorePath',
     recordInboundSession && 'recordInboundSession',
     formatEnvelope && 'formatEnvelope',
     chunkMarkdownText && 'chunkMarkdownText',
@@ -191,12 +194,11 @@ export function resolveRuntimeAdapters(
 
   return {
     inboundRun,
-    dispatchReply,
+    dispatchInbound,
     resolveAgentRoute,
     buildAgentSessionKey,
     buildInboundContext,
     resolveChannelMessageIngress,
-    resolveStorePath,
     recordInboundSession,
     formatEnvelope,
     resolveEnvelopeFormatOptions,

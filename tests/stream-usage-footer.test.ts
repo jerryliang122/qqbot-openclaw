@@ -254,19 +254,44 @@ await test('absorb: static 缓冲已 flush 后尾巴独占缓冲（退化为单�
 
 interface CapturedDispatch {
   replyOptions?: any;
-  dispatcherOptions?: { deliver?: (payload: any, info?: any) => Promise<void> };
+  delivery?: { deliver?: (payload: any, info?: any) => Promise<void> };
 }
 
 function makeFakeRuntime(opts: { onInboundRun?: (params: any) => Promise<any> } = {}) {
-  return {
+  // 测试桩：扮演 core 的 routed 派发——issue #196 起插件的 resolveTurn 结果带
+  // route + delivery，core 自己驱动 dispatchRoutedChannelTurn。
+  //
+  // ⚠️ dispatch 必须**按调用时**从 runtime 上取（不能提前捕获局部函数）：
+  // 既有用例会在 makeFakeRuntime 之后覆写 `channel.inbound.dispatch` 来捕获
+  // replyOptions / delivery，提前捕获会绕过这些覆写。
+  const runtime: any = {
     version: 'test',
     channel: {
       inbound: {
-        ...(opts.onInboundRun ? { run: (params: any) => opts.onInboundRun!(params) } : {}),
+        dispatch: async (_turn: any) => {
+          throw new Error('test inbound.dispatch not configured');
+        },
+        run: async (params: any) => {
+          // 模拟 core 的 runChannelTurn：resolveTurn → routed 派发。
+          // 给 resolveTurn 的结果挂一个 runDispatch 包装，让既有测试写法
+          // （plan.runDispatch()）继续可用，同时把派发入口换成 routed 形状。
+          const adapter = params.adapter;
+          const originalResolveTurn = adapter.resolveTurn;
+          adapter.resolveTurn = (...args: any[]) => {
+            // 插件的 resolveTurn 是**同步**的（返回对象而非 Promise）——
+            // 包装必须保持同步语义，否则既有测试里 `const plan = resolveTurn(...)`
+            // 会拿到 Promise。
+            const plan = originalResolveTurn(...args);
+            const attach = (resolved: any) => {
+              resolved.runDispatch = () => runtime.channel.inbound.dispatch(resolved);
+              return resolved;
+            };
+            if (plan && typeof plan.then === 'function') return plan.then(attach);
+            return attach(plan);
+          };
+          return await opts.onInboundRun!(params);
+        },
         buildContext: (params: any) => ({ ...params, __built: true }),
-      },
-      reply: {
-        dispatchReplyWithBufferedBlockDispatcher: (params: any) => params.__dispatch(params),
       },
       routing: {
         resolveAgentRoute: (params: any) => ({
@@ -281,7 +306,8 @@ function makeFakeRuntime(opts: { onInboundRun?: (params: any) => Promise<any> } 
       },
     },
     config: { current: {} },
-  } as any;
+  };
+  return runtime;
 }
 
 function installFakeGateway(opts: { failSendText?: boolean; failSecondUpdate?: 'definitive' | 'ambiguous' } = {}) {
@@ -318,7 +344,7 @@ function installFakeGateway(opts: { failSendText?: boolean; failSecondUpdate?: '
 
 /**
  * 跑一次完整 dispatchToOpenClaw：
- * simulate 拿到框架侧 replyOptions/dispatcherOptions，模拟框架行为
+ * simulate 拿到框架侧 replyOptions/delivery，模拟框架行为
  * （onPartialReply 流式增量 → deliver final payload）
  */
 async function runDispatch(opts: {
@@ -356,10 +382,10 @@ async function runDispatch(opts: {
     },
   });
   // dispatchReply 经 params.__dispatch 分发（见 makeFakeRuntime）
-  (runtime.channel.reply as any).dispatchReplyWithBufferedBlockDispatcher = async (params: any) => {
+  (runtime.channel.inbound as any).dispatch = async (params: any) => {
     captured = {
       replyOptions: params.replyOptions,
-      dispatcherOptions: params.dispatcherOptions,
+      delivery: params.delivery,
     };
     await opts.simulate(captured);
     return { ok: true };
@@ -387,7 +413,7 @@ await test('stream 模式: final 含 footer → 尾巴并入流式会话，同�
     simulate: async (c) => {
       await c.replyOptions?.onPartialReply?.({ text: '这是回答' });
       await c.replyOptions?.onPartialReply?.({ text: '这是回答全文' });
-      await c.dispatcherOptions?.deliver?.(
+      await c.delivery?.deliver?.(
         { text: `这是回答全文\n${FOOTER}` },
         { kind: 'final' },
       );
@@ -413,7 +439,7 @@ await test('stream 模式: 多段 turn → footer 并入最后一段的流式会
     simulate: async (c) => {
       await c.replyOptions?.onPartialReply?.({ text: '第一段较长的开头' });
       await c.replyOptions?.onPartialReply?.({ text: '第二段结论' }); // 新段 → 另起一条消息
-      await c.dispatcherOptions?.deliver?.(
+      await c.delivery?.deliver?.(
         { text: `第一段较长的开头\n\n第二段结论\n${FOOTER}` },
         { kind: 'final' },
       );
@@ -433,7 +459,7 @@ await test('stream 模式: final 与流出内容一致 → 不补发（无重复
     streaming: { mode: 'stream' },
     simulate: async (c) => {
       await c.replyOptions?.onPartialReply?.({ text: '回答' });
-      await c.dispatcherOptions?.deliver?.({ text: '回答' }, { kind: 'final' });
+      await c.delivery?.deliver?.({ text: '回答' }, { kind: 'final' });
     },
   });
   assert.deepStrictEqual(gw.sentTexts, [], 'final 完全被流式覆盖时不应补发');
@@ -448,8 +474,8 @@ await test('stream 模式: tool payload 封口当前段后到达的 final → �
       // 之后到达的 final 无法再并入 → 走 [stream-final] 兜底单独补发。
       // 注意：段收尾**不**终止整轮（issue #67：旧实现在此 finalize，工具后的
       // 整段正文被静默丢弃）。
-      await c.dispatcherOptions?.deliver?.({ text: '' }, { kind: 'tool' });
-      await c.dispatcherOptions?.deliver?.(
+      await c.delivery?.deliver?.({ text: '' }, { kind: 'tool' });
+      await c.delivery?.deliver?.(
         { text: `这是回答全文\n${FOOTER}` },
         { kind: 'final' },
       );
@@ -468,7 +494,7 @@ await test('static 模式: footer 并入最后一段，整段一条消息发出'
     simulate: async (c) => {
       await c.replyOptions?.onPartialReply?.({ text: '这是回答' });
       await c.replyOptions?.onPartialReply?.({ text: '这是回答全文' });
-      await c.dispatcherOptions?.deliver?.(
+      await c.delivery?.deliver?.(
         { text: `这是回答全文\n${FOOTER}` },
         { kind: 'final' },
       );
@@ -487,7 +513,7 @@ await test('static 模式: 正文发送失败 → 不补发 footer（避免只�
     failSendText: true,
     simulate: async (c) => {
       await c.replyOptions?.onPartialReply?.({ text: '这是回答全文' });
-      await c.dispatcherOptions?.deliver?.(
+      await c.delivery?.deliver?.(
         { text: `这是回答全文\n${FOOTER}` },
         { kind: 'final' },
       );
@@ -512,7 +538,7 @@ await test('stream 模式: 请求级 signal 在 final 暂存后中止 → 不补
     requestSignal: requestAbort.signal,
     simulate: async (c) => {
       await c.replyOptions?.onPartialReply?.({ text: '这是回答全文' });
-      await c.dispatcherOptions?.deliver?.(
+      await c.delivery?.deliver?.(
         { text: `这是回答全文\n${FOOTER}` },
         { kind: 'final' },
       );
@@ -539,7 +565,7 @@ await test('stream 模式: 请求级 signal 在 final 投递前中止 → 不吸
       // 合并 signal 先中止，框架仍投递非错误 final（竞态）——已取消的
       // 回复不得继续增长：absorb 跳过，footer 不进流
       requestAbort.abort();
-      await c.dispatcherOptions?.deliver?.(
+      await c.delivery?.deliver?.(
         { text: `这是回答全文\n${FOOTER}` },
         { kind: 'final' },
       );
@@ -565,7 +591,7 @@ await test('stream 模式: footer 吸收 update 被平台明确拒绝 → 流照
     failSecondUpdate: 'definitive',
     simulate: async (c) => {
       await c.replyOptions?.onPartialReply?.({ text: '这是回答全文' });
-      await c.dispatcherOptions?.deliver?.(
+      await c.delivery?.deliver?.(
         { text: `这是回答全文\n${FOOTER}` },
         { kind: 'final' },
       );
@@ -590,7 +616,7 @@ await test('stream 模式: footer 吸收 update 网络层失败（结果不明�
     failSecondUpdate: 'ambiguous',
     simulate: async (c) => {
       await c.replyOptions?.onPartialReply?.({ text: '这是回答全文' });
-      await c.dispatcherOptions?.deliver?.(
+      await c.delivery?.deliver?.(
         { text: `这是回答全文\n${FOOTER}` },
         { kind: 'final' },
       );
@@ -612,7 +638,7 @@ await test('非流式: final 文本（含 footer）原样单条发送（回归�
   const gw = await runDispatch({
     streaming: false,
     simulate: async (c) => {
-      await c.dispatcherOptions?.deliver?.(
+      await c.delivery?.deliver?.(
         { text: `这是回答全文\n${FOOTER}` },
         { kind: 'final' },
       );
@@ -713,7 +739,7 @@ await test('static: 多段 flush 后末段无 partial → final 正文整段补�
         await c.replyOptions?.onToolStart?.();
       }
       // 最终 600+ 字正文：框架没有送来任何 partial，只有 final payload 文本
-      await c.dispatcherOptions?.deliver?.({ text: FINAL_BODY }, { kind: 'final' });
+      await c.delivery?.deliver?.({ text: FINAL_BODY }, { kind: 'final' });
     },
   });
   assert.strictEqual(gw.sentTexts.length, 6, `5 段碎片 + 1 条最终正文，实际 ${gw.sentTexts.length} 条`);
@@ -732,7 +758,7 @@ await test('static: 末段正常有 partial → 不产生额外消息（回归�
       await c.replyOptions?.onPartialReply?.({ text: 'segA' });
       await c.replyOptions?.onToolStart?.();
       await c.replyOptions?.onPartialReply?.({ text: '最终正文' });
-      await c.dispatcherOptions?.deliver?.({ text: `最终正文\n${FOOTER}` }, { kind: 'final' });
+      await c.delivery?.deliver?.({ text: `最终正文\n${FOOTER}` }, { kind: 'final' });
     },
   });
   assert.strictEqual(gw.sentTexts.length, 2, `A 段 + 末段（含 footer）两条，不应有第三条，实际: ${JSON.stringify(gw.sentTexts.map((t) => t.length))}`);
@@ -745,7 +771,7 @@ await test('static: 补发后 dispatch 末尾差量兜底不重复补发（回�
     simulate: async (c) => {
       await c.replyOptions?.onPartialReply?.({ text: 'segA' });
       await c.replyOptions?.onToolStart?.();
-      await c.dispatcherOptions?.deliver?.({ text: FINAL_BODY }, { kind: 'final' });
+      await c.delivery?.deliver?.({ text: FINAL_BODY }, { kind: 'final' });
     },
   });
   assert.strictEqual(
@@ -764,7 +790,7 @@ await test('static: 请求级 signal 中止的 turn 不补发 final', async () =
       await c.replyOptions?.onPartialReply?.({ text: 'segA' });
       await c.replyOptions?.onToolStart?.();
       requestAbort.abort();
-      await c.dispatcherOptions?.deliver?.({ text: FINAL_BODY }, { kind: 'final' });
+      await c.delivery?.deliver?.({ text: FINAL_BODY }, { kind: 'final' });
     },
   });
   assert.ok(
@@ -778,7 +804,7 @@ await test('stream: final 与流内内容无关 → 维持丢弃（不因 #44 �
     streaming: { mode: 'stream' },
     simulate: async (c) => {
       await c.replyOptions?.onPartialReply?.({ text: '原始回答' });
-      await c.dispatcherOptions?.deliver?.({ text: '完全不同的最终回答' }, { kind: 'final' });
+      await c.delivery?.deliver?.({ text: '完全不同的最终回答' }, { kind: 'final' });
     },
   });
   assert.deepStrictEqual(

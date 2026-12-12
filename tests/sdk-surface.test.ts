@@ -565,12 +565,12 @@ group('能力声明与实现一致性');
 
 await test('声明 inlineButtons 则必须存在落地实现（renderPresentation）', async () => {
   const { qqbotAgentPromptAdapter } = await import('../src/agent-prompt-adapter.js');
-  const { qqbotMessageAdapter } = await import('../src/message-adapter.js');
+  const { qqbotChannelOutbound } = await import('../src/outbound-adapter.js');
   const caps = qqbotAgentPromptAdapter.messageToolCapabilities({
     cfg: undefined,
     accountId: null,
   }) as string[];
-  const outbound = qqbotMessageAdapter.outbound as unknown as Record<string, unknown>;
+  const outbound = qqbotChannelOutbound as unknown as Record<string, unknown>;
   if (caps.includes('inlineButtons')) {
     assert.equal(
       typeof outbound.renderPresentation,

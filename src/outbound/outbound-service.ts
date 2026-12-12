@@ -20,6 +20,12 @@ import {
   clearQuotaCacheForAccount,
 } from '../features/quota-manager.js';
 import { peekMsgIdReceivedAt } from '../features/msgid-cache.js';
+import {
+  classifySendFailure,
+  permanentLocalRejection,
+  type SendFailure,
+  type SendFailureKind,
+} from './send-failure.js';
 
 // ── Gateway 注册表（生命周期由 channel.ts 管理）──
 
@@ -210,6 +216,22 @@ export interface SendResult {
   error?: string;
   errorCode?: string;
   qqBizCode?: number;
+  /**
+   * 失败分类（issue #194）。
+   *
+   * - `not_dispatched` —— 确定没发出去，框架可安全重试；
+   * - `unknown` —— 结果不明，框架不得重试（重试可能给用户发两份）。
+   *
+   * 缺省（无 `error`）时无意义。
+   */
+  failure?: SendFailureKind;
+  /**
+   * 永久性本地预检拒绝（issue #194）⇒ 框架不重试。
+   * 只用于「本地就注定失败」的拒绝（账号未运行 / 被动配额耗尽）。
+   */
+  permanent?: boolean;
+  /** 原始错误对象（保留 cause；不再被 `formatError` 吞掉） */
+  cause?: unknown;
 }
 
 // ── 公开 API（channel.ts / deliver-pipeline.ts 调用）──
@@ -243,7 +265,12 @@ export async function sendText(params: {
 }): Promise<SendResult> {
   const accountId = params.account.accountId;
   const resolved = resolveGatewayForSend(accountId);
-  if (!resolved) return { error: notRunningError(accountId) };
+  // 账号未运行 = 本地预检拒绝：确定没发出去，且**永久**（重试也不会变，
+  // 账号不会自己起来）⇒ 框架不重试（issue #194）。
+  if (!resolved) {
+    const message = notRunningError(accountId);
+    return failureResult(message, permanentLocalRejection(message));
+  }
   const target = parseTarget(params.to);
   const reservation = reservePassiveReply({
     replyToId: params.replyToId,
@@ -256,7 +283,9 @@ export async function sendText(params: {
   // passiveOnly：无存活锚点（无 msg_id 可挂 / 过期 / 判死）→ 不发送。
   // 绝不落到主动通道。
   if (params.passiveOnly && !reservation.msgId) {
-    return { error: 'passive-quota-exhausted' };
+    // 被动配额耗尽 = 本地预检拒绝：确定没发出去（根本没调网关），且重试
+    // 也不会变（配额窗口不会在本次投递内恢复）⇒ 框架不重试（issue #194）。
+    return failureResult('passive-quota-exhausted', permanentLocalRejection('passive-quota-exhausted'));
   }
   try {
     const result = await resolved.gw.sendText(target, params.text, {
@@ -270,7 +299,9 @@ export async function sendText(params: {
     return { messageId: result.id };
   } catch (err: unknown) {
     reservation.rollback();
-    return formatError(err);
+    // 保留原始 cause + 失败分类（issue #194）：「确定没发出去」与「结果不明」
+    // 在框架侧是两种完全不同的处置（可重试 vs 终态）。
+    return formatError(err, classifySendFailure(err));
   }
 }
 
@@ -286,7 +317,12 @@ export async function sendMedia(params: {
 }): Promise<SendResult> {
   const accountId = params.account.accountId;
   const resolved = resolveGatewayForSend(accountId);
-  if (!resolved) return { error: notRunningError(accountId) };
+  // 账号未运行 = 本地预检拒绝：确定没发出去，且**永久**（重试也不会变，
+  // 账号不会自己起来）⇒ 框架不重试（issue #194）。
+  if (!resolved) {
+    const message = notRunningError(accountId);
+    return failureResult(message, permanentLocalRejection(message));
+  }
   const target = parseTarget(params.to);
   const reservation = reservePassiveReply({
     replyToId: params.replyToId,
@@ -316,7 +352,9 @@ export async function sendMedia(params: {
     return { messageId: result.id };
   } catch (err: unknown) {
     reservation.rollback();
-    return formatError(err);
+    // 保留原始 cause + 失败分类（issue #194）：「确定没发出去」与「结果不明」
+    // 在框架侧是两种完全不同的处置（可重试 vs 终态）。
+    return formatError(err, classifySendFailure(err));
   }
 }
 
@@ -330,7 +368,12 @@ export async function sendVoice(params: {
 }): Promise<SendResult> {
   const accountId = params.account.accountId;
   const resolved = resolveGatewayForSend(accountId);
-  if (!resolved) return { error: notRunningError(accountId) };
+  // 账号未运行 = 本地预检拒绝：确定没发出去，且**永久**（重试也不会变，
+  // 账号不会自己起来）⇒ 框架不重试（issue #194）。
+  if (!resolved) {
+    const message = notRunningError(accountId);
+    return failureResult(message, permanentLocalRejection(message));
+  }
   const target = parseTarget(params.to);
   const reservation = reservePassiveReply({
     replyToId: params.replyToId,
@@ -344,7 +387,9 @@ export async function sendVoice(params: {
     return { messageId: result.id };
   } catch (err: unknown) {
     reservation.rollback();
-    return formatError(err);
+    // 保留原始 cause + 失败分类（issue #194）：「确定没发出去」与「结果不明」
+    // 在框架侧是两种完全不同的处置（可重试 vs 终态）。
+    return formatError(err, classifySendFailure(err));
   }
 }
 
@@ -358,7 +403,12 @@ export async function sendVideo(params: {
 }): Promise<SendResult> {
   const accountId = params.account.accountId;
   const resolved = resolveGatewayForSend(accountId);
-  if (!resolved) return { error: notRunningError(accountId) };
+  // 账号未运行 = 本地预检拒绝：确定没发出去，且**永久**（重试也不会变，
+  // 账号不会自己起来）⇒ 框架不重试（issue #194）。
+  if (!resolved) {
+    const message = notRunningError(accountId);
+    return failureResult(message, permanentLocalRejection(message));
+  }
   const target = parseTarget(params.to);
   const reservation = reservePassiveReply({
     replyToId: params.replyToId,
@@ -372,7 +422,9 @@ export async function sendVideo(params: {
     return { messageId: result.id };
   } catch (err: unknown) {
     reservation.rollback();
-    return formatError(err);
+    // 保留原始 cause + 失败分类（issue #194）：「确定没发出去」与「结果不明」
+    // 在框架侧是两种完全不同的处置（可重试 vs 终态）。
+    return formatError(err, classifySendFailure(err));
   }
 }
 
@@ -397,7 +449,8 @@ export class OutboundService {
       return { messageId: result.id };
     } catch (err: unknown) {
       reservation.rollback();
-      return formatError(err);
+      // 保留原始 cause + 失败分类（issue #194）
+      return formatError(err, classifySendFailure(err));
     }
   }
 
@@ -430,7 +483,8 @@ export class OutboundService {
       return { messageId: result.id };
     } catch (err: unknown) {
       reservation.rollback();
-      return formatError(err);
+      // 保留原始 cause + 失败分类（issue #194）
+      return formatError(err, classifySendFailure(err));
     }
   }
 }
@@ -447,9 +501,14 @@ function resolveVoiceSource(source: string): { url?: string; base64?: string; lo
   return { base64: source };
 }
 
-function formatError(err: unknown): SendResult {
+function formatError(err: unknown, failure: SendFailure): SendResult {
+  const result: SendResult = {
+    error: err instanceof Error ? err.message : String(err),
+    failure: failure.failure,
+    permanent: failure.permanent,
+    cause: failure.cause,
+  };
   if (err instanceof Error) {
-    const result: SendResult = { error: err.message };
     if ('code' in err) result.errorCode = String((err as any).code);
     if ('qqBizCode' in err) result.qqBizCode = (err as any).qqBizCode;
     // SDK ApiError 的业务码字段名是 `bizCode`（不是 `qqBizCode`）——不补这行
@@ -458,7 +517,21 @@ function formatError(err: unknown): SendResult {
     if ('bizCode' in err && typeof (err as any).bizCode === 'number') {
       result.qqBizCode = (err as any).bizCode;
     }
-    return result;
   }
-  return { error: String(err) };
+  return result;
+}
+
+/**
+ * 构造「纯本地预检拒绝」的失败结果（issue #194）。
+ *
+ * 这类失败**根本没碰平台**⇒ 确定没发出去。`permanent` 标记让调用方在
+ * 抛错时带 `retryable: false`，框架据此不再重试注定失败的发送。
+ */
+function failureResult(message: string, failure: SendFailure): SendResult {
+  return {
+    error: message,
+    failure: failure.failure,
+    permanent: failure.permanent,
+    cause: failure.cause,
+  };
 }

@@ -449,8 +449,8 @@ export async function dispatchToOpenClaw(
 
   dlog?.debug(`received sender=${envelope.senderId} scope=${envelope.chatScope} msgId=${envelope.messageId}`);
 
-  if (!adapters.inboundRun || !adapters.dispatchReply) {
-    dlog?.error(`runtime adapter inboundRun/dispatchReply not available (openclaw=${adapters.version}, requires >=2026.11.12)`);
+  if (!adapters.inboundRun || !adapters.dispatchInbound) {
+    dlog?.error(`runtime adapter inboundRun/inbound.dispatch not available (openclaw=${adapters.version}, requires >=2026.11.12)`);
     return;
   }
 
@@ -597,7 +597,6 @@ export async function dispatchToOpenClaw(
       `mergeStrategy=${groupCfg?.coalesce.strategy ?? 'framework'}); plugin-side batching handles cross-sender merges`,
     );
   }
-  const storePath = adapters.resolveStorePath?.((cfg as any)?.session?.store, { agentId }) ?? '';
 
   // ── channelIngress admission evidence（issue #116）──
   // openclaw 11.5+ 的 sessions_spawn 派发守卫要求 context 携带 owner 绑定的
@@ -1198,6 +1197,24 @@ export async function dispatchToOpenClaw(
       // 结算时刻结果不明 ⇒ deliverHandler 对本次调用回传 undefined（框架维持 delivered 记法）
       delivery.threw = true;
       dlog?.error(`deliver error: ${err instanceof Error ? err.message : String(err)}`);
+      // 交给**框架**判定失败语义（issue #194）。
+      //
+      // 抛出的错误类型决定 core 怎么处置本次投递：
+      // - `PlatformMessageNotDispatchedError`（retryable）⇒ 确定没发出去，
+      //   core 保留 pending final delivery（可重试）；
+      // - `PlatformMessageNotDispatchedError`（retryable:false）⇒ 平台/本地
+      //   明确拒绝，终态，core 不再重试注定失败的发送；
+      // - partial-delivery error ⇒ 已发出部分内容，core 记 `partial_failed`
+      //   并保留已接受的消息 id；
+      // - 其它错误 ⇒ 结果不明，core 记 `unknown`（不重试，避免重复投递）。
+      //
+      // 吞掉它 = core 只能看到「不可见」，重试与否全靠猜——这正是 durable
+      // 队列会反复重试注定失败的发送（或丢掉本该重试的发送）的根因。
+      //
+      // 逐 payload 抛出不影响后续 payload：框架的 reply dispatcher 在
+      // **每次 deliver 调用**外层都有 catch（openclaw
+      // `dist/reply-dispatcher-*.mjs` 的 `deliverOnce`），失败只结算本次。
+      throw err;
     }
   };
 
@@ -1233,7 +1250,12 @@ export async function dispatchToOpenClaw(
         admission,
         abortSignal: interruptible ? turnAbort.signal : undefined,
         onAdopted: () => {
-          dlog?.debug(`turn adopted (exclusive, ${isGroup ? 'group' : 'c2c'}) sessionKey=${route.sessionKey}`);
+          // routed 路径下 core 也会在 **dispatch 被跳过**（outbound echo /
+          // bot-loop 保护）时回调本钩子（core 侧
+          // `runDispatchLifecycle.onDispatchSkipped → onAdopted`）——
+          // 两种情形的共同点是「turn 已经终局、回复车道不会再有后续」，
+          // 故都放行防抖链。
+          dlog?.debug(`turn in reply lane (exclusive, ${isGroup ? 'group' : 'c2c'}) sessionKey=${route.sessionKey}`);
           notifyTurnSubmitted();
         },
         onDeferred: () => {
@@ -1353,115 +1375,115 @@ export async function dispatchToOpenClaw(
         resolveTurn: (_input: unknown, _eventClass: unknown, _preflight: unknown) => ({
           channel: 'qqbot',
           accountId: routeAccountId,
-          routeSessionKey: route.sessionKey,
-          storePath,
+          cfg,
+          // routed 路径（issue #196）：core 见到 `route` 且结果里**没有**
+          // `runDispatch` ⇒ 走 dispatchRoutedChannelTurn（mode='routed-delivery'）
+          // ——core 独占 message_sending（hook 可取消整条 payload）、durable
+          // 分支与 delivery custody；插件只负责「把一条 payload 发出去」。
+          //
+          // `route.sessionKey` / `route.agentId` 同时决定 core 侧的
+          // routeSessionKey 与 storePath（core 用与插件同一套
+          // resolveSessionStorePathCore 口径算）⇒ agentId 必须与插件自己
+          // 算 storePath 时用的是同一个值（见上方 agentId 归一）。
+          route: { agentId, sessionKey: route.sessionKey },
           ctxPayload,
-          recordInboundSession: adapters.recordInboundSession,
           record: {
             onRecordError: (err: unknown) => {
               dlog?.error(`Session record error: ${err}`);
             },
           },
-          runDispatchLifecycle: {
-            // 同一 lifecycle 对象必须同时出现在 runDispatchLifecycle 与
-            // replyOptions.turnAdoptionLifecycle（框架校验所有权一致性）。
-            turnAdoptionLifecycle,
-            onDispatchSkipped: (reason: string) => {
-              dlog?.info(`dispatch skipped reason=${reason} sessionKey=${sessionKeyDigest(route.sessionKey)}`);
+          delivery: {
+            // core 在每次 deliver 调用前跑 message_sending hook；命中取消时
+            // 整条 payload 被抑制（`suppression: cancelled_by_message_sending_hook`），
+            // 插件的 deliver 不会被调用——插件**不要**自己再实现一遍该 hook。
+            deliver: deliverHandler,
+            onError: (err: unknown) => {
+              dlog?.error(`delivery error: ${err instanceof Error ? err.message : String(err)}`);
             },
           },
-          runDispatch: () => {
-            return adapters.dispatchReply!({
-              ctx: ctxPayload,
-              cfg,
-              dispatcherOptions: {
-                deliver: deliverHandler,
+          replyOptions: {
+        abortSignal: combinedAbortSignal,
+        runId: envelope.messageId,
+        turnAdoptionLifecycle,
+        ...(queueModeOverride ? { queueModeOverride } : {}),
+        // 可见回复模式（对齐框架 source-reply-delivery-mode 的裁决）：
+        // - room_event turn → 严格投递（message_tool_only）：最终文本不投递，
+        //   发言必须走 message 工具
+        // - user_request turn → 按 messages.groupChat.visibleReplies 走
+        //   （默认 automatic = 现状：最终文本自动投递）
+        // 传 undefined 时框架会按自己的配置裁决，这里显式传是为了让
+        // "房间静默"这件事在插件侧可断言、可观测。
+        ...(turnVisibleReplies === 'message_tool'
+          ? { sourceReplyDeliveryMode: 'message_tool_only' as const }
+          : {}),
+        ...(streamingController?.isStaticSendMode
+          ? {
+              // 对齐 telegram 模式一：显式关掉 SDK block streaming，绕开 coalescer
+              // （minChars=800/idleMs=1000 的 buffer 会造成文本延迟）。
+              // 文本由 onPartialReply 累积，边界由 onToolStart 自己监听 flush。
+              disableBlockStreaming: true,
+              // 让 onToolStart 在 verbose 关闭时也能触发
+              // （默认受 requiresToolSummaryVisibility 门控，verbose off 时不触发）
+              allowToolLifecycleWhenProgressHidden: true,
+              // 工具【开始执行前】触发：把已累积的上一段文本立即发出
+              // （不等工具执行完，对齐 telegram prepareAnswerLaneForToolProgress）。
+              // 已取消的 turn（评审意见 3）：中止信号已置位时不再承接/发送。
+              onToolStart: async () => {
+                if (combinedAbortSignal.aborted) return;
+                await streamingController.flushSegment({ signal: combinedAbortSignal });
               },
-              replyOptions: {
-                abortSignal: combinedAbortSignal,
-                runId: envelope.messageId,
-                turnAdoptionLifecycle,
-                ...(queueModeOverride ? { queueModeOverride } : {}),
-                // 可见回复模式（对齐框架 source-reply-delivery-mode 的裁决）：
-                // - room_event turn → 严格投递（message_tool_only）：最终文本不投递，
-                //   发言必须走 message 工具
-                // - user_request turn → 按 messages.groupChat.visibleReplies 走
-                //   （默认 automatic = 现状：最终文本自动投递）
-                // 传 undefined 时框架会按自己的配置裁决，这里显式传是为了让
-                // "房间静默"这件事在插件侧可断言、可观测。
-                ...(turnVisibleReplies === 'message_tool'
-                  ? { sourceReplyDeliveryMode: 'message_tool_only' as const }
-                  : {}),
-                ...(streamingController?.isStaticSendMode
-                  ? {
-                      // 对齐 telegram 模式一：显式关掉 SDK block streaming，绕开 coalescer
-                      // （minChars=800/idleMs=1000 的 buffer 会造成文本延迟）。
-                      // 文本由 onPartialReply 累积，边界由 onToolStart 自己监听 flush。
-                      disableBlockStreaming: true,
-                      // 让 onToolStart 在 verbose 关闭时也能触发
-                      // （默认受 requiresToolSummaryVisibility 门控，verbose off 时不触发）
-                      allowToolLifecycleWhenProgressHidden: true,
-                      // 工具【开始执行前】触发：把已累积的上一段文本立即发出
-                      // （不等工具执行完，对齐 telegram prepareAnswerLaneForToolProgress）。
-                      // 已取消的 turn（评审意见 3）：中止信号已置位时不再承接/发送。
-                      onToolStart: async () => {
-                        if (combinedAbortSignal.aborted) return;
-                        await streamingController.flushSegment({ signal: combinedAbortSignal });
-                      },
-                    }
-                  : {}),
-                ...(streamingController
-                  ? {
-                      onPartialReply: async (p: { text?: string }) => {
-                        if (p.text && !combinedAbortSignal.aborted) {
-                          // signal 传入：回调入队后、执行前仍可能中止（TOCTOU），
-                          // controller 内在实际执行时复查（PR #81 评审 N2）
-                          await streamingController.onPartialReply(p.text, { signal: combinedAbortSignal });
-                        }
-                      },
-                      // 兜底：block 信号未覆盖的边界（如部分 provider 不发 text_end）
-                      // 仍由 onAssistantMessageStart 触发分段。
-                      // static 模式 = 固化上一段；stream 模式 = 封口上一段
-                      // （整段保留、拼进同一条消息），两种模式都不再靠长度
-                      // 启发式猜边界（issue #67）。已取消的 turn 同样不承接（评审意见 3）。
-                      onAssistantMessageStart: streamingController.isStaticSendMode
-                        ? async () => {
-                            if (combinedAbortSignal.aborted) return;
-                            await streamingController.flushSegment({ signal: combinedAbortSignal });
-                          }
-                        : async () => {
-                            if (combinedAbortSignal.aborted) return;
-                            await streamingController.beginSegment({ signal: combinedAbortSignal });
-                          },
-                    }
-                  : {}),
-                ...(progressPublisher
-                  ? {
-                      // progress_card 卡片快照：每次步骤更新发一条独立消息
-                      // （渲染/节流/配额语义见 progress-card-publisher.ts 头注释）
-                      onPlanUpdate: async (p: {
-                        phase?: string;
-                        title?: string;
-                        explanation?: string;
-                        // 契约字段：note 形态（markdown-only）投影的 "plain"
-                        // 标记——与 PlanUpdatePayload 保持一致，将来重构做字段
-                        // 挑选时不静默丢字段（评审 #87-F3）
-                        explanationFormat?: string;
-                        source?: string;
-                        steps?: Array<{ step?: unknown; status?: unknown }>;
-                      }) => {
-                        await progressPublisher.onPlanUpdate(p);
-                      },
-                      // 解锁 verbose 关闭时的 plan 回调转发（quiet channel-owned
-                      // progress 标志）。该标志本身不抑制任何框架行为——插件
-                      // 未注册 onApprovalEvent/onPatchSummary，解锁对其是 no-op；
-                      // 抑制框架默认计划状态消息的是另一个标志（刻意不传，
-                      // verbose 用户的工具进度状态消息现状保持不变）。
-                      suppressDefaultToolProgressMessages: true,
-                    }
-                  : {}),
+            }
+          : {}),
+        ...(streamingController
+          ? {
+              onPartialReply: async (p: { text?: string }) => {
+                if (p.text && !combinedAbortSignal.aborted) {
+                  // signal 传入：回调入队后、执行前仍可能中止（TOCTOU），
+                  // controller 内在实际执行时复查（PR #81 评审 N2）
+                  await streamingController.onPartialReply(p.text, { signal: combinedAbortSignal });
+                }
               },
-            });
+              // 兜底：block 信号未覆盖的边界（如部分 provider 不发 text_end）
+              // 仍由 onAssistantMessageStart 触发分段。
+              // static 模式 = 固化上一段；stream 模式 = 封口上一段
+              // （整段保留、拼进同一条消息），两种模式都不再靠长度
+              // 启发式猜边界（issue #67）。已取消的 turn 同样不承接（评审意见 3）。
+              onAssistantMessageStart: streamingController.isStaticSendMode
+                ? async () => {
+                    if (combinedAbortSignal.aborted) return;
+                    await streamingController.flushSegment({ signal: combinedAbortSignal });
+                  }
+                : async () => {
+                    if (combinedAbortSignal.aborted) return;
+                    await streamingController.beginSegment({ signal: combinedAbortSignal });
+                  },
+            }
+          : {}),
+        ...(progressPublisher
+          ? {
+              // progress_card 卡片快照：每次步骤更新发一条独立消息
+              // （渲染/节流/配额语义见 progress-card-publisher.ts 头注释）
+              onPlanUpdate: async (p: {
+                phase?: string;
+                title?: string;
+                explanation?: string;
+                // 契约字段：note 形态（markdown-only）投影的 "plain"
+                // 标记——与 PlanUpdatePayload 保持一致，将来重构做字段
+                // 挑选时不静默丢字段（评审 #87-F3）
+                explanationFormat?: string;
+                source?: string;
+                steps?: Array<{ step?: unknown; status?: unknown }>;
+              }) => {
+                await progressPublisher.onPlanUpdate(p);
+              },
+              // 解锁 verbose 关闭时的 plan 回调转发（quiet channel-owned
+              // progress 标志）。该标志本身不抑制任何框架行为——插件
+              // 未注册 onApprovalEvent/onPatchSummary，解锁对其是 no-op；
+              // 抑制框架默认计划状态消息的是另一个标志（刻意不传，
+              // verbose 用户的工具进度状态消息现状保持不变）。
+              suppressDefaultToolProgressMessages: true,
+            }
+          : {}),
           },
         }),
       },

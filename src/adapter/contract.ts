@@ -19,8 +19,10 @@ const REQUIRED: ApiProbe[] = [];
 
 const OPTIONAL: ApiProbe[] = [
   {
-    name: 'channel.reply.dispatchReplyWithBufferedBlockDispatcher',
-    probe: (rt) => typeof (rt as any).channel?.reply?.dispatchReplyWithBufferedBlockDispatcher === 'function',
+    // issue #196：入站回复已迁到 routed 派发（core 独占 message_sending /
+    // durable 分支 / delivery custody）。
+    name: 'channel.inbound.dispatch',
+    probe: (rt) => typeof (rt as any).channel?.inbound?.dispatch === 'function',
   },
   { name: 'channel.inbound.run (degraded)', probe: (rt) => typeof (rt as any).channel?.inbound?.run === 'function' },
   { name: 'channel.inbound.buildContext', probe: (rt) => typeof (rt as any).channel?.inbound?.buildContext === 'function' },

@@ -13,6 +13,8 @@
  *   3. 纯文本回复 — 走 debounce 合并
  */
 import { sendMedia } from './media-send.js';
+import { createChannelDeliveryAccumulator } from 'openclaw/plugin-sdk/channel-outbound';
+import { throwSendFailure } from './send-failure.js';
 import type { MediaKind, SendResult } from './outbound-service.js';
 import type { DeliverDebouncer } from './debounce.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
@@ -130,14 +132,31 @@ export async function deliverReply(
 
   // ── Layer 2: 媒体发送 ──
   if (hasMedia) {
-    await sendMediaUrls(ctx, mediaUrls);
+    // 媒体发送失败**不立即抛**：正文还要发（用户至少拿到正文 + 失败提示）。
+    // 媒体结果收进 outcome，等正文发完再决定抛什么（issue #194）。
+    const outcome = await sendMediaUrls(ctx, mediaUrls);
     // 附带文本一并发送
     if (text) {
       const result = await ctx.sendText(ctx.qualifiedTarget, text);
       if (result.error) {
         ctx.log?.error(`[media] sendText failed: ${result.error}`);
+        outcome.textFailure = result;
+      } else {
+        // 正文已成功送达 ⇒ 这是「部分可见」的证据，必须计入 accepted +
+        // accumulator（issue #194 审查回归）：
+        // 否则「媒体被平台业务拒绝（not_dispatched / 可重试）+ 正文成功」
+        // 会被 throwDeliveryOutcome 判成 accepted=0 ⇒ 抛 retryable 的
+        // PlatformMessageNotDispatchedError ⇒ core 以为「什么都没发出去」而
+        // 重试整条 payload ⇒ 用户重复收到正文。计入后走 partialError，core
+        // 记 partial_failed 并保留已送达的正文 id，不再重试。
+        outcome.accepted++;
+        outcome.accumulator.add({
+          channel: 'qqbot' as const,
+          ...(result.messageId ? { messageId: result.messageId } : {}),
+        });
       }
     }
+    throwDeliveryOutcome(outcome, ctx);
     return;
   }
 
@@ -145,12 +164,66 @@ export async function deliverReply(
   if (!text) return;
 
   if (ctx.debouncer) {
-    await ctx.debouncer.enqueue(ctx.qualifiedTarget, text);
+    const result = await ctx.debouncer.enqueue(ctx.qualifiedTarget, text);
+    if (result?.error) {
+      ctx.log?.error(`[text] sendText failed: ${result.error}`);
+      throwSendFailure(result);
+    }
   } else {
     const result = await ctx.sendText(ctx.qualifiedTarget, text);
     if (result.error) {
       ctx.log?.error(`[text] sendText failed: ${result.error}`);
+      // 交给框架判定（issue #194）：错误类型决定 core 记「可重试的未派发」
+      // 还是「结果不明」。吞掉它 = core 只能记「不可见」，重试与否全靠猜。
+      throwSendFailure(result);
     }
+  }
+}
+
+/**
+ * 一次媒体投递的结果（issue #194）。
+ *
+ * - `accepted` —— 平台已接受的可见内容条数（媒体 + 随附正文 + 媒体失败提示；
+ *   三者任一成功即构成「部分可见」的证据，防止 core 重投已送达的内容）；
+ * - `failed` —— 失败的媒体条数；
+ * - `firstError` —— 首个失败的原始结果（用于抛可判定的错误）；
+ * - `textFailure` —— 正文发送失败的结果（媒体路径下正文是第二段发送）；
+ * - `partialError` —— 已接受部分对应的 partial-delivery error（accepted > 0）。
+ */
+interface MediaSendOutcome {
+  accepted: number;
+  failed: number;
+  firstError?: SendResult;
+  textFailure?: SendResult;
+  /** 已接受部分的收集器（accepted > 0 时用它构造 partial-delivery error） */
+  accumulator: ReturnType<typeof createChannelDeliveryAccumulator>;
+}
+
+/**
+ * 媒体路径的最终处置（issue #194）。
+ *
+ * 1. 有内容已被平台接受（媒体或正文）⇒ 抛 partial-delivery error：core 据此
+ *    把本次投递记成 `partial_failed`，并保留已接受的消息 id——否则「用户看到
+ *    了一半」会被记成普通失败/不可见，已发出的消息 id 也丢了；
+ * 2. 什么都没发出去 ⇒ 抛可判定的错误（确定没发出去 ⇒ not_dispatched；
+ *    结果不明 ⇒ 原样抛）。
+ */
+function throwDeliveryOutcome(outcome: MediaSendOutcome, ctx: DeliverContext): void {
+  const hadFailure = outcome.failed > 0 || !!outcome.textFailure;
+  if (!hadFailure) return;
+  if (outcome.accepted > 0) {
+    // 已有内容被平台接受 ⇒ 部分投递：把已接受的部分作为证据交给框架
+    const cause = outcome.textFailure?.error
+      ?? outcome.firstError?.error
+      ?? 'media delivery partially failed';
+    throw outcome.accumulator.partialError(new Error(cause));
+  }
+  const failure = outcome.textFailure ?? outcome.firstError;
+  if (failure?.error) {
+    throwSendFailure(failure);
+  }
+  if (outcome.failed > 0) {
+    ctx.log?.error(`[media] ${outcome.failed} media send(s) failed`);
   }
 }
 
@@ -165,8 +238,12 @@ export function formatMediaFailureNotice(failed: number, total: number): string 
 
 // ── 媒体批量发送 ──
 
-async function sendMediaUrls(ctx: DeliverContext, urls: string[]): Promise<void> {
+async function sendMediaUrls(ctx: DeliverContext, urls: string[]): Promise<MediaSendOutcome> {
   const failedUrls: string[] = [];
+  // 累积「平台已接受」的媒体发送（issue #194）：部分可见后失败时，框架据此
+  // 记 `partial_failed` 并保留已接受的消息 id，而不是把整次投递记成普通失败。
+  const accumulator = createChannelDeliveryAccumulator({ kind: 'media' });
+  const outcome: MediaSendOutcome = { accepted: 0, failed: 0, accumulator };
   for (const url of urls) {
     const result = await sendMedia({
       to: ctx.qualifiedTarget,
@@ -182,7 +259,15 @@ async function sendMediaUrls(ctx: DeliverContext, urls: string[]): Promise<void>
     if (result.error) {
       ctx.log?.error(`[media] ${result.error}`);
       failedUrls.push(url);
+      outcome.failed++;
+      outcome.firstError ??= result;
+      continue;
     }
+    outcome.accepted++;
+    accumulator.add({
+      channel: 'qqbot' as const,
+      ...(result.messageId ? { messageId: result.messageId } : {}),
+    });
   }
 
   // 媒体发送失败时通知用户（辅助提示：进发送结算、不进正文 content——
@@ -194,8 +279,19 @@ async function sendMediaUrls(ctx: DeliverContext, urls: string[]): Promise<void>
     const textResult = await ctx.sendText(ctx.qualifiedTarget, failMsg, { auxiliary: true });
     if (textResult.error) {
       ctx.log?.error(`[media] failed to send failure notification: ${textResult.error}`);
+    } else {
+      // issue #194 审查回归（发现 3）：失败提示是**用户可见的已送达内容**。
+      // 不计入 ⇒ 「媒体 not_dispatched + 提示成功 + 无正文」被判 accepted=0
+      // ⇒ 抛 retryable not_dispatched ⇒ core 重投整条 payload ⇒ 提示在
+      // 退避重试中被反复发送。计入后走 partialError，不再重试。
+      outcome.accepted++;
+      accumulator.add({
+        channel: 'qqbot' as const,
+        ...(textResult.messageId ? { messageId: textResult.messageId } : {}),
+      });
     }
   }
+  return outcome;
 }
 
 // ── 语音意图处理 ──
