@@ -38,6 +38,8 @@ import {
 } from '../features/quota-manager.js';
 import { recordProactiveSend } from '../features/proactive-budget.js';
 import { evictMsgId } from '../features/msgid-cache.js';
+import { reservePassiveReplyQuota } from '../features/passive-reserve.js';
+import { classifySendFailure } from '../outbound/send-failure.js';
 import { notifyOutboundMessageSent } from '../features/typing-refresh.js';
 import { installWebhookDispatchTracking, makeTrackedListener } from '../features/webhook-dispatch-tracker.js';
 
@@ -311,13 +313,33 @@ export class QQBotGateway {
       return result;
     } catch (err) {
       // 平台拒收 keyboard（例如格式不被接受、按钮数量超限）时，**降级为
-      // 不带键盘重发一次**——正文绝不能因为按钮失败而丢失。降级重发仍走
-      // 同一锚点与配额，不额外消耗被动配额（不重复 reservePassiveReply）。
-      if (keyboard && resolved.msgId) {
-        const degraded = await this.sendTextWithoutKeyboard(resolved, text, msgSeq);
-        if (degraded) {
-          this.notifyTypingRefresh(target);
-          return degraded;
+      // 不带键盘重发一次**——正文绝不能因为按钮失败而丢失。
+      //
+      // ⚠️ 两个门槛（PR-3 阶段 2 修正，原实现两条都缺）：
+      // ① 只在「确定没发出去」（not_dispatched，见 outbound/send-failure.ts
+      //    的三态分类）时降级。失败结果不明（网络/超时/5xx）或明确已发出
+      //    （201/202 异步受理、msg_seq 去重 40054005）时，消息可能已经在
+      //    用户手里——降级重发就是让用户收到两条。
+      // ② 降级重发用**新 msg_seq**（走 reservePassiveReplyQuota 预留唯一入口
+      //    发号）：探针实测相同 msg_id+msg_seq 重发必然返回 40054005——原实现
+      //    用同一个 seq 重发，等于自造一次平台拒绝，这条兜底从未真正成功过。
+      if (keyboard && resolved.msgId && classifySendFailure(err).failure === 'not_dispatched') {
+        const degradedReservation = reservePassiveReplyQuota({
+          accountId: this.account.accountId,
+          msgId: resolved.msgId,
+          scope: target.scope,
+          targetId: target.targetId,
+          log: this.log,
+        });
+        if (degradedReservation.canReply) {
+          const degraded = await this.sendTextWithoutKeyboard(resolved, text, degradedReservation.seq ?? msgSeq);
+          if (degraded) {
+            rollback(); // 首次尝试失败：回滚它的观测计数（降级重发这次保留）
+            this.notifyTypingRefresh(target);
+            return degraded;
+          }
+          // 降级重发也失败：回滚降级这次发号带来的计数，走原错误路径
+          degradedReservation.rollback();
         }
       }
       const retried = await this.retryOnDeadAnchor(err, {

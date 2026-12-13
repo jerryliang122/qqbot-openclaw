@@ -55,6 +55,10 @@
   - **已知的边界（不在本阶段修）**：跨 scope 消费时 `passive-reserve` 的 `receivedAt` 回查（`peekMsgIdReceivedAt`）仍按 target scope+targetId 查 msgid-cache ——群锚点被私聊消费且配额条目恰好被容量淘汰时查不到接收时刻 ⇒ 走「拒绝重建」降级主动（诚实失败，不静默造假）；msgid-cache 登记簿的 `evictMsgId` 同样按 target scope 查，跨 scope 时剔不掉旧条目（无行为影响，判死由配额条目承担）。
   - **`event_id` 第二锚点明确排除**（SDK 1.1.0 起可作被动锚点）：`checkAndConsumePassiveReplyQuota` 留 TODO 写明排除原因（会把记账重构翻倍）与未来纳入要动的六处。守卫：`tests/anchor-scope-accounting.test.ts`。
 
+- **键盘拒收的降级重发：加「确定没发出去」门槛 + 改用新 msg_seq**（`gateway/qqbot-gateway.ts` 的 `sendText` catch 块）。原实现**对任何异常都降级**且**用同一个 msg_seq 重发**——两个缺陷叠加的后果：超时/结果不明时降级重发可能让用户收到两条；相同 msg_id+msg_seq 重发必然返回 40054005「消息被去重」（2026-12-13 探针实测）⇒ 这条兜底路径**每次都自造一次平台拒绝、从未真正成功过**，而且首次发送其实成功时插件还会把「已送达」报成失败。
+  - 现在：① 只在失败分类为 `not_dispatched`（明确没发出去，见上面三态条目）时降级——结果不明 / 明确已发出一律不降级、原错误上抛；② 降级重发走 `reservePassiveReplyQuota`（预留唯一入口）发**新 msg_seq**；锚点不可用（判死/过期/无 receivedAt 可诚实重建）⇒ 不降级，按原错误走。发号成功但降级重发失败时回滚该次观测计数；降级重发成功时回滚首次尝试的观测计数（保留降级这次的）。
+  - 守卫：`tests/keyboard-degraded-resend.test.ts`（业务拒绝 ⇒ 降级且 seq 前进；超时 / 40054005 / 网络错 ⇒ 不降级；锚点判死 ⇒ 不降级）。
+
 ### 新增
 
 - **deliver 回传投递结果（同步发送路径，媒体可观测，防抖首条文本如实回传）**：钉版框架对 deliver 返回值的结算规则是「非对象一律记 `delivered`」——此前 `deliverHandler` 恒返回 `void`，底层发送失败时框架侧仍记已投递，失败只是插件本地计数。现在 `deliverHandler` 按「本次调用内实际发生的事」回传框架 `ChannelDeliveryResult` 的子集：**有观测到的同步发送成功 ⇒ `{ messageIds, visibleReplySent: true }`**（成功的 messageId 去重、跳过 undefined；媒体发送由 `onSendResult` 回报钩子观测；**防抖窗口首条文本在 deliver 返回前已实际发出**——`enqueue` 在 flush 后才 resolve——其结果同样如实回传）；**无并入、观测到的同步发送全部失败 ⇒ `{ visibleReplySent: false }`**（框架不再记成功 message_sent）；**并入防抖窗口的后续文本 / 存在不可观测的委托发送（流式控制器承接）/ 无任何发送（空 payload、turn 取消、文本去重跳过）/ deliver 抛错 ⇒ `undefined`**（框架记 delivered，与改动前一致）。实现按调用作用域收集——每次调用浅拷贝 deliverCtx，包装 `sendText` / `sendMedia`（先调原函数、登记结果、原样返回）、提供 `onSendResult` 回报钩子（`sendMediaUrls` / `forwardMediaUrls` 直接调模块级 `sendMedia` 的发送经此登记，成功与失败都报）、包装 `debouncer.enqueue`（登记首条文本的 flush 结果）——多次 deliver 调用交错互不污染。钩子**只做登记，不改任何计数**。修复评审发现的假「不可见」：媒体成功 + 文本失败此前会误报 `false`，现在如实回传 `true` + 媒体 ID；流式控制器承接的调用一律不回传 `false`。
