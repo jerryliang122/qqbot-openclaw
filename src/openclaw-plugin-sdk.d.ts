@@ -288,14 +288,38 @@ declare module "openclaw/plugin-sdk" {
 
   /**
    * 频道插件 Outbound 接口
+   *
+   * ⚠️ 本段是**本地 ambient 影子类型**（openclaw 发布包未提供裸
+   * `openclaw/plugin-sdk` 子路径的 .d.ts）。真实契约以安装包里的
+   * `openclaw/plugin-sdk/channel-core` 为准——本仓库实际装配走的是该真实
+   * 子路径（`src/channel.ts` 从 `openclaw/plugin-sdk/channel-core` 导入
+   * `createChatChannelPlugin`），本段只用于本仓零散引用。
+   * 钉版 2026.12.10 的真实 `ChannelOutboundAdapter`：
+   * `deliveryMode: "direct" | "gateway" | "hybrid"`（**没有 "queued"**），
+   * `resolveTarget` 为**同步**钩子（返回 `{ok:true,to} | {ok:false,error}`，
+   * 不是 Promise）。
    */
   export interface ChannelPluginOutbound {
-    deliveryMode?: "direct" | "queued";
+    deliveryMode?: "direct" | "gateway" | "hybrid";
     chunker?: (text: string, limit: number) => string[];
     chunkerMode?: "markdown" | "plain";
     textChunkLimit?: number;
     sendText?: (ctx: SendTextContext) => Promise<SendTextResult>;
     sendMedia?: (ctx: SendMediaContext) => Promise<SendTextResult>;
+    /**
+     * 出站目标白名单闸门（钉版 2026.12.10）：core 在插件不实现该钩子时
+     * 只看 `to` 非空即放行，通道的 allowFrom / groupAllowFrom 不参与
+     * 出站判定。同步返回；放行时必须原样回传 `to`。
+     */
+    resolveTarget?: (params: {
+      cfg?: OpenClawConfig;
+      to?: string;
+      allowFrom?: string[];
+      accountId?: string | null;
+      mode?: "explicit" | "implicit" | "heartbeat";
+    }) =>
+      | { ok: true; to: string }
+      | { ok: false; error: Error };
     [key: string]: unknown;
   }
 
@@ -562,7 +586,7 @@ declare module "openclaw/plugin-sdk/text-utility-runtime" {
 // 2026.10.5 新增子路径。openclaw 发布包同样显式排除其 .d.ts（exports 里也没有
 // "types" 条件），故 TS 消费方必须自带 ambient 声明，否则 typecheck 报 TS7016。
 // 运行时导出：findGraphemeChunkEnd（按字形簇切块，emoji/ZWJ/组合符号不被切开）。
-// 地板已抬至 2026.11.12（该子路径恒在，2026-11-29 在 11.12 上复核仍在），但运行时仍保留能力探测 + 回退，
+// 地板已抬至 2026.12.10（该子路径恒在，2026-11-29 在 11.12 上复核仍在），但运行时仍保留能力探测 + 回退，
 // 见 src/outbound/grapheme.ts。
 declare module "openclaw/plugin-sdk/text-grapheme" {
   /**
