@@ -5,11 +5,12 @@
  * - 续期间隔钳制（QPS 约束：不低于 20s）
  * - 中间件行为：C2C-only、首次立即发送、完成后清理定时器、
  *   **锚点过期/判死 ⇒ 本轮停发（绝不降级为主动形态）**、
- *   平台拒收（40034005）⇒ 停发 + 标记死锚点
+ *   平台拒收（过期码）⇒ 停发 + 标记死锚点
  * - 出站消息后 5s 补发续期（QQ 客户端收到消息会终止输入状态显示），
  *   任务完成后不再补发；补发同样受 20s QPS 间距保护
  * - 反应式配额：typing 不占回复额度（平台探针实测），仅锚点存活探测
- *   （probePassiveAnchorAlive），续期次数不因「文档上限」失效
+ *   （quota-manager 的 checkPassiveReplyQuota——判活的唯一事实源），
+ *   续期次数不因「文档上限」失效
  *
  * 运行方式: npx tsx tests/typing-indicator.test.ts
  */
@@ -20,11 +21,11 @@ import {
   MIN_TYPING_INTERVAL_MS,
   POST_MESSAGE_REFRESH_DELAY_MS,
 } from '../src/middleware/typing.js';
-import { probePassiveAnchorAlive } from '../src/outbound/outbound-service.js';
 import {
   registerMsgIdWindow,
   invalidateMsgIdQuota,
   checkAndConsumePassiveReplyQuota,
+  checkPassiveReplyQuota,
   clearQuotaCache,
   __test_getQuotaCache,
 } from '../src/features/quota-manager.js';
@@ -105,7 +106,7 @@ await test('高于 20s 的配置保留原值', () => {
 group('锚点存活探测');
 
 await test('无 msgId 时无法走被动通道（探测返回 false）', () => {
-  assert.strictEqual(probePassiveAnchorAlive('acct-x', undefined), false);
+  assert.strictEqual(checkPassiveReplyQuota({ accountId: 'acct-x', msgId: undefined, scope: 'c2c' }), false);
 });
 
 group('中间件行为');
@@ -133,11 +134,14 @@ await test('C2C 消息立即发送一次（带 msg_id 被动发送），处理�
 });
 
 await test('锚点判死 → 本轮不再发送 typing（绝不降级为主动形态）', async () => {
-  // 反应式模型：次数不再阻断；判死锚点（平台 40034005/40034128）⇒ 本轮停发
+  // 反应式模型：次数不再阻断；判死锚点（平台过期码）⇒ 本轮停发
   clearQuotaCache();
   registerMsgIdWindow({ accountId: 'acct-c2', msgId: 'cm2', scope: 'c2c', receivedAt: Date.now() });
   invalidateMsgIdQuota({ accountId: 'acct-c2', msgId: 'cm2', scope: 'c2c' });
-  assert.strictEqual(probePassiveAnchorAlive('acct-c2', 'cm2'), false);
+  assert.strictEqual(
+    checkPassiveReplyQuota({ accountId: 'acct-c2', msgId: 'cm2', scope: 'c2c' }),
+    false,
+  );
   const calls: string[] = [];
   let nextCalled = false;
   const mw = c2cTypingIndicator({ accountId: 'acct-c2' });
@@ -276,6 +280,8 @@ await test('typing 不消耗 count：发送后观测计数不含 typing', async 
   assert.ok(!__test_getQuotaCache().has('acct-c4:c2c:cm4'), 'typing 不应创建配额条目');
 
   // 之后正文回复消耗 6 次（超文档上限 4）全部放行，count 只含正文消耗
+  // （生产等价形态：入站登记时预注册窗口——无 receivedAt 的重建会被拒绝）
+  registerMsgIdWindow({ accountId: 'acct-c4', msgId: 'cm4', scope: 'c2c', receivedAt: Date.now() });
   for (let i = 0; i < 6; i++) {
     assert.strictEqual(
       checkAndConsumePassiveReplyQuota({ accountId: 'acct-c4', msgId: 'cm4', scope: 'c2c' }).canReply,

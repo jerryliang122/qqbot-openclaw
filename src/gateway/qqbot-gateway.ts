@@ -3,7 +3,6 @@
  */
 import {
   QQBot,
-  ApiError,
   FileKVStore,
   kvSessionPersistence,
   MediaFileType,
@@ -31,7 +30,11 @@ import { recordOutboundMessageId } from '../features/outbound-echo-store.js';
 import { recordOutboundToGroupHistory } from '../features/history-store.js';
 import { resolveGroupConfigFromAccount } from '../config.js';
 import { resolveGroupRoomEventPolicy } from '../features/room-event.js';
-import { invalidateMsgIdQuota, ANCHOR_DEAD_CODES } from '../features/quota-manager.js';
+import {
+  invalidateMsgIdQuota,
+  isAnchorDeadError,
+  anchorDeadBizCode,
+} from '../features/quota-manager.js';
 import { recordProactiveSend } from '../features/proactive-budget.js';
 import { evictMsgId } from '../features/msgid-cache.js';
 import { notifyOutboundMessageSent } from '../features/typing-refresh.js';
@@ -712,9 +715,15 @@ export class QQBotGateway {
   }
 
   /**
-   * 锚点失效兜底：被动发送被平台以 40034005（msg_id 已过期）/40034128
-   * （回复次数超限）**确定性拒绝**（内容未投递）时——剔除死锚点、回滚配额
-   * 计数、同内容转主动重发一次（烧每日预算，记账）。
+   * 锚点失效兜底：被动发送被平台以「锚点已死」业务码（过期码，见
+   * quota-manager 的 ANCHOR_DEAD_CODES；另有 40034128 历史事故码）
+   * **确定性拒绝**（内容未投递）时——剔除死锚点、回滚配额计数、同内容
+   * 转主动重发一次（烧每日预算，记账）。
+   *
+   * ⚠️ 死锚点判定用**鸭子类型**（读 `bizCode` 字段）而非 `instanceof
+   * ApiError`：SDK 跨模块实例时 instanceof 不可靠（双实例 ⇒ 漏判 ⇒
+   * 整条「判死 → 剔除锚点 → 同内容转主动重发一次」的兜底链不启动，
+   * 消息直接硬失败）。判定口径与 quota-manager.isAnchorDeadError 同源。
    *
    * 返回 null 表示非兜底场景（调用方 rollback 后照常上抛）；重发失败直接
    * 抛出重发错误交上层既有处理（主动路径无 msg_id，不可能再触发同码）。
@@ -737,8 +746,9 @@ export class QQBotGateway {
     },
   ): Promise<T | null> {
     const { target, resolved, rollback, passiveOnly, retry } = params;
-    const anchorDead = err instanceof ApiError && ANCHOR_DEAD_CODES.has(err.bizCode ?? -1);
+    const anchorDead = isAnchorDeadError(err);
     if (!anchorDead || !resolved.msgId) return null;
+    const deadCode = anchorDeadBizCode(err);
 
     rollback();
     evictMsgId(target.scope, target.targetId, resolved.msgId);
@@ -749,12 +759,12 @@ export class QQBotGateway {
     });
     if (passiveOnly) {
       this.log.warn?.(
-        `[quota] passive anchor rejected by platform (code=${err.bizCode}) msgId=${resolved.msgId}; evicted, passiveOnly — dropping without proactive retry`,
+        `[quota] passive anchor rejected by platform (code=${deadCode}) msgId=${resolved.msgId}; evicted, passiveOnly — dropping without proactive retry`,
       );
       throw err;
     }
     this.log.warn?.(
-      `[quota] passive anchor rejected by platform (code=${err.bizCode}) msgId=${resolved.msgId}; evicted, retrying proactively`,
+      `[quota] passive anchor rejected by platform (code=${deadCode}) msgId=${resolved.msgId}; evicted, retrying proactively`,
     );
     recordProactiveSend(this.account.accountId);
     return retry();

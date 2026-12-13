@@ -1,12 +1,22 @@
 /**
  * QQBot 被动回复配额管理（反应式模型，2026-11-03）
  *
- * 平台事实（2026-11-02 探针实测，官方 WebSocket + 撤回接口自证）：
- * - 官方文档写「单聊 4 次/msg_id、群 5 次/msg_id」，但**平台并不执行**——
- *   同一 msg_id 连发 25 次被动回复全部送达，25s 慢速间隔复测同样全过；
- *   typing（msg_type=6）也不占回复额度（20 次 typing + 5 次回复全过）。
+ * 平台事实（**单账号、单群、被动回复**场景的探针实测，不是普遍结论）：
+ * - 2026-11-02 探针：官方文档写「单聊 4 次/msg_id、群 5 次/msg_id」，但
+ *   **平台并不执行**——同一 msg_id 连发 25 次被动回复全部送达，25s 慢速
+ *   间隔复测同样全过；typing（msg_type=6）也不占回复额度（20 次 typing +
+ *   5 次回复全过）。
+ * - 2026-12-13 复测（单账号、单群、被动回复）：次数上限仍不执行——单聊
+ *   10 次、群 13 次被动回复全部成功。
+ * - 2026-12-13 实测 msg_id 时效窗口（**推翻旧文档口径**）：
+ *   - 群锚点：T+40/50/55/58/59/60min 全部 HTTP 200 且返回消息 id；
+ *     **T+61min 返回 HTTP 400 / err_code 40034036**
+ *     （"消息发送失败，回复的msgid已经过期,不能回复"）⇒ 群窗口 = 精确 60 分钟。
+ *   - 单聊锚点：T+327min 仍 HTTP 200 ⇒ **平台不执行单聊有效期**
+ *     （本地仍按 60 分钟窗口预检，属保守取值，不是平台事实）。
+ *   - 旧文档口径「群 5min、过期码 40034005」与实测不符，已作废。
  * - 平台真实硬约束只有两个：
- *   ① msg_id 时效窗口（c2c 60min / group 5min，过期 40034005 确定性拒绝）
+ *   ① msg_id 时效窗口（过期 ⇒ 确定性拒绝）
  *   ② msg_id + msg_seq 唯一性（重复 → 40054005）
  *
  * 反应式模型：
@@ -14,10 +24,10 @@
  *   打一次 INFO 留证，供平台未来收紧时定位）。此前本地 preemptive 阻断
  *   是替平台做决定：逼正文降级主动、白烧每日 1000 条主动预算，还会让
  *   进度卡被静默跳过。
- * - 本地仍强制的两个约束：TTL 窗口预检（40034005 确定性拒绝，预检省一次
+ * - 本地仍强制的两个约束：TTL 窗口预检（过期是确定性拒绝，预检省一次
  *   必败请求）与 msg_seq 单调发号（40054005 硬错误，不可本地跳过）。
- * - 平台若真的拒绝（40034005/40034128），由网关 retryOnDeadAnchor 剔除
- *   死锚点并同内容转主动重发一次（gateway/qqbot-gateway.ts）。
+ * - 平台若真的拒绝（过期码），由网关 retryOnDeadAnchor 剔除死锚点并
+ *   同内容转主动重发一次（gateway/qqbot-gateway.ts）。
  *
  * 窗口口径：过期窗口以**平台事件 timestamp**（消息产生时刻）起算——入站
  * 登记时经 registerMsgIdWindow 预注册（幂等）。窗口起点锚定平台时间、不随
@@ -25,9 +35,10 @@
  * 判定会等量放宽/收紧 Δ（并非与本地时钟无关）。
  *
  * 使用方式：
- * 1. 消耗（含 msg_seq 发号）：checkAndConsumePassiveReplyQuota（失败用
- *    rollback 回滚观测计数；TTL/死锚点拒绝时 canReply=false）
- * 2. 存活探测（不消耗）：checkPassiveReplyQuota（typing 等）
+ * 1. 消耗（含 msg_seq 发号）：reservePassiveReplyQuota（features/passive-reserve.ts
+ *    ——**配额预留的唯一入口**，负责补齐 receivedAt）；失败用 rollback
+ *    回滚观测计数；TTL/死锚点拒绝时 canReply=false
+ * 2. 存活探测（不消耗）：checkPassiveReplyQuota（**判活的唯一事实源**，typing 等）
  */
 
 import type { QuotaState, QuotaCheckParams } from '../types-plugin.js';
@@ -42,21 +53,30 @@ const QUOTA_LIMITS = {
   /**
    * 文档口径的回复次数上限（c2c 4 / group 5）——**仅观测用**：平台实测
    * 不执行（见文件头），count 超过该值只打一条 INFO 留证、不阻断发送。
+   *
+   * ttlMs = 平台被动回复窗口（2026-12-13 实测，见文件头）：
+   * - c2c：60 分钟。平台**不执行**单聊有效期（T+327min 仍 200），本地按
+   *   60 分钟预检属保守取值；
+   * - group：60 分钟。实测 T+60min 仍 200、T+61min 返回 40034036 ⇒ 精确
+   *   60 分钟（**旧文档口径的 5 分钟已作废**）。
    */
   c2c: { count: 4, ttlMs: 60 * 60 * 1000 },
-  group: { count: 5, ttlMs: 5 * 60 * 1000 },
+  group: { count: 5, ttlMs: 60 * 60 * 1000 },
 };
 
 /**
  * 平台「锚点已死」确定性拒绝码（单一事实源）：
- * - 40034005：回复消息 msg_id 已过期（时效窗口 c2c 60min / group 5min）
+ * - 40034036：回复消息 msg_id 已过期（**2026-12-13 实测**：群锚点 T+61min
+ *   返回 HTTP 400 / err_code 40034036 / "消息发送失败，回复的msgid已经过期,
+ *   不能回复"；T+60min 仍 200）
+ * - 40034005：回复消息 msg_id 已过期（旧文档口径的过期码，保留兼容）
  * - 40034128：被动回复次数超限（历史事故码；平台实测不执行次数上限，
- *   实际以 40034005 为主）
+ *   实际以过期码为主）
  *
  * 命中 ⇒ 该 msg_id 本轮**不再能走被动回复**：网关剔除死锚点并置 dead 标记，
  * 后续发送一律转主动；typing 侧据此本轮停发（不降级主动形态）。
  */
-export const ANCHOR_DEAD_CODES: ReadonlySet<number> = new Set([40034005, 40034128]); // shared-state:exempt(constant)
+export const ANCHOR_DEAD_CODES: ReadonlySet<number> = new Set([40034036, 40034005, 40034128]); // shared-state:exempt(constant)
 
 /**
  * 错误对象是否携带「锚点已死」业务码。
@@ -66,8 +86,17 @@ export const ANCHOR_DEAD_CODES: ReadonlySet<number> = new Set([40034005, 4003412
  * 实例时 instanceof 不可靠；本模块刻意不引入 SDK 运行时依赖。
  */
 export function isAnchorDeadError(err: unknown): boolean {
+  return isAnchorDeadBizCode(anchorDeadBizCode(err));
+}
+
+/**
+ * 取错误对象上的业务码（鸭子类型，跨模块实例可靠）。
+ *
+ * 返回 undefined 表示「取不到业务码」——非平台业务错误（如网络错）即是。
+ */
+export function anchorDeadBizCode(err: unknown): number | undefined {
   const bizCode = (err as { bizCode?: unknown } | null | undefined)?.bizCode;
-  return typeof bizCode === 'number' && ANCHOR_DEAD_CODES.has(bizCode);
+  return typeof bizCode === 'number' ? bizCode : undefined;
 }
 
 /** 业务码是否属于「锚点已死」（供 SendResult.qqBizCode 判定） */
@@ -82,9 +111,9 @@ export function isAnchorDeadBizCode(bizCode: number | undefined): boolean {
  * 只做 FIFO 的问题：预注册让每条入站消息都占一个条目，而 Map.set 不改变
  * 既有 key 的插入序——稳态下 FIFO 淘汰的恰是「最旧、窗口未过」的活跃锚点
  * （恰是旧配额优先策略要用的），被淘汰后消耗侧会按 now+TTL 重建窗口，
- * 起点被静默搬到当下、超出平台窗口 → 40034005。过期清扫优先 + 访问触达
- * （touchCacheEntry）让活跃条目沉到队尾，把淘汰压力集中到真正无价值的
- * 死条目上。
+ * 起点被静默搬到当下、超出平台窗口 → 平台确定性拒绝。过期清扫优先 + 访问
+ * 触达（touchCacheEntry）让活跃条目沉到队尾，把淘汰压力集中到真正无价值
+ * 的死条目上。
  */
 function enforceCacheCapacity(now: number): void {
   if (quotaCache.size <= MAX_CACHE_SIZE) return;
@@ -144,11 +173,16 @@ export function registerMsgIdWindow(params: {
 /**
  * 锚点存活探测（纯探测，不消耗、不发号）。
  *
- * 反应式模型下只判两件事：TTL 窗口（c2c 60min / group 5min，过期 =
- * 平台 40034005 确定性拒绝，本地预检省一次必败请求）与死锚点（平台
- * 40034128/40034005 判死后登记）。**不判次数**——平台实测不执行文档
- * 口径的 4/5 次上限（见文件头）。typing 等非正文发送用它决定是否带
- * msg_id；需要发号的正文发送用 checkAndConsumePassiveReplyQuota。
+ * **判活的唯一事实源**（PR-3 阶段 1 收敛）：此前「锚点是否还活着」的判断
+ * 散在多处拷贝——outbound-service 的 `probePassiveAnchorAlive` 写死 c2c
+ * scope（群锚点被按单聊窗口判活）、typing-lifecycle（已随 #199 死代码
+ * 删除）与 outbound-adapter 各自直接调用本函数。现在所有判活调用点都走
+ * 这里，**必须显式传 scope**。
+ *
+ * 反应式模型下只判两件事：TTL 窗口（过期 = 平台确定性拒绝，本地预检省
+ * 一次必败请求）与死锚点（平台判死后登记）。**不判次数**——平台实测不
+ * 执行文档口径的 4/5 次上限（见文件头）。typing 等非正文发送用它决定
+ * 是否带 msg_id；需要发号的正文发送用 reservePassiveReplyQuota。
  */
 export function checkPassiveReplyQuota(params: QuotaCheckParams): boolean {
   const { accountId, msgId, scope } = params;
@@ -162,8 +196,7 @@ export function checkPassiveReplyQuota(params: QuotaCheckParams): boolean {
 
   const cached = quotaCache.get(key);
   if (cached) {
-    // msg_id 过期后不能再用于被动回复
-    // 这是 QQ Bot 平台限制，API 会返回错误 40034005
+    // msg_id 过期后不能再用于被动回复（平台确定性拒绝）
     if (now > cached.expiresAt) {
       quotaCache.delete(key);
       return false;
@@ -193,10 +226,16 @@ export function checkAndConsumePassiveReplyQuota(
     log?: { debug?: (message: string) => void; info?: (message: string) => void };
     /**
      * 该 msg_id 的接收时刻（msgid-cache 登记的平台事件时间）。条目缺失
-     * （被容量控制淘汰等）重建窗口时以此为起点——**诚实重建**：窗口仍是
-     * 「接收时刻 + 平台窗口」，不再无声以当下起算（那会超出平台窗口，
-     * 平台 40034005 拒绝）。缺省时保留旧兜底 now+TTL（调用方无从得知
-     * 接收时间的场景），并打 DEBUG 留痕。
+     * （被容量控制淘汰等）时**必须**以此为窗口起点重建——**诚实重建**：
+     * 窗口仍是「接收时刻 + 平台窗口」，不再无声以当下起算（那会超出平台
+     * 窗口，平台确定性拒绝）。
+     *
+     * ⚠️ **缺省即拒绝**（PR-3 阶段 1 行为修正）：此前缺省时回落 `now+TTL`
+     * ——把窗口起点静默搬到当下、给出超出平台真实窗口的 expiresAt，结果是
+     * 平台拒绝（且本地毫无察觉）。现在缺 `receivedAt` ⇒ **拒绝重建**
+     * （canReply=false ⇒ 该次发送降级主动），不再假装窗口还在。
+     * 调用方应改走 features/passive-reserve.ts 的 reservePassiveReplyQuota
+     * ——它负责补齐 receivedAt。
      */
     receivedAt?: number;
   },
@@ -214,8 +253,7 @@ export function checkAndConsumePassiveReplyQuota(
 
   let cached = quotaCache.get(key);
 
-  // 检查过期：msg_id 过期后不能用于被动回复
-  // 这是 QQ Bot 平台限制，API 会返回错误 40034005
+  // 检查过期：msg_id 过期后不能用于被动回复（平台确定性拒绝）
   if (cached && now > cached.expiresAt) {
     // msg_id 已过期，不能用于被动回复（降级决策的日志在 adapter/gateway 层）
     log?.debug?.(`[${accountId}] passive quota denied (expired): ${key}`);
@@ -228,13 +266,20 @@ export function checkAndConsumePassiveReplyQuota(
     return { canReply: false, seq: 0, rollback: () => {} };
   }
 
-  // 条目缺失（容量淘汰/未预注册）时重建窗口：有 receivedAt 用真实接收时刻
-  // （诚实重建），否则旧兜底 now+TTL——非无声，DEBUG 留痕。重建出的窗口
-  // 同样要过校验：接收时刻起算已超窗的（如条目被淘汰后残留的旧锚点）
-  // 直接拒绝，不得以「当下起算」放行。注意重建会把 seq 归零（锚点失效
-  // 兜底自愈，见 src/outbound/README.md §「相关红线」）
+  // 条目缺失（容量淘汰/未预注册）时重建窗口：**必须有 receivedAt**——
+  // 没有真实接收时刻就无法诚实地重建窗口（旧实现回落 now+TTL，把窗口
+  // 起点静默搬到当下 ⇒ 给出超出平台窗口的 expiresAt ⇒ 平台拒绝）。
+  // 缺 receivedAt ⇒ 直接拒绝（行为修正，PR-3 阶段 1），由调用方降级主动。
+  // 注意重建会把 seq 归零（锚点失效兜底自愈，见 src/outbound/README.md
+  // §「相关红线」）
   if (!cached) {
-    const expiresAt = (receivedAt ?? now) + ttl;
+    if (receivedAt === undefined) {
+      log?.debug?.(
+        `[${accountId}] passive quota denied (no receivedAt for rebuild): ${key}`,
+      );
+      return { canReply: false, seq: 0, rollback: () => {} };
+    }
+    const expiresAt = receivedAt + ttl;
     if (now > expiresAt) {
       log?.debug?.(
         `[${accountId}] passive quota denied (expired by receivedAt rebuild): ${key}`,
@@ -243,7 +288,7 @@ export function checkAndConsumePassiveReplyQuota(
     }
     cached = { count: 0, seq: 0, expiresAt };
     log?.debug?.(
-      `[${accountId}] quota entry missing, rebuilding window: ${key} from=${receivedAt ? 'receivedAt' : 'now(legacy)'}`,
+      `[${accountId}] quota entry missing, rebuilding window from receivedAt: ${key}`,
     );
   }
   cached.count += 1;
@@ -284,11 +329,12 @@ export function checkAndConsumePassiveReplyQuota(
 }
 
 /**
- * 将某 msg_id 配额标记为死锚点（dead=true）——平台 40034005（msg_id 已
- * 过期）/40034128（回复次数超限）判死后调用：该锚点永不再被选取/允许
- * 消耗，rollback 也无法复活（防上游发送失败的补偿回滚把死锚点再次挂接、
- * 再吃一次平台确定性拒绝）。count 只升不降（Math.max 到文档上限——
- * 保住判死前的真实消耗证据）。不删条目（保留 seq 与窗口现场便于排障）。
+ * 将某 msg_id 配额标记为死锚点（dead=true）——平台判定 msg_id 已过期
+ * （40034036 实测 / 40034005 旧口径）或回复次数超限（40034128）后调用：
+ * 该锚点永不再被选取/允许消耗，rollback 也无法复活（防上游发送失败的
+ * 补偿回滚把死锚点再次挂接、再吃一次平台确定性拒绝）。count 只升不降
+ * （Math.max 到文档上限——保住判死前的真实消耗证据）。不删条目（保留 seq
+ * 与窗口现场便于排障）。
  */
 export function invalidateMsgIdQuota(params: {
   accountId: string;

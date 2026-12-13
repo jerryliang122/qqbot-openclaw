@@ -796,8 +796,11 @@ Name-pattern false positives ("people talking *about* the bot") are handled grac
 
 QQ Bot proactive messages (sent without msg_id) have a daily budget (~1000/day). The plugin prefers passive replies (msg_id) everywhere:
 
-- Framework-provided `replyToId` is used when available; otherwise the freshest cached msg_id is attached (msgid-cache TTL matches the platform's passive window: 5min group / 30min c2c)
-- Attaching a msg_id is **quota-aware**: the passive quota (5 replies per msg_id per 5min in groups) is atomically checked and consumed before the send — when exhausted, the send gracefully degrades to proactive instead of failing with platform error 40034128
+- The framework-provided `replyToId` is the **only** anchor source: the plugin never picks a msg_id from a cache on its own (attaching a msg_id means "this is a reply to that message" — a pooled anchor would quote the wrong message)
+- The passive window is **60 minutes for both c2c and groups** (measured 2026-12-13: a group anchor still works at T+60min and is rejected with `err_code 40034036` at T+61min; the platform does not enforce any c2c expiry — the 60-minute c2c window is a conservative local value)
+- Attaching a msg_id is **quota-aware**: the passive window and the anchor's alive/dead state are checked atomically before the send, and a `msg_seq` is issued per reply. When the anchor is unusable (window expired, platform rejected it) the send gracefully degrades to proactive instead of hard-failing
+- The documented reply-count caps (4 per c2c msg_id, 5 per group msg_id) are **not enforced by the platform** (measured) — the plugin therefore only *observes* the count and never blocks on it
+- A passive reply is only ever attached to an anchor whose **receive time is known**; if the quota entry was evicted and the receive time can no longer be looked up, the send degrades to proactive rather than guessing a window
 - Residual proactive sends are counted per account per day (a warning is logged at 80% of the budget; the on-observation `/bot-group-info` command has been removed)
 - Quiet groups (no message within the passive window) can only be reached proactively — that's a platform constraint, not a bug
 

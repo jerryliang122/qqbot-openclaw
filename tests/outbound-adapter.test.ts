@@ -89,6 +89,8 @@ async function main() {
 
   await test('sendTextWithQuota: 有配额时包含 replyToId', async () => {
     clearQuotaCache();
+    // 生产等价形态：入站登记预注册配额窗口（无 receivedAt 的重建会被拒绝）
+    registerMsgIdWindow({ accountId: mockAccount.accountId, msgId: 'original-msg-id', scope: 'c2c', receivedAt: Date.now() });
     
     let capturedReplyToId: string | undefined;
     const adapter = createQQBotOutboundAdapter({
@@ -110,6 +112,7 @@ async function main() {
 
   await test('sendTextWithQuota: 超文档上限仍带 replyToId（反应式，次数不阻断）', async () => {
     clearQuotaCache();
+    registerMsgIdWindow({ accountId: mockAccount.accountId, msgId: 'msg-id-exhausted', scope: 'c2c', receivedAt: Date.now() });
     
     let capturedReplyToId: string | undefined;
     const adapter = createQQBotOutboundAdapter({
@@ -168,6 +171,7 @@ async function main() {
 
   await test('sendMediaWithQuota: 有配额时包含 replyToId', async () => {
     clearQuotaCache();
+    registerMsgIdWindow({ accountId: mockAccount.accountId, msgId: 'original-media-msg-id', scope: 'c2c', receivedAt: Date.now() });
     
     let capturedReplyToId: string | undefined;
     const adapter = createQQBotOutboundAdapter({
@@ -273,6 +277,7 @@ async function main() {
 
   await test('配额检查与发送之间过期', async () => {
     clearQuotaCache();
+    registerMsgIdWindow({ accountId: mockAccount.accountId, msgId: 'msg-id-expired', scope: 'c2c', receivedAt: Date.now() });
     
     let capturedReplyToId: string | undefined;
     const adapter = createQQBotOutboundAdapter({
@@ -335,6 +340,8 @@ async function main() {
     const { registerGateway, unregisterGateway } = await import('../src/outbound/outbound-service.js');
     clearQuotaCache();
     const sentMsgIds: Array<string | undefined> = [];
+    // 生产等价形态：入站登记预注册配额窗口（无 receivedAt 的重建会被拒绝）
+    registerMsgIdWindow({ accountId: mockAccount.accountId, msgId: 'group-source-msg', scope: 'group', receivedAt: Date.now() });
     registerGateway(mockAccount.accountId, {
       sendText: async (_target: unknown, _text: string, opts: { msgId?: string }) => {
         sentMsgIds.push(opts.msgId);

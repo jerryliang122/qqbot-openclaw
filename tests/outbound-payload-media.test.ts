@@ -19,6 +19,7 @@
  * 运行方式: npx tsx tests/outbound-payload-media.test.ts
  */
 import assert from 'node:assert/strict';
+import { registerMsgIdWindow } from '../src/features/quota-manager.js';
 
 let passed = 0;
 let failed = 0;
@@ -385,6 +386,8 @@ await test('无 keyboard 但有媒体（audioAsVoice 持久传输场景）→ �
 });
 
 await test('replyToId 透传（锚点感知不变）', async () => {
+  // 生产等价形态：入站登记预注册配额窗口（无 receivedAt 的重建会被拒绝）
+  registerMsgIdWindow({ accountId: 'default', msgId: 'MSG_IN', scope: 'c2c', receivedAt: Date.now() });
   const { outbound, textCalls, mediaCalls } = makeAdapter();
   await (outbound as any).sendPayload({
     ...BASE_CTX,

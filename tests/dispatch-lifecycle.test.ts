@@ -41,6 +41,7 @@ const { dispatchToOpenClaw } = await import('../src/dispatch/dispatch.ts');
 const { registerGateway, sendText } = await import('../src/outbound/outbound-service.ts');
 const { _resetAdaptersCache } = await import('../src/adapter/resolve.ts');
 const { isGroupBusy, resetGroupBusyStateForTests } = await import('../src/features/group-session-busy.ts');
+const { registerMsgIdWindow } = await import('../src/features/quota-manager.ts');
 
 // ── 测试基础设施 ──
 
@@ -290,6 +291,8 @@ await test('底层 sendText 全部失败 → 发送兜底消息', async () => {
   });
 
   const account = makeAccount();
+  // 生产等价形态：入站登记预注册配额窗口（无 receivedAt 的重建会被拒绝）
+  registerMsgIdWindow({ accountId: account.accountId, msgId: msg.messageId, scope: 'c2c', receivedAt: Date.now() });
   // 所有出站 sendText 均失败
   const { sentTexts } = installFakeGateway({ failTexts: true });
   await dispatchToOpenClaw(ctx, msg, account, runtime);

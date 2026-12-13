@@ -8,7 +8,8 @@
  * - `peekMsgIdReceivedAt`：**显式锚点**消耗配额时「诚实重建」窗口的接收
  *   时刻来源（outbound-adapter / outbound-service 三处消费）——条目被
  *   容量控制淘汰后重建窗口仍锚定真实接收时刻，不超出平台窗口。
- * - `evictMsgId`：平台判死锚点（40034005/40034128）后的登记簿记。
+ * - `evictMsgId`：平台判死锚点（过期码，见 quota-manager 的
+ *   ANCHOR_DEAD_CODES）后的登记簿记。
  *
  * 历史红线：**本文件曾提供 `selectMsgIdForPassiveReply`（旧配额优先的
  * 池化锚点选取），已移除，禁止恢复**。平台语义上携带 msg_id 的被动消息
@@ -72,8 +73,8 @@ export function cacheMsgId(
 }
 
 /**
- * 从登记表剔除指定 msgId——平台 40034005（msg_id 已过期）/40034128
- * （回复次数超限）判死后调用（登记簿记；本文件已不参与锚点选取）。
+ * 从登记表剔除指定 msgId——平台判死该 msg_id 后调用（登记簿记；
+ * 本文件已不参与锚点选取）。
  */
 export function evictMsgId(scope: string, targetId: string, msgId: string): void {
   const key = `${scope}:${targetId}`;

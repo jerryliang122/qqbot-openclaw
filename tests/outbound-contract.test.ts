@@ -24,6 +24,7 @@ import assert from 'node:assert';
 import { qqbotPlugin } from '../src/channel.js';
 import { createQQBotChannelOutbound } from '../src/outbound-adapter.js';
 import { TEXT_CHUNK_LIMIT } from '../src/constants.js';
+import { registerMsgIdWindow } from '../src/features/quota-manager.js';
 
 let passed = 0;
 let failed = 0;
@@ -93,6 +94,8 @@ async function main() {
   });
 
   await test('sendText 委托底层服务并透传 replyToId，成功返回 {channel, messageId}', async () => {
+    // 生产等价形态：入站登记预注册配额窗口（无 receivedAt 的重建会被拒绝）
+    registerMsgIdWindow({ accountId: 'default', msgId: 'reply-msg-1', scope: 'c2c', receivedAt: Date.now() });
     const outbound = createQQBotChannelOutbound({
       sendText: async (params) => {
         assert.strictEqual(params.to, 'qqbot:c2c:user1');

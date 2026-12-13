@@ -15,11 +15,9 @@ import { isRemoteHttpUrl } from '../utils/ssrf-guard.js';
 import { sharedState } from '../utils/shared-state.js';
 import { parseTarget } from './target.js';
 import {
-  checkAndConsumePassiveReplyQuota,
-  checkPassiveReplyQuota,
   clearQuotaCacheForAccount,
 } from '../features/quota-manager.js';
-import { peekMsgIdReceivedAt } from '../features/msgid-cache.js';
+import { reservePassiveReplyQuota } from '../features/passive-reserve.js';
 import {
   classifySendFailure,
   permanentLocalRejection,
@@ -78,6 +76,9 @@ const gatewayFallbackLogged = sharedState<Set<string>>(
 
 /**
  * 为一次实际 API 调用预留被动回复配额。
+ *
+ * 统一走 features/passive-reserve.ts 的 `reservePassiveReplyQuota`
+ * （PR-3 阶段 1 收敛）——它负责补齐 `receivedAt`（诚实重建的窗口起点）。
  * quotaReserved=true 表示上层 adapter 已经原子预留（并已发号 msg_seq），
  * 避免同一发送重复计数。
  */
@@ -90,42 +91,30 @@ function reservePassiveReply(params: {
   quotaReserved?: boolean;
 }): { msgId?: string; msgSeq?: number; rollback: () => void } {
   if (!params.replyToId) return { rollback: () => {} };
-  if (params.quotaReserved) {
-    return { msgId: params.replyToId, msgSeq: params.msgSeq, rollback: () => {} };
-  }
-  const reservation = checkAndConsumePassiveReplyQuota({
+  const reservation = reservePassiveReplyQuota({
     accountId: params.accountId,
     msgId: params.replyToId,
     scope: params.scope,
-    // 诚实重建：配额条目被容量控制淘汰时按 msgid-cache 登记的真实接收
-    // 时刻重建窗口（缺失时退回 now+TTL 旧兜底）
-    ...(params.targetId
-      ? { receivedAt: peekMsgIdReceivedAt(params.scope, params.targetId, params.replyToId) }
-      : {}),
+    targetId: params.targetId,
+    quotaReserved: params.quotaReserved,
+    msgSeq: params.msgSeq,
     // 模块级 logger 兜底：dispatch 主回复/进度卡/static 收尾/失败兜底都走
     // 本函数，透传后超限观测 INFO 才能在主路径真正落盘（评审 #86-F1）
     log: getOutboundLogger(),
   });
   return {
-    msgId: reservation.canReply ? params.replyToId : undefined,
-    msgSeq: reservation.canReply ? reservation.seq : undefined,
+    msgId: reservation.msgId,
+    msgSeq: reservation.msgSeq,
     rollback: reservation.canReply ? reservation.rollback : () => {},
   };
 }
 
 /**
- * 探测 typing 指示器可用的被动锚点是否存活（纯探测，不消耗、不发号）。
- *
- * 反应式模型（2026-11-03）：平台实测 typing（msg_type=6）不占回复额度，
- * 这里只判 msg_id 是否在 TTL 窗口内/是否被判死——过期或判死的锚点挂上
- * 去也是平台 40034005 确定性拒绝。
- *
- * @returns true = 可带 msg_id 发送；false = 应不带 msg_id 发送
+ * ⚠️ 判活的**唯一事实源**是 `features/quota-manager.ts` 的
+ * `checkPassiveReplyQuota`（PR-3 阶段 1 收敛）——本模块曾另有一份拷贝
+ * （probePassiveAnchorAlive），把 scope 写死成 c2c，导致群锚点按单聊窗口
+ * 判活。判活调用点一律直接用 quota-manager 的那一个。
  */
-export function probePassiveAnchorAlive(accountId: string, msgId: string | undefined): boolean {
-  if (!msgId) return false; // 无 msg_id 无法走被动通道
-  return checkPassiveReplyQuota({ accountId, msgId, scope: 'c2c' });
-}
 
 export function registerGateway(accountId: string, gw: QQBotGateway): void {
   gateways.set(accountId, gw);
@@ -253,7 +242,8 @@ export async function sendText(params: {
   /**
    * 只走被动回复（progress card 等非正文消息用）：配额不可用时直接返回
    * error（不调网关、不降级主动、不烧每日主动预算）；锚点被平台确定性
-   * 拒绝（40034005/40034128）时网关剔除死锚点后原错误上抛、同样不转
+   * 拒绝（过期码，见 quota-manager 的 ANCHOR_DEAD_CODES）时网关剔除死锚点
+   * 后原错误上抛、同样不转
    * 主动重发。调用方收到 error 应静默丢弃消息。
    *
    * ⚠️ **本层永不主动降级**——但**上层（进度卡片发布器）会自行降级主动**

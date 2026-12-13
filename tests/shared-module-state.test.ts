@@ -683,7 +683,6 @@ const REQUIRED_SHARED_KEYS: Array<[string, string]> = [
   ['src/bot-instance.ts', 'botInstance.openclawVersion'],
   ['src/runtime.ts', 'runtime'],
   ['src/runtime.ts', 'runtime.flags'],
-  ['src/typing-lifecycle.ts', 'typingLifecycle.activeTypingSessions'],
   // src/dispatch
   ['src/dispatch/dispatch.ts', 'dispatch.flags'],
   ['src/dispatch/dispatch.ts', 'dispatch.roomEventDegradedGroups'],

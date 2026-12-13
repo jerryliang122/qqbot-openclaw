@@ -16,8 +16,8 @@
  *   "Channel is unavailable: qqbot"。
  */
 
-import { checkAndConsumePassiveReplyQuota, checkPassiveReplyQuota, inferQQBotScope } from './features/quota-manager.js';
-import { peekMsgIdReceivedAt } from './features/msgid-cache.js';
+import { checkPassiveReplyQuota, inferQQBotScope } from './features/quota-manager.js';
+import { reservePassiveReplyQuota } from './features/passive-reserve.js';
 import type { PluginLogger } from './utils/plugin-logger.js';
 import type { InlineKeyboard, ResolvedQQBotAccount } from './types.js';
 import type { SendMediaParams, SendMediaResult } from './outbound/media-send.js';
@@ -151,13 +151,14 @@ export function createQQBotOutboundAdapter(params: QQBotOutboundAdapterParams): 
       const resolvedAccountId = accountId || account.accountId;
 
       // 使用原子操作检查并消耗配额（同时发号 msg_seq；条目缺失时按
-      // msgid-cache 登记的真实接收时刻诚实重建窗口）
-      const { canReply, seq, rollback } = await checkAndConsumePassiveReplyQuota({
+      // msgid-cache 登记的真实接收时刻诚实重建窗口——统一入口
+      // features/passive-reserve.ts 负责补齐 receivedAt）
+      const { canReply, seq, rollback } = reservePassiveReplyQuota({
         accountId: resolvedAccountId,
         msgId: replyToId,
         scope,
+        targetId: parseTarget(to).targetId,
         log,
-        receivedAt: peekReceivedAtFor(scope, to, replyToId),
       });
 
       const sendTextFn = injectedSendText || await getSendText();
@@ -188,13 +189,14 @@ export function createQQBotOutboundAdapter(params: QQBotOutboundAdapterParams): 
       const resolvedAccountId = accountId || account.accountId;
 
       // 使用原子操作检查并消耗配额（条目缺失时按 msgid-cache 登记的
-      // 真实接收时刻诚实重建窗口）
-      const { canReply, rollback } = await checkAndConsumePassiveReplyQuota({
+      // 真实接收时刻诚实重建窗口——统一入口
+      // features/passive-reserve.ts 负责补齐 receivedAt）
+      const { canReply, rollback } = reservePassiveReplyQuota({
         accountId: resolvedAccountId,
         msgId: replyToId,
         scope,
+        targetId: parseTarget(to).targetId,
         log,
-        receivedAt: peekReceivedAtFor(scope, to, replyToId),
       });
 
       const sendMediaFn = injectedSendMedia || await getSendMedia();
@@ -229,10 +231,10 @@ export function createQQBotOutboundAdapter(params: QQBotOutboundAdapterParams): 
       }
 
       // 锚点存活探测（typing 不占回复额度，只判 TTL/死锚点）
-      // 与 middleware/typing.ts、typing-lifecycle.ts 同口径：**锚点不可用
-      // ⇒ 不发 typing**，绝不降级为不带 msg_id 的主动形态（主动额度留给
-      // 正文与前置消息）。
-      const anchorAlive = await checkPassiveReplyQuota({
+      // 与 middleware/typing.ts 同口径：**锚点不可用 ⇒ 不发 typing**，
+      // 绝不降级为不带 msg_id 的主动形态（主动额度留给正文与前置消息）。
+      // 判活单一事实源：features/quota-manager.ts 的 checkPassiveReplyQuota。
+      const anchorAlive = checkPassiveReplyQuota({
         accountId,
         msgId: replyToId,
         scope: 'c2c',
@@ -397,22 +399,6 @@ function readQQBotKeyboardFromChannelData(
  */
 function resolveExplicitReplyToId(explicitReplyToId?: string | null): string | undefined {
   return explicitReplyToId ?? undefined;
-}
-
-/**
- * 为显式锚点消耗查接收时刻（诚实重建用）：msgid-cache 里有登记则返回
- * 平台事件时间；未登记（旁路 msgId/测试注入）返回 undefined，消耗侧退回
- * now+TTL 旧兜底并打 DEBUG。
- */
-function peekReceivedAtFor(scope: 'c2c' | 'group', to: string, msgId?: string | null): number | undefined {
-  if (!msgId) return undefined;
-  try {
-    const { targetId } = parseTarget(to);
-    if (!targetId) return undefined;
-    return peekMsgIdReceivedAt(scope, targetId, msgId);
-  } catch {
-    return undefined;
-  }
 }
 
 /**

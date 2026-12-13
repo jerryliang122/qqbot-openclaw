@@ -52,6 +52,7 @@ const { clearQuotaCache, checkPassiveReplyQuota, __test_getQuotaCache } =
   await import('../src/features/quota-manager.ts');
 const { cacheMsgId, clearMsgIdCache, peekMsgIdReceivedAt } =
   await import('../src/features/msgid-cache.ts');
+const { registerMsgIdWindow } = await import('../src/features/quota-manager.ts');
 const { _resetProactiveBudget, getProactiveUsage } =
   await import('../src/features/proactive-budget.ts');
 const { registerGateway, unregisterGateway, sendText: serviceSendText } =
@@ -257,6 +258,8 @@ await test('被动车道：消耗 count + 发号 seq；失败时回滚 count、s
 
 await test('service 层：被动车道消耗配额并发号 seq=1；失败回滚 count、seq 保留', async () => {
   clearQuotaCache();
+  // 生产等价形态：入站登记时预注册配额窗口（无 receivedAt 的重建会被拒绝）
+  registerMsgIdWindow({ accountId: 'lane-svc', msgId: 'SVC_M', scope: 'c2c', receivedAt: Date.now() });
   const gw: any = {
     sendText: async () => { throw new Error('boom'); },
   };

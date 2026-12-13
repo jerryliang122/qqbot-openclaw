@@ -640,6 +640,8 @@ await test('反应式：次数超文档上限 + passiveOnly → 仍正常发送�
     sendMedia: async () => ({ id: 'm' }),
   } as never);
   // 消耗 6 次（超文档上限 4）——反应式下全部放行，第 7 次发送照常被动
+  // （生产等价形态：入站登记时预注册窗口——无 receivedAt 的重建会被拒绝）
+  registerMsgIdWindow({ accountId, msgId, scope: 'c2c', receivedAt: Date.now() });
   for (let i = 0; i < 6; i++) {
     assert.equal(checkAndConsumePassiveReplyQuota({ accountId, msgId, scope: 'c2c' }).canReply, true);
   }
@@ -845,6 +847,14 @@ await test('端到端：onPlanUpdate → 卡片消息被动发送（挂入站 ms
   clearQuotaCache();
   const { sentTexts } = installFakeGateway();
   const { msg, ctx } = makeMsgAndCtx();
+  // 生产等价形态：入站事件处理器会为本轮 msg_id 预注册配额窗口
+  // （无 receivedAt 的重建会被拒绝 ⇒ 卡片会降级主动）
+  registerMsgIdWindow({
+    accountId: 'test-account',
+    msgId: msg.messageId,
+    scope: 'c2c',
+    receivedAt: Date.now(),
+  });
   await runDispatch({
     account: makeAccount(),
     msg,

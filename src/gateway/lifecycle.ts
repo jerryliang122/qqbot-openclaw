@@ -21,7 +21,6 @@ import { createPluginLogger } from '../utils/plugin-logger.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
 import { registerGateway, unregisterGateway, getGateway } from '../outbound/outbound-service.js';
 import { CHANNEL_APPROVAL_NATIVE_RUNTIME_CONTEXT_CAPABILITY } from '../features/approval-capability.js';
-import { cleanupTypingByAccount } from '../typing-lifecycle.js';
 
 export interface StartAccountContext {
   account: ResolvedQQBotAccount;
@@ -158,7 +157,7 @@ function registerApprovalNativeContext(accountId: string, ctx: StartAccountConte
  * 实现策略：
  *   1. 主动调用 bot.stop() — 比 abort 信号更立刻、不依赖事件循环时机
  *   2. 注销 gateway（native 审批上下文由 abortSignal 自动注销，无需手动清理）
- *   3. 立即返回；剩余资源（typing keepalive 定时器等）由 abort 信号触发收尾
+ *   3. 立即返回
  */
 export async function stopAccountGracefully(params: {
   accountId: string;
@@ -167,10 +166,7 @@ export async function stopAccountGracefully(params: {
   const { accountId, log } = params;
   const gw = getGateway(accountId);
 
-  // 1. 清理 typing session（防止账户重启后旧 session 阻塞新 session）
-  cleanupTypingByAccount(accountId);
-
-  // 2. 主动停止 bot
+  // 1. 主动停止 bot
   if (gw) {
     try {
       await gw.stop();
@@ -180,7 +176,7 @@ export async function stopAccountGracefully(params: {
     }
   }
 
-  // 3. 注销 gateway（带所有权守卫：只删本实例注册的同一个 gw，
+  // 2. 注销 gateway（带所有权守卫：只删本实例注册的同一个 gw，
   //    防止延迟 stop 误删新模块实例已注册的替代网关）
   unregisterGateway(accountId, gw);
 }
