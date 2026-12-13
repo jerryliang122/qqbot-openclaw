@@ -317,6 +317,8 @@ export async function sendMedia(params: {
   replyToId?: string;
   account: ResolvedQQBotAccount;
   quotaReserved?: boolean;
+  /** 引用回复（与 replyToId 正交，见 sendText 的同名参数） */
+  messageReference?: { message_id: string };
 }): Promise<SendResult> {
   const accountId = params.account.accountId;
   const resolved = resolveGatewayForSend(accountId);
@@ -337,21 +339,23 @@ export async function sendMedia(params: {
   try {
     const kind = params.mediaKind ?? 'image';
     const msgId = reservation.msgId;
+    // 引用只在被动锚点成立时携带（锚点不可用 ⇒ 降级主动 ⇒ 不带引用）。
+    const messageReference = msgId ? params.messageReference : undefined;
     if (kind === 'voice') {
       const source = resolveVoiceSource(params.mediaUrl);
-      const result = await resolved.gw.sendVoice(target, source, { text: params.text, msgId });
+      const result = await resolved.gw.sendVoice(target, source, { text: params.text, msgId, messageReference });
       return { messageId: result.id };
     }
     if (kind === 'video') {
-      const result = await resolved.gw.sendVideo(target, params.mediaUrl, { text: params.text, msgId });
+      const result = await resolved.gw.sendVideo(target, params.mediaUrl, { text: params.text, msgId, messageReference });
       return { messageId: result.id };
     }
     if (kind === 'file') {
-      const result = await resolved.gw.sendFile(target, params.mediaUrl, { text: params.text, msgId });
+      const result = await resolved.gw.sendFile(target, params.mediaUrl, { text: params.text, msgId, messageReference });
       return { messageId: result.id };
     }
     const fileType = MEDIA_KIND_TO_FILE_TYPE[kind];
-    const result = await resolved.gw.sendMedia(target, params.mediaUrl, { text: params.text, msgId, fileType });
+    const result = await resolved.gw.sendMedia(target, params.mediaUrl, { text: params.text, msgId, fileType, messageReference });
     return { messageId: result.id };
   } catch (err: unknown) {
     reservation.rollback();

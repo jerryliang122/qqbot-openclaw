@@ -17,8 +17,8 @@
  *
  * 引用回复（`message_reference`）只在这一层解析（见 resolveMessageReference）：
  * 只有 core 的**隐式锚点**（message 工具路径）+ 群聊目标才带引用，锚点不可用
- * 时不带。本层只覆盖**文本**发送（sendText / sendPayload 的纯文本分支）；
- * 媒体路径的引用下发不在本文件这一层（见 src/outbound/media-send.ts）。
+ * 时不带。文本与媒体同口径（同一个锚点就带）——媒体侧的引用字段转发见
+ * `src/outbound/media-send.ts`。
  */
 
 import { inferQQBotScope } from './features/quota-manager.js';
@@ -118,6 +118,8 @@ export interface QQBotOutboundAdapter {
     account: ResolvedQQBotAccount;
     agentId?: string;
     log?: PluginLogger;
+    /** 引用回复（与 `replyToId` 正交）；锚点不可用时不下发 */
+    messageReference?: { message_id: string };
   }) => Promise<SendMediaResult>;
   shouldSuppressLocalPayloadPrompt: (params: { payload: unknown }) => boolean;
   shouldTreatDeliveredTextAsVisible: (params: { kind: string; text?: string }) => boolean;
@@ -197,7 +199,7 @@ export function createQQBotOutboundAdapter(params: QQBotOutboundAdapterParams): 
       return result;
     },
 
-    sendMediaWithQuota: async ({ to, source, text, mediaKind, accountId, replyToId, account, agentId, log }) => {
+    sendMediaWithQuota: async ({ to, source, text, mediaKind, accountId, replyToId, account, agentId, log, messageReference }) => {
       const scope = inferQQBotScope(to);
       const resolvedAccountId = accountId || account.accountId;
 
@@ -223,6 +225,8 @@ export function createQQBotOutboundAdapter(params: QQBotOutboundAdapterParams): 
         agentId,
         log,
         quotaReserved: canReply,
+        // 引用只随**活着的锚点**下发（与文本同口径）。
+        ...(canReply && messageReference ? { messageReference } : {}),
       });
 
       // 发送失败时回滚配额
@@ -423,9 +427,9 @@ function resolveExplicitReplyToId(explicitReplyToId?: string | null): string | u
  *    引用回复 UI 只对群（room_event）生效，**单聊不加**（平台侧支持与否
  *    不影响：单聊里做引用回复没有必要）。⚠️ 本门禁只收窄**引用 UI**，
  *    被动锚点（`msg_id`）的适用范围不变——群与单聊都照常带隐式锚点；
- * 3. 锚点**可用** —— 由上游配额闸门判定（`sendTextWithQuota` 的
- *    `canReply`）：闸门拒绝 / 过期 / 判死 / 未知 id ⇒ 降级主动 ⇒
- *    **不带引用**（不能引用一条不存在的消息）。
+ * 3. 锚点**可用** —— 由上游配额闸门判定（`sendTextWithQuota` /
+ *    `sendMediaWithQuota` 的 `canReply`）：闸门拒绝 / 过期 / 判死 /
+ *    未知 id ⇒ 降级主动 ⇒ **不带引用**（不能引用一条不存在的消息）。
  *
  * ⚠️ **主回复为什么没有引用 UI**（不要写成「插件未声明 durable」——插件
  * **已**声明 durable-final 能力，见 `src/message-adapter.ts` 的
@@ -510,6 +514,7 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
         account,
         agentId: resolveMCPAgentId(ctx.to, resolvedAccountId, ctx.cfg, alog),
         log: alog,
+        messageReference: resolveMessageReference(ctx),
       });
       if (result.error) throwSendFailure(result);
       return buildChannelDeliveryResult('media', [result]);
@@ -573,6 +578,7 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
           account,
           agentId: resolveMCPAgentId(ctx.to, resolvedAccountId, ctx.cfg, alog),
           log: alog,
+          messageReference: resolveMessageReference(ctx),
           ...(audioAsVoice ? { mediaKind: 'voice' as MediaKind } : {}),
         });
         if (result.error) {
@@ -592,6 +598,7 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
           replyToId: resolveExplicitReplyToId(ctx.replyToId),
           account,
           log: alog,
+          messageReference: resolveMessageReference(ctx),
         });
         if (noticeResult.error) {
           alog.error(`[payload] failed to send media failure notice: ${noticeResult.error}`);
@@ -610,6 +617,7 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
           account,
           ...(keyboard ? { keyboard } : {}),
           log: alog,
+          messageReference: resolveMessageReference(ctx),
         });
         if (result.error) {
           // issue #194 审查回归（发现 2）：媒体/失败提示已送达后再失败，
