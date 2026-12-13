@@ -4,11 +4,21 @@
 
 - 发版流程：推送 `v*` tag → GitHub Actions 自动校验版本一致性、跑全量检查、构建产物 → **自动发布 npm**（`@jerryliang122/openclaw-qqbot`，OIDC Trusted Publishing 免 token）→ 创建 GitHub Release 并附 `npm pack` 产物
 - 版本规则：语义化版本（SemVer）。Major 位变更意味着存在 Breaking Change（配置格式 / 运行要求 / 公开 API）
-- 运行要求：**OpenClaw >= 2026.11.12**（peer 依赖硬性要求，见 package.json）
+- 运行要求：**OpenClaw >= 2026.12.10**（peer 依赖硬性要求，见 package.json）
 
 ---
 
 ## [Unreleased]
+
+### 变更
+
+- **抬 SDK 地板：openclaw `2026.11.12` → `2026.12.10`**。`peerDependencies.openclaw` → `>=2026.12.10`，`devDependencies.openclaw` → 精确钉版 `2026.12.10`（**两者恒等**——钉版必须恒等于 peer 承诺的最低版本，两者脱钩就测不出「误用旧版没有的 API」，虚假承诺只在用户运行时炸；仓库既有守卫 `tests/repo-conventions.test.ts` 的「devDependency openclaw 钉版 === peer 最低版本」与 `tests/sdk-surface.test.ts` 的「钉版一致性」共同锁住这条不变式）。
+  - ⚠️ **运行要求变更（Breaking）**：装本版插件**必须先把 openclaw 升到 `>=2026.12.10`**。peer 是硬性下限，低于它的 openclaw 装不上（或装上后行为未定义）。配置格式零变更，`channels.qqbot` 配置无需改动。
+  - **为什么 peer 下限跟着抬**（而不是保留 `>=2026.11.12`）：钉版 = 验证**最旧受支持 API 面**，typecheck 只对 12.10 跑 ⇒ 保留 11.12 就是对外承诺一个**没有被验证过**的 API 面（虚假承诺只在用户运行时炸，v7.0.0 的原话）。
+  - **12.10 带来自带的 cron（定时任务）**：core 全包，插件不用写 cron 代码；cron 的 `delivery.to` 直接走 core 的出站目标解析 ⇒ 通道侧必须自己把「出站目标是否在白名单内」这条闸门补上（见下方「修复」条）。
+  - **本仓零 API 面变更**：插件用到的 29 个 `plugin-sdk` 子路径在 12.10 上全部仍在（`tests/sdk-surface.test.ts` 的子路径与 ambient stub 守卫全绿）；唯一改动的是本仓自己声明的 `deliveryMode` 影子类型（见下方「修复」条）。
+  - **顺带把「地板」这个事实的全仓副本对齐**（v7.0.0 的同一口径）：`src/` 里 13 处「peer 地板 / 构建基线 / 地板 X 起该子路径恒在」的注释与 **2 条用户可见的运行时错误消息**（`persistAuthConfig: ... requires openclaw >= X` / `runtime adapter inboundRun/dispatchReply not available (... requires >=X)`）同步到新地板——旧值会让排障时被指向一个**低于受支持地板**的版本。`README.md` / `README.zh.md` 的运行要求与平台徽标同步。
+  - ⚠️ **未复核项**：源码里若干「钉版 2026.11.12」的注释（如 `src/utils/allow-from.ts` 的 core `formatAllowFrom` 用法、`src/channel.ts` / `src/config.ts` 的 audit 路径、`src/middleware/access-policy.ts` 的 `resolvePluginDmPolicy`）记录的是**在 11.12 上做的观察**，本次未在 12.10 上逐条复核，仍按历史观察保留。
 
 ### 新增
 
@@ -24,9 +34,25 @@
 
 ### 修复
 
+- **出站目标白名单闸门：实现框架契约 `outbound.resolveTarget`，堵住 cron 绕过准入白名单的投递口子**：core 的出站目标解析（`dist/targets-resolve-shared-*.mjs`）在通道插件**没有**实现 `resolveTarget` 时走兜底分支——`to` 非空即放行，通道的 `allowFrom` / `groupAllowFrom` **完全不参与出站判定**（入站闸门 `src/middleware/access-control.ts` 只管入站）。12.10 起 core 自带 cron（定时任务），cron 的 `delivery.to` 直接走这条出站通路 ⇒ 任何能建 job 的一方（含被提示注入的 agent 自己，`grant.automations`）都能建一个 `delivery.channel=qqbot` + `delivery.to=<任意 openid 或群>` 的 job 把消息投出去，入站闸门形同虚设。
+  - **实现**：`src/outbound/resolve-target.ts` 新增 `resolveQQBotOutboundTarget`，在 `src/outbound-adapter.ts` 的 outbound 对象上声明 `resolveTarget`（core 见到该钩子就不再走兜底分支）。**同步**返回 `{ok:true,to}` / `{ok:false,error}`——钉版 2026.12.10 的真实契约是**同步**钩子（不是 Promise）。
+  - **口径与入站闸门同源**（`src/middleware/access-control.ts` 的 fail-open 口径逐字对齐，否则会误杀正常会话继承的投递）：**scope 分流**（c2c 查 `allowFrom`、群查 `groupAllowFrom`——core 只把 **DM 名单**交给插件，群名单必须插件自己从账号配置读）；**空名单 / 归一化后含 `*` ⇒ 放行**（空名单按**原始**长度判、纯空白条目不算空名单；通配按**归一化**名单判，`qqbot:*` 同样算通配）；`open` 放行、`disabled` 拒绝，其余（allowlist / pairing）走名单判定；归一化走 `utils/allow-from.ts`（与 core `formatAllowFrom` 钩子同向折叠）。
+  - **mode 三态**：`explicit`（显式目标，最严）与 `implicit`（会话继承）一律走同一套名单判定（名单外一律拒绝）；`heartbeat` 额外认 core 显式给出的许可收件人（core 在心跳路径传 `allowFrom:[ownerId]`，只对 c2c 生效）与**非 id-like 的保留字面量**（core 只在非 heartbeat 模式下拒保留字面量）——避免误杀 core 的隐式 owner 心跳投递。
+  - **放行时原样回传 `to`**：core 把返回值当投递目标用（`x = O.to`），改写目标形态会把消息投到别处。
+  - **无 cfg ⇒ 拒绝**（无法核对白名单 ⇒ fail-closed）。
+  - **守卫**：新增 `tests/outbound-resolve-target.test.ts`（26 例：c2c / 群两侧的 fail-open 矩阵与 access-control 逐条对齐、scope 分流的反向锁「DM 名单命中同 id 但群名单未命中 ⇒ 拒绝」、mode 三态、原样回传 `to`、无 cfg 拒绝、装配面「outbound 已声明 resolveTarget」+ 端到端接线）。
+  - ⚠️ **已知边界**：`pairing` 模式下若运维同时配了**非空** `allowFrom`，则「只经 pairing store 放行、没进 allowFrom」的用户的**出站**投递会被本闸门拒绝（入站侧仍按 pairing store 放行）——core 的 `resolveTarget` 契约是**同步**的，读 pairing store 需异步 API，此处选择 fail-closed。
+
+- **修正本仓 ambient 影子类型 `ChannelPluginOutbound` 的契约漂移**：`src/openclaw-plugin-sdk.d.ts` 把 `deliveryMode` 写成 `"direct" | "queued"`，钉版 2026.12.10 的真实契约（`openclaw/plugin-sdk/channel-core` 的 `ChannelOutboundAdapter`）是 **`"direct" | "gateway" | "hybrid"`**（**没有 "queued"**）——照旧写法会让人以为存在一个 core 不认的投递模式。同时把 `resolveTarget` 的真实签名补进该影子类型（同步钩子，返回 `{ok:true,to} | {ok:false,error}`）。⚠️ 本仓实际装配走的是**真实**子路径 `openclaw/plugin-sdk/channel-core`（`src/channel.ts` 从那里导入 `createChatChannelPlugin`）⇒ 出站对象的类型检查一直对着真实契约，这段只是本仓零散引用的影子声明。
+
+- **配对运行时改走 ESM `import()`，修掉 12.10 引入的测试面全红**：12.10 新增依赖 `agentprofiles@0.2.0`——**ESM-only**（其 package.json 的 `exports` 只有 `import` 条件、没有 `require` 条件），且 openclaw 的 `conversation-runtime` 子路径会经 `built-in-*.mjs` 拉到它。插件原先用 `createRequire`（**CJS require**）加载 `openclaw/plugin-sdk/conversation-runtime` ⇒ 生产（Node 24 的 require(esm)）能过，但**测试运行器会把 openclaw 的 ESM 图降级成 CJS**（tsx 的 CJS hook）⇒ `require("agentprofiles")` 直接 `ERR_PACKAGE_PATH_NOT_EXPORTED`（"No \"exports\" main defined in .../agentprofiles/package.json"），`tests/dispatch-lifecycle.test.ts`（6 例）、`tests/ingress-evidence.test.ts`（17 例）、`tests/ingress-evidence-pairing-store.test.ts`（1 例）全红。
+  - **改法**：`src/adapter/pairing.ts` 的模块加载从 `createRequire` 改为**惰性动态 `import()`**（一律走 ESM 解析，`import` 条件命中）——测试与生产同源，且不再依赖 Node 的 require(esm) 行为。tsup 的 CJS 产物里保留**真** `import()`（已核对 `dist/index.cjs`），不降级成 require。
+  - **代价**：`PairingApi.buildReply` 从同步变异步（模块加载本身是异步的），唯一调用方 `src/middleware/access-control.ts` 改 `await`。配对的**语义**零变更（同一批函数、同一批实参）；加载失败仍在调用方的 try/catch 里降级（`access:pairing_error` / 「名单为空」降级）。
+  - ⚠️ 12.10 的 `conversation-runtime` 仍导出 `readChannelAllowFromStore` / `upsertChannelPairingRequest` / `buildPairingReply` 三个函数（逐个核对）⇒ 配对链路的 API 面**未变**。
+
 - **入站派发迁到 routed API：core 独占 message_sending / durable 分支 / delivery custody（issue #196）**：此前插件的入站回复走 **legacy** `runtime.channel.reply.dispatchReplyWithBufferedBlockDispatcher`（core 侧 mode=`legacy-dispatcher`）——插件自己拼 `dispatcherOptions.deliver`、自己挂 `runDispatch`，core 的 `message_sending` hook、durable 分支与投递结算全部绕开这条路径，未接入 routed delivery 契约。现在 `resolveTurn` 结果改成 **routed 形状**：`{ channel, accountId, cfg, route: { agentId, sessionKey }, ctxPayload, record, delivery: { deliver, onError }, replyOptions }`——core 见到结果里有 `route` 且**没有** `runDispatch` 时走 `dispatchRoutedChannelTurn`（mode=`routed-delivery`），插件只负责「把一条 payload 发出去」。连带口径：① `route.agentId` / `route.sessionKey` 同时决定 core 侧的 `routeSessionKey` 与 `storePath`（core 用与插件同一套 `resolveSessionStorePathCore` 口径算）⇒ `agentId` 必须与插件自算 storePath 时用的是同一个值；② `recordInboundSession` 交回 core 持有（core 用同一函数算 storePath），插件侧的 `resolveStorePath` 探针随之删除；③ `turnAdoptionLifecycle` 由 `replyOptions` 单点承载（core 从它派生 `runDispatchLifecycle`），并会在 **dispatch 被跳过**（outbound echo / bot-loop 保护）时也回调 `onAdopted`——两种情形的共同点是「turn 已终局、回复车道不会再有后续」，故都放行防抖链；④ `delivery.durable` **刻意不声明**——声明后 core 的 durable 分支会**绕过**插件的 deliver 接管 final payload，插件的流式 / ask_user 卡 / 进度卡会全部落空。
   - ⚠️ **issue 原文写错了 API 路径**：routed 入口是 `runtime.channel.inbound.dispatch`（core 侧 `dispatchRoutedChannelTurn`），`runtime.channel.inbound.dispatchReply` 是 **legacy**（`dispatchAssembledChannelTurn`）。插件**不直接调用** `inbound.dispatch`——core 在 `inbound.run` 的 resolveTurn 结果里读到 `route` 时内部就会走 routed 派发；插件侧只做**能力探测**（钉版基线 2026.11.12 必须有它，否则 resolveTurn 形状与 core 期望对不上）。
-  - ⚠️ **不保留 legacy 回退**：仓库基线是 openclaw 2026.11.12，不再保留对更旧版本的回退（与既有约定一致）。
+  - ⚠️ **不保留 legacy 回退**：仓库基线是 openclaw 2026.12.10，不再保留对更旧版本的回退（与既有约定一致）。
   - **守卫**：14 个既有测试文件的 fake runtime 迁到 routed 形状（`channel.inbound.dispatch` + resolveTurn 包装）+ `tests/dispatch-lifecycle.test.ts` 改断言 routed 形状（15 用例）。
   - ⚠️ **需真机验证**：流式（`streaming-parked-finalize` / `streaming-segment-model` / `stream-usage-footer`）与 room_event 群路径的**行为**是否与迁移前一致——契约级测试只能保证形状与调用序，真机行为需在真实 QQ 网关上确认。
 - **出站失败语义改用框架错误类型：区分「没发出去」与「结果不明」（issue #194）**：此前发送失败被降级成返回值（`{ visibleReplySent: false }`）再抛成**裸 `Error`**——core 无法区分「确定没发出去（可安全重试）」与「发出去了但结果不明（不可重试）」；`visibleReplySent: false` 还会被 core 结算成 `suppressed`（把「失败」记成「有意不发」），裸 `Error` 则被判 `unknown`。durable 投递路径一开（#192 步骤 B），这个区分直接决定 core 的 durable 队列会不会**反复重试注定失败的发送**。现在：① 新增 `src/outbound/send-failure.ts`（`classifySendFailure` / `permanentLocalRejection` / `throwSendFailure`）——平台业务拒绝（`ApiError` 带 `bizCode`）与 HTTP 4xx ⇒ `not_dispatched`；网络中断（`httpStatus === 0`）/ 5xx / 非 `ApiError` ⇒ `unknown`（**保守**：宁可少重试，不可重复投递）；本地预检拒绝（账号未运行 / 被动配额耗尽 / 媒体源不可用）⇒ `not_dispatched` + `permanent`。② 发送失败一律**抛错**（`ChannelDeliveryResult` 没有失败分类字段，返回值表达不了失败）：`not_dispatched` ⇒ `PlatformMessageNotDispatchedError`（`permanent` 时带 `retryable: false`，core 判 `suppressed` 终态、不再重试）；`unknown` ⇒ 抛**原始错误**（core 判 `unknown`、不重试）。③ 「已发出部分内容后再失败」⇒ `createChannelPartialDeliveryError`（`openclaw/plugin-sdk/channel-inbound`），保留已接受部分的证据（正文先于 partial 错误送出）。守卫：`tests/send-failure-semantics.test.ts`（11 用例：分类口径 / 抛错类型 / partial delivery / permanent 终态）。

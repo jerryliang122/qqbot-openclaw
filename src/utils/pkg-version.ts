@@ -16,7 +16,7 @@ export function getPackageVersion(): string {
 }
 
 /**
- * OpenClaw 框架版本（PluginRuntime.version，peer >=2026.11.12 恒存在）。
+ * OpenClaw 框架版本（PluginRuntime.version，peer >=2026.12.10 恒存在）。
  */
 export function getOpenclawVersion(runtimeVersion?: string): string {
   return runtimeVersion && runtimeVersion !== 'unknown' ? runtimeVersion : 'unknown';

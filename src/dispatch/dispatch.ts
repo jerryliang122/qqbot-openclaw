@@ -450,7 +450,7 @@ export async function dispatchToOpenClaw(
   dlog?.debug(`received sender=${envelope.senderId} scope=${envelope.chatScope} msgId=${envelope.messageId}`);
 
   if (!adapters.inboundRun || !adapters.dispatchInbound) {
-    dlog?.error(`runtime adapter inboundRun/inbound.dispatch not available (openclaw=${adapters.version}, requires >=2026.11.12)`);
+    dlog?.error(`runtime adapter inboundRun/inbound.dispatch not available (openclaw=${adapters.version}, requires >=2026.12.10)`);
     return;
   }
 

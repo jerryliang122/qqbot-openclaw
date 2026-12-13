@@ -30,6 +30,7 @@ import { createChannelDeliveryAccumulator, createMessageReceiptFromOutboundResul
 import type { MessageReceipt, MessageReceiptPartKind } from 'openclaw/plugin-sdk/channel-outbound';
 import { resolveQQBotAccount, resolveQQBotInlineButtonsScope, DEFAULT_ACCOUNT_ID, isQQBotInlineButtonsEnabledForTarget } from './config.js';
 import { parseTarget } from './outbound/target.js';
+import { resolveQQBotOutboundTarget } from './outbound/resolve-target.js';
 import { sanitizeQQBotText } from './outbound/sanitize.js';
 import { chunkQQBotMarkdown } from './outbound/chunker.js';
 import {
@@ -444,6 +445,18 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
   return {
     ...quotaAdapter,
     deliveryMode: 'direct' as const,
+
+    /**
+     * 出站目标白名单闸门（框架契约 `outbound.resolveTarget`）。
+     *
+     * core 在插件**不实现**该钩子时走兜底分支：`to` 非空即放行，通道的
+     * `allowFrom` / `groupAllowFrom` 不参与出站判定 ⇒ cron 的
+     * `delivery.to` 可绕过入站闸门投递到任意 openid / 群。实现本钩子后，
+     * 名单外目标一律 `{ok:false}`（core 按 delivery-target 失败处理）。
+     *
+     * 口径与入站闸门同源，见 `src/outbound/resolve-target.ts`。
+     */
+    resolveTarget: resolveQQBotOutboundTarget,
 
     sendText: async (ctx: ChannelOutboundSendContext): Promise<ChannelOutboundDeliveryResult> =>
       sendPlainText(ctx),

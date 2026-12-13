@@ -202,7 +202,7 @@ export const qqbotAgentPromptAdapter = {
  * 一旦退化成 `string`，抬钉版时 typecheck 会**响亮报错**（而不是等到线上
  * 静默降级）——所以这里把该失败前移到编译期。
  *
- * 注意：地板抬到 `2026.11.12` 后，框架的 `ChannelAgentPromptAdapter`
+ * 注意：地板抬到 `2026.12.10` 后，框架的 `ChannelAgentPromptAdapter`
  * **已经带这个字段**（`questionInputMode?: "buttons"`），`createChatChannelPlugin`
  * 会拿它做类型检查——实测把值改成 `'native'` 会红：
  * `src/channel.ts(250,5): Type '"native"' is not assignable to type '"buttons"'`。
