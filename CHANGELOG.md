@@ -4,11 +4,21 @@
 
 - 发版流程：推送 `v*` tag → GitHub Actions 自动校验版本一致性、跑全量检查、构建产物 → **自动发布 npm**（`@jerryliang122/openclaw-qqbot`，OIDC Trusted Publishing 免 token）→ 创建 GitHub Release 并附 `npm pack` 产物
 - 版本规则：语义化版本（SemVer）。Major 位变更意味着存在 Breaking Change（配置格式 / 运行要求 / 公开 API）
-- 运行要求：**OpenClaw >= 2026.11.12**（peer 依赖硬性要求，见 package.json）
+- 运行要求：**OpenClaw >= 2026.12.10**（peer 依赖硬性要求，见 package.json）
 
 ---
 
 ## [Unreleased]
+
+### 变更
+
+- **抬 SDK 地板：openclaw `2026.11.12` → `2026.12.10`**。`peerDependencies.openclaw` → `>=2026.12.10`，`devDependencies.openclaw` → 精确钉版 `2026.12.10`（**两者恒等**——钉版必须恒等于 peer 承诺的最低版本，两者脱钩就测不出「误用旧版没有的 API」，虚假承诺只在用户运行时炸；仓库既有守卫 `tests/repo-conventions.test.ts` 的「devDependency openclaw 钉版 === peer 最低版本」与 `tests/sdk-surface.test.ts` 的「钉版一致性」共同锁住这条不变式）。
+  - ⚠️ **运行要求变更（Breaking）**：装本版插件**必须先把 openclaw 升到 `>=2026.12.10`**。peer 是硬性下限，低于它的 openclaw 装不上（或装上后行为未定义）。配置格式零变更，`channels.qqbot` 配置无需改动。
+  - **为什么 peer 下限跟着抬**（而不是保留 `>=2026.11.12`）：钉版 = 验证**最旧受支持 API 面**，typecheck 只对 12.10 跑 ⇒ 保留 11.12 就是对外承诺一个**没有被验证过**的 API 面（虚假承诺只在用户运行时炸，v7.0.0 的原话）。
+  - **12.10 带来自带的 cron（定时任务）**：core 全包，插件不用写 cron 代码；cron 的 `delivery.to` 直接走 core 的出站目标解析 ⇒ 通道侧必须自己把「出站目标是否在白名单内」这条闸门补上（见下方「修复」条）。
+  - **本仓零 API 面变更**：插件用到的 29 个 `plugin-sdk` 子路径在 12.10 上全部仍在（`tests/sdk-surface.test.ts` 的子路径与 ambient stub 守卫全绿）；唯一改动的是本仓自己声明的 `deliveryMode` 影子类型（见下方「修复」条）。
+  - **顺带把「地板」这个事实的全仓副本对齐**（v7.0.0 的同一口径）：`src/` 里 13 处「peer 地板 / 构建基线 / 地板 X 起该子路径恒在」的注释与 **2 条用户可见的运行时错误消息**（`persistAuthConfig: ... requires openclaw >= X` / `runtime adapter inboundRun/dispatchReply not available (... requires >=X)`）同步到新地板——旧值会让排障时被指向一个**低于受支持地板**的版本。`README.md` / `README.zh.md` 的运行要求与平台徽标同步。
+  - ⚠️ **未复核项**：源码里若干「钉版 2026.11.12」的注释（如 `src/utils/allow-from.ts` 的 core `formatAllowFrom` 用法、`src/channel.ts` / `src/config.ts` 的 audit 路径、`src/middleware/access-policy.ts` 的 `resolvePluginDmPolicy`）记录的是**在 11.12 上做的观察**，本次未在 12.10 上逐条复核，仍按历史观察保留。
 
 ### 新增
 
@@ -26,7 +36,7 @@
 
 - **入站派发迁到 routed API：core 独占 message_sending / durable 分支 / delivery custody（issue #196）**：此前插件的入站回复走 **legacy** `runtime.channel.reply.dispatchReplyWithBufferedBlockDispatcher`（core 侧 mode=`legacy-dispatcher`）——插件自己拼 `dispatcherOptions.deliver`、自己挂 `runDispatch`，core 的 `message_sending` hook、durable 分支与投递结算全部绕开这条路径，未接入 routed delivery 契约。现在 `resolveTurn` 结果改成 **routed 形状**：`{ channel, accountId, cfg, route: { agentId, sessionKey }, ctxPayload, record, delivery: { deliver, onError }, replyOptions }`——core 见到结果里有 `route` 且**没有** `runDispatch` 时走 `dispatchRoutedChannelTurn`（mode=`routed-delivery`），插件只负责「把一条 payload 发出去」。连带口径：① `route.agentId` / `route.sessionKey` 同时决定 core 侧的 `routeSessionKey` 与 `storePath`（core 用与插件同一套 `resolveSessionStorePathCore` 口径算）⇒ `agentId` 必须与插件自算 storePath 时用的是同一个值；② `recordInboundSession` 交回 core 持有（core 用同一函数算 storePath），插件侧的 `resolveStorePath` 探针随之删除；③ `turnAdoptionLifecycle` 由 `replyOptions` 单点承载（core 从它派生 `runDispatchLifecycle`），并会在 **dispatch 被跳过**（outbound echo / bot-loop 保护）时也回调 `onAdopted`——两种情形的共同点是「turn 已终局、回复车道不会再有后续」，故都放行防抖链；④ `delivery.durable` **刻意不声明**——声明后 core 的 durable 分支会**绕过**插件的 deliver 接管 final payload，插件的流式 / ask_user 卡 / 进度卡会全部落空。
   - ⚠️ **issue 原文写错了 API 路径**：routed 入口是 `runtime.channel.inbound.dispatch`（core 侧 `dispatchRoutedChannelTurn`），`runtime.channel.inbound.dispatchReply` 是 **legacy**（`dispatchAssembledChannelTurn`）。插件**不直接调用** `inbound.dispatch`——core 在 `inbound.run` 的 resolveTurn 结果里读到 `route` 时内部就会走 routed 派发；插件侧只做**能力探测**（钉版基线 2026.11.12 必须有它，否则 resolveTurn 形状与 core 期望对不上）。
-  - ⚠️ **不保留 legacy 回退**：仓库基线是 openclaw 2026.11.12，不再保留对更旧版本的回退（与既有约定一致）。
+  - ⚠️ **不保留 legacy 回退**：仓库基线是 openclaw 2026.12.10，不再保留对更旧版本的回退（与既有约定一致）。
   - **守卫**：14 个既有测试文件的 fake runtime 迁到 routed 形状（`channel.inbound.dispatch` + resolveTurn 包装）+ `tests/dispatch-lifecycle.test.ts` 改断言 routed 形状（15 用例）。
   - ⚠️ **需真机验证**：流式（`streaming-parked-finalize` / `streaming-segment-model` / `stream-usage-footer`）与 room_event 群路径的**行为**是否与迁移前一致——契约级测试只能保证形状与调用序，真机行为需在真实 QQ 网关上确认。
 - **出站失败语义改用框架错误类型：区分「没发出去」与「结果不明」（issue #194）**：此前发送失败被降级成返回值（`{ visibleReplySent: false }`）再抛成**裸 `Error`**——core 无法区分「确定没发出去（可安全重试）」与「发出去了但结果不明（不可重试）」；`visibleReplySent: false` 还会被 core 结算成 `suppressed`（把「失败」记成「有意不发」），裸 `Error` 则被判 `unknown`。durable 投递路径一开（#192 步骤 B），这个区分直接决定 core 的 durable 队列会不会**反复重试注定失败的发送**。现在：① 新增 `src/outbound/send-failure.ts`（`classifySendFailure` / `permanentLocalRejection` / `throwSendFailure`）——平台业务拒绝（`ApiError` 带 `bizCode`）与 HTTP 4xx ⇒ `not_dispatched`；网络中断（`httpStatus === 0`）/ 5xx / 非 `ApiError` ⇒ `unknown`（**保守**：宁可少重试，不可重复投递）；本地预检拒绝（账号未运行 / 被动配额耗尽 / 媒体源不可用）⇒ `not_dispatched` + `permanent`。② 发送失败一律**抛错**（`ChannelDeliveryResult` 没有失败分类字段，返回值表达不了失败）：`not_dispatched` ⇒ `PlatformMessageNotDispatchedError`（`permanent` 时带 `retryable: false`，core 判 `suppressed` 终态、不再重试）；`unknown` ⇒ 抛**原始错误**（core 判 `unknown`、不重试）。③ 「已发出部分内容后再失败」⇒ `createChannelPartialDeliveryError`（`openclaw/plugin-sdk/channel-inbound`），保留已接受部分的证据（正文先于 partial 错误送出）。守卫：`tests/send-failure-semantics.test.ts`（11 用例：分类口径 / 抛错类型 / partial delivery / permanent 终态）。
