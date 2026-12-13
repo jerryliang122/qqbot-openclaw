@@ -58,7 +58,10 @@ export function createQQBotPluginBase(params: QQBotPluginBaseParams = {}) {
       reply: true,
       // 平台无消息特效
       effects: false,
-      // 平台未开放群管理接口
+      // 平台**已**开放群管理接口（2026-08 起群禁言/群成员管理/入群审批等，
+      // 见官方 api-v2 changelog），但均要求机器人为该群群主/管理员，插件
+      // 无法事先判定某群是否满足 ⇒ 保持 false（能力声明必须诚实：
+      // 对不满足权限的群声明 true 只会把可兑现性撒谎暴露在框架侧）。
       groupManagement: false,
       // 声明 TTS 语音投递能力：QQ 走 SILK 语音气泡（voice-note），
       // 不声明时框架会把 TTS 当普通音频文件（audio-file）投递。

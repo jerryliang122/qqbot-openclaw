@@ -411,6 +411,14 @@ export class QQBotGateway {
       const result = await send(resolvedTarget);
       assertNotAsyncErrorBody(result.message, `/v2/${resolvedTarget.scope === 'group' ? 'groups' : 'users'}/${resolvedTarget.targetId}/messages`);
       this.notifyTypingRefresh(target);
+      // `?? { id: '' }` 兜底（PR-3 阶段 2 遗留项）评估结论（2026-12，不改行为）：
+      // 钉版 SDK 1.1.0 的 sendMediaMessage 经 api-client.request 返回——2xx 响应
+      // 要么抛 ApiError（空 body / 非 JSON / HTML / err_code 体经上行的
+      // assertNotAsyncErrorBody 拦截），要么返回 JSON.parse 结果，`undefined`
+      // 实际不可达（唯一理论路径是字面 "null" body，无实测证据）。「无 id 的
+      // 接受发送」按 issue #195 的 no_identity 口径上报，刻意**不**判失败：
+      // 改成报失败会让 media-send 的 voice→file 兜底重发一条，把「平台可能
+      // 已收下」变成重复发送风险——宁可少报失败，不可重复投递。
       return result.message ?? { id: '', timestamp: Date.now() };
     } catch (err) {
       const retried = await this.retryOnDeadAnchor(err, {

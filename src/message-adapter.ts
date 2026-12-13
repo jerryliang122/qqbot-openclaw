@@ -98,9 +98,15 @@ export const qqbotMessageReceiveAdapter = {
  * ⚠️ **刻意不**声明 `media` / `payload` / `silent` / `thread`：
  * - `thread` —— QQ 没有 thread 概念，无法兑现；
  * - `silent` —— QQ 无「静默投递」平台语义，无法兑现；
- * - `media` / `payload` —— 文本之外的 durable 投递形态尚未验证，刻意留着
- *   不声明 ⇒ core 判 `capability_mismatch` ⇒ 这些形态退回**非** durable
- *   路径（与本改动前的行为一致），而不是被半吊子地当作已支持。
+ * - `media` / `payload` —— **本通道 durable-final 只支持纯文本**（主人裁定，
+ *   2026-12）。不声明 ⇒ core 按 `deriveDurableFinalDeliveryRequirements`
+ *   对媒体形态判 `capability_mismatch` ⇒ 该次 durable 投递按 `unsupported`
+ *   **显式失败**（用户可见，绝不静默吞掉）。这是刻意选择，不是缺口：
+ *   core 自带的 cron（定时任务）默认 `durability: 'required'`，若声明 media
+ *   能力，core 会认定本通道支持 durable 媒体投递，投递失败时触发 recovery
+ *   盲重投 ⇒ 用户收到重复媒体。声明「不支持的形态」的代价远大于「cron 投
+ *   媒体报 capability_mismatch」——后者是诚实失败，前者是重复发送风险。
+ *   普通（非 durable）会话内的媒体路径不受影响（`sendMedia` 直发）。
  */
 export const qqbotDurableFinalCapabilities = {
   text: true,
