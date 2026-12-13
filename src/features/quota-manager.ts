@@ -143,11 +143,47 @@ export const PLATFORM_PASSIVE_WINDOW = {
 } as const;
 
 /**
+ * 锚点来源 scope（记账 key 与窗口口径的唯一依据）。
+ *
+ * 平台的 msg_seq 计数是「**一个 msg_id 一条序列**」，与**回复目标**的 scope
+ * 无关——官方《发送单聊消息》文档明写：「msg_id 可传群消息的 ID，私聊回复该群
+ * 消息的发送者……有效时间与次数按群消息规则计算，且**与群内回复共用同一个
+ * msg_id 的次数上限**」。⇒ 同一个 msg_id 被「群内回复」与「私聊回复」消费时，
+ * 二者落在**同一条 seq 序列**上。
+ *
+ * ⇒ 记账必须落在**同一个 key** 上。若 key 里存的是 target scope（回复目标的
+ * 会话类型），群锚点被私聊消费时会另起一套 count/seq ⇒ 两套序列各自从 1
+ * 开始 ⇒ 撞号 ⇒ 平台 40054005「消息被去重」。
+ *
+ * 锚点来源 scope 的取法：这条 msg_id **入站登记**时（`registerMsgIdWindow`）
+ * 建的配额条目所在的 scope——它就是该消息的来源会话。查不到（条目被容量控制
+ * 淘汰且尚未被消费过）时回落到 target scope。
+ *
+ * @param targetScope 调用方按**回复目标**推出的 scope（仅作回落用）
+ */
+function resolveAnchorScope(
+  accountId: string,
+  msgId: string,
+  targetScope: 'c2c' | 'group',
+): 'c2c' | 'group' {
+  const otherScope = targetScope === 'c2c' ? 'group' : 'c2c';
+  const hasTarget = quotaCache.has(`${accountId}:${targetScope}:${msgId}`);
+  const hasOther = quotaCache.has(`${accountId}:${otherScope}:${msgId}`);
+  // 两个 scope 都有条目 ⇒ 无法从条目分辨来源（理论上不该发生：登记只建一条），
+  // 保守用 target scope；只有另一侧有条目 ⇒ 锚点来源就是另一侧。
+  if (!hasTarget && hasOther) return otherScope;
+  return targetScope;
+}
+
+/**
  * 入站消息登记时预注册配额窗口（幂等：已有条目不覆盖）。
  *
  * 把过期窗口锚定到**消息接收时刻**（receivedAt = Date.parse(平台事件 timestamp)，
  * 缺失时调用方传 Date.now()），而非首次消耗时刻——修复旧实现「首耗晚于接收时
  * 本地窗口超出平台窗口」的缺陷。重复推送不会重置窗口。
+ *
+ * ⚠️ 这里的 scope 是**锚点来源 scope**（入站消息所在的会话），不是回复目标的
+ * scope——它是记账 key 的权威来源（见 `resolveAnchorScope`）。
  */
 export function registerMsgIdWindow(params: {
   accountId: string;
@@ -191,7 +227,9 @@ export function checkPassiveReplyQuota(params: QuotaCheckParams): boolean {
     return false;
   }
 
-  const key = `${accountId}:${scope}:${msgId}`;
+  // 记账 key 按**锚点来源 scope**（同一条 msg_id 只有一个序列，见
+  // resolveAnchorScope）——调用方传的是回复目标的 scope，仅作回落。
+  const key = `${accountId}:${resolveAnchorScope(accountId, msgId, scope)}:${msgId}`;
   const now = Date.now();
 
   const cached = quotaCache.get(key);
@@ -220,6 +258,23 @@ export function checkPassiveReplyQuota(params: QuotaCheckParams): boolean {
  * 反应式模型下「检查」只判 TTL 窗口与死锚点（不判次数）；count 仅观测
  * 计数。消耗成功时同时为该 msg_id 发号 msg_seq（单调递增、从不回滚——
  * 浪费序号无害，相同 msg_id+msg_seq 精确重复才是平台硬错误 40054005）。
+ *
+ * TODO（PR-3 阶段 2 **明确排除**，未来纳入时从这里开始动）：
+ * QQ SDK 1.1.0 起 `event_id` 可作第二被动锚点（INTERACTION_CREATE /
+ * C2C_MSG_RECEIVE / FRIEND_ADD / GROUP_ADD_ROBOT / GROUP_MSG_RECEIVE 等事件
+ * 可带 event_id 回复，与 msg_id 二选一；SDK 的 `resolveReplyIds` 规则是
+ * msg_id 优先、无 msg_id 才用 event_id）。**本阶段不纳入**——它会把记账重构
+ * 翻倍：event_id 是独立的 seq 命名空间，纳入意味着
+ * ① key 结构要区分锚点类型（`acct:scope:msgId` 只有 msg_id 一类）；
+ * ② `passive-reserve.ts`（预留唯一入口）要认 event_id 锚点并补它的 receivedAt；
+ * ③ `msgid-cache`（事件时间登记）要给 event_id 建独立的登记口径；
+ * ④ `gateway/qqbot-gateway.ts` 的 `resolveOutboundAnchor` / msg_seq 发号链要透传
+ *    event_id；
+ * ⑤ 死锚点码集合要补 event_id 的过期/无效/不支持码（官方文档：40034025
+ *    event_id 无效 / 40034026 event_id 已过期 / 40034027 该事件不支持回复）；
+ * ⑥ interaction 回调路径（`sendQuestionMessage` 的续卡）要改挂 event_id。
+ * 在上面六处一起改之前，**不要**把 event_id 挂进这条消耗链——半套实现只会
+ * 造出「同一事件两条 seq 序列」的记账分裂。
  */
 export function checkAndConsumePassiveReplyQuota(
   params: QuotaCheckParams & {
@@ -247,9 +302,14 @@ export function checkAndConsumePassiveReplyQuota(
     return { canReply: false, seq: 0, rollback: () => {} };
   }
 
-  const key = `${accountId}:${scope}:${msgId}`;
+  // 记账 key 与窗口口径都按**锚点来源 scope**（不是回复目标的 scope）：平台侧
+  // 「一个 msg_id 一条 seq 序列」，群锚点被私聊消费时必须接着同一条序列发号，
+  // 否则两套计数器各自从 1 开始 ⇒ 撞号 ⇒ 平台 40054005「消息被去重」。
+  // 调用方传的 scope 是 target scope，仅在查不到锚点条目时作回落。
+  const anchorScope = resolveAnchorScope(accountId, msgId, scope);
+  const key = `${accountId}:${anchorScope}:${msgId}`;
   const now = Date.now();
-  const ttl = QUOTA_LIMITS[scope].ttlMs;
+  const ttl = QUOTA_LIMITS[anchorScope].ttlMs;
 
   let cached = quotaCache.get(key);
 
@@ -304,11 +364,11 @@ export function checkAndConsumePassiveReplyQuota(
   // 仅当 logger 真正在场（log.info 可调）才置位/打日志：主出站路径
   // （outbound-service.reservePassiveReply）此前不传 logger，无条件置位
   // 会让标志被「烧死」——之后即使带上 logger 也永不再打（评审 #86-F1）
-  const limit = QUOTA_LIMITS[scope].count;
+  const limit = QUOTA_LIMITS[anchorScope].count;
   if (cached.count > limit && !cached.overLimitLogged && log?.info) {
     cached.overLimitLogged = true;
     log.info(
-      `[${accountId}] passive reply count ${cached.count} exceeded documented limit ${limit} (${scope}); ` +
+      `[${accountId}] passive reply count ${cached.count} exceeded documented limit ${limit} (${anchorScope}); ` +
         'platform probe 2026-11-02 showed the cap is not enforced — continuing passively',
     );
   }
@@ -342,13 +402,18 @@ export function invalidateMsgIdQuota(params: {
   scope: 'c2c' | 'group';
 }): void {
   const { accountId, msgId, scope } = params;
-  const key = `${accountId}:${scope}:${msgId}`;
+  // 记账 key 按**锚点来源 scope**（消耗侧的口径一致，见 resolveAnchorScope）：
+  // 调用方（网关/typing）传的是回复目标的 scope——群锚点被私聊消费后判死，
+  // 必须标在锚点自己的那条条目上，否则死标记落在没人查的 key 上 ⇒ 死锚点
+  // 继续被消耗、每条消息都吃一次平台确定性拒绝。
+  const anchorScope = resolveAnchorScope(accountId, msgId, scope);
+  const key = `${accountId}:${anchorScope}:${msgId}`;
   const cached = quotaCache.get(key);
   if (!cached) return;
   cached.dead = true;
   // 观测计数只升不降：判死前的真实消耗次数（可能已超文档上限）是
   // 「平台是否执行次数上限」的定位证据，不得回截抹掉（评审 #86-F2）
-  cached.count = Math.max(cached.count, QUOTA_LIMITS[scope].count);
+  cached.count = Math.max(cached.count, QUOTA_LIMITS[anchorScope].count);
   quotaCache.set(key, cached);
 }
 
@@ -369,6 +434,11 @@ export function clearQuotaCacheForAccount(accountId: string): void {
   }
 }
 
+/**
+ * 按 scope 统计被动会话与消耗。⚠️ scope 的语义是**锚点来源 scope**（入站消息
+ * 所在的会话，见 `registerMsgIdWindow` / `resolveAnchorScope`）——群锚点被私聊
+ * 消费的消耗同样计入 'group'，不计入 'c2c'。
+ */
 export function getQuotaStats(accountId: string, scope: 'c2c' | 'group'): {
   activeSessions: number;
   totalUsage: number;
