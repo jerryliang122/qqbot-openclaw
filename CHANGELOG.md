@@ -12,6 +12,11 @@
 
 ### 变更
 
+- **清 outbound 侧零引用死代码（PR-3 阶段 3）**，逐项先 grep 全仓（src/tests/index.ts 导出桶/node_modules 框架包）确认无消费者再删：
+  - **`src/outbound/outbound-service.ts`**：删模块级 `sendVoice` / `sendVideo`（媒体发送统一走 `outbound/media-send.ts`——其内部调的是 **gateway** 的 `sendVoice`/`sendVideo` 方法，与模块级两函数是两回事，网关侧不动）与 `OutboundService` 类（注释自称「deliver-pipeline 专用」，实际 deliver-pipeline 只 import 类型，全仓零引用）。**保留**模块级 `sendMedia`——`index.ts` 公开 API 导出桶仍导出它（仓库内无调用方，属对外 API 面），其依赖 `resolveVoiceSource` / `MEDIA_KIND_TO_FILE_TYPE` 随之保留。
+  - **`canSendTyping`**（`src/outbound-adapter.ts`）：插件侧零调用（typing 中间件 `middleware/typing.ts` 与 `typing-refresh` 直接用 `quota-manager.checkPassiveReplyQuota` 判活）；框架侧钉版 openclaw 2026.12.10 全包（dist + .d.ts）**零引用该字面量**——框架 typing 走 `createTypingCallbacks` / `createTypingKeepaliveLoop` 回调制，从不调出站适配器上的该方法。删接口成员 + 实现 + 4 个单测 + 装配断言。**零行为变更**。
+  - **`PLATFORM_PASSIVE_WINDOW`**（`src/features/quota-manager.ts`）：生产零消费者（quota-manager 内部走 `QUOTA_LIMITS[scope].ttlMs`；`msgid-cache` 从不引用该常量，其文件头「两层窗口共用」的注释与事实不符）。删导出，测试改用本地常量；`msgid-cache` 头注释同步改写（本文件不做 TTL 判定，窗口与判活全在 quota-manager）。
+
 - **删除只写不读的群忙闲模块 `src/features/group-session-busy.ts`（兑现 issue #178 的追记项，PR-3 阶段 3）**：PR-B 删内存合批路径（#153）后本模块只剩写侧——`markGroupTurnStarted` / `markGroupTurnFinished` 仍被 `dispatchToOpenClaw` 无条件调用，读侧 `isGroupBusy` / `onGroupIdle` 零生产调用方（唯一消费者 `group-merge.ts` 已随 #153 删除）。删除前提（#178 追记列明）已核实成立：现行群忙闲/合批判据是 **durable lane 的时间窗合批**（`ingress-batcher.ts` 的 `resolveGroupMergeWindowMs`），不消费任何进程内 busy 信号。连带清理：dispatch.ts 两个调用点与 `groupTurnOpenid` 局部变量、`tests/source-invariants.test.ts` 的「dispatch 入口 → markGroupTurnStarted 零 await」不变量（其守护对象「busy 标记同步于派发」随读侧消亡而失去意义；evidence promise「只启动不 await」的纪律仍由代码注释承载）、`tests/shared-module-state.test.ts` 两行键登记、`tests/inbound-group-state-shared.test.ts` 的群忙闲跨实例用例与相关断言、`tests/dispatch-lifecycle.test.ts` 的 busy 窗口断言（evidence 挂起 ⇒ buildContext 不先行的断言保留）。**零行为变更**：读侧本就无人调用。issue #178 的主诉求（dispatch.ts 拆分）仍按原 issue 口径「本期不处理」。
 
 - **抬 SDK 地板：openclaw `2026.11.12` → `2026.12.10`**。`peerDependencies.openclaw` → `>=2026.12.10`，`devDependencies.openclaw` → 精确钉版 `2026.12.10`（**两者恒等**——钉版必须恒等于 peer 承诺的最低版本，两者脱钩就测不出「误用旧版没有的 API」，虚假承诺只在用户运行时炸；仓库既有守卫 `tests/repo-conventions.test.ts` 的「devDependency openclaw 钉版 === peer 最低版本」与 `tests/sdk-surface.test.ts` 的「钉版一致性」共同锁住这条不变式）。
@@ -75,6 +80,7 @@
 
 ### 修复
 
+- **判死不再上抬观测 count：删伪造「已耗尽」证据的 `Math.max`（PR-3 阶段 3）**：`invalidateMsgIdQuota` 此前执行 `count = Math.max(count, 文档上限)`（评审 #86-F2 的「只升不降」）——count 低于上限时（如锚点只回复 2 次就过期判死）把 2 抬成 4/5，恰好伪造出 F2 要保住的「真实消耗证据」的反面。改为 count 原样保留。安全性：防回滚复活死锚点由 `dead` 标志承担（消耗/探测两侧先查 dead、rollback 拒绝死条目），与 count 数值无关；count 在死条目上唯一去处是 `getQuotaStats` 观测统计（src 内无生产调用方），行为零影响。守卫：`tests/quota-manager.test.ts` 增「count 低于文档上限不得上抬」用例，原「不回截超限计数」用例保持不变。
 - **死锚点判定补 `40034036`（群锚点过期码）——此前整条「判死 → 剔除锚点 → 同内容转主动重发一次」的兜底链在真实过期场景下不会启动**。2026-12-13 实测：群锚点 T+61min 返回 `HTTP 400 / err_code 40034036 / "消息发送失败，回复的msgid已经过期,不能回复"`；而 `ANCHOR_DEAD_CODES` 此前只有 `{40034005, 40034128}` ⇒ 网关的 `anchorDead` 判定为 false ⇒ **不剔除锚点、不转主动重发，消息直接硬失败**（用户看到的是一条失败，而不是一条迟到的主动重发）。现在集合为 `{40034036, 40034005, 40034128}`：`40034036` 是实测码；`40034005`（旧文档口径的过期码）与 `40034128`（历史事故码）**保留**（平台实测从不返回 40034128，但删掉有破坏既有测试/行为的风险）。
 - **网关的死锚点判定改用鸭子类型（`bizCode` 字段）而非 `instanceof ApiError`**：SDK 跨模块实例时 `instanceof` 不可靠 ⇒ 双实例场景下**漏判**死锚点 ⇒ 上面那条兜底链同样不启动。判定口径与 `quota-manager.isAnchorDeadError` 同源（该模块早就是鸭子类型实现，注释里已写明这个风险）。
 - **拒绝「无 `receivedAt` 的重建」——不再回落 `now+TTL`（行为修正：从「静默放宽」改成「拒绝」）**：配额条目缺失（被容量控制淘汰等）时重建窗口需要真实接收时刻；旧实现缺 `receivedAt` 就回落 `now+TTL`——**把窗口起点静默搬到当下**、给出**超出平台真实窗口**的 `expiresAt`，结果是被平台拒绝，而本地毫无察觉（本地以为自己还在窗口内）。现在缺 `receivedAt` ⇒ **拒绝重建**（`canReply=false`）⇒ 该次发送降级主动（不硬失败、不假装窗口还在）。生产路径上 `receivedAt` 由 `features/passive-reserve.ts` 统一补齐（msgid-cache 登记的平台事件时间），因此「条目缺失」不再等于「窗口失真」；只有**连接收时刻都查不到**（登记与配额条目双双丢失）时才拒绝。
