@@ -6,9 +6,8 @@
  * 存活管控（反应式配额：TTL/死锚点本地预检，次数不阻断——见
  * features/quota-manager.ts 文件头）。
  */
-import * as path from 'node:path';
-import { MediaFileType } from '@tencent-connect/qqbot-nodejs';
 import type { QQBotGateway } from '../gateway/index.js';
+import { MediaFileType } from '@tencent-connect/qqbot-nodejs';
 import type { InlineKeyboard, ResolvedQQBotAccount } from '../types.js';
 import { createPluginLogger } from '../utils/plugin-logger.js';
 import { isRemoteHttpUrl } from '../utils/ssrf-guard.js';
@@ -223,7 +222,7 @@ export interface SendResult {
   cause?: unknown;
 }
 
-// ── 公开 API（channel.ts / deliver-pipeline.ts 调用）──
+// ── 公开 API（dispatch / inbound-debounce / question-send 调用）──
 
 export async function sendText(params: {
   to: string;
@@ -345,137 +344,6 @@ export async function sendMedia(params: {
     // 保留原始 cause + 失败分类（issue #194）：「确定没发出去」与「结果不明」
     // 在框架侧是两种完全不同的处置（可重试 vs 终态）。
     return formatError(err, classifySendFailure(err));
-  }
-}
-
-export async function sendVoice(params: {
-  to: string;
-  source: { url?: string; base64?: string };
-  accountId?: string;
-  replyToId?: string;
-  account: ResolvedQQBotAccount;
-  quotaReserved?: boolean;
-}): Promise<SendResult> {
-  const accountId = params.account.accountId;
-  const resolved = resolveGatewayForSend(accountId);
-  // 账号未运行 = 本地预检拒绝：确定没发出去，且**永久**（重试也不会变，
-  // 账号不会自己起来）⇒ 框架不重试（issue #194）。
-  if (!resolved) {
-    const message = notRunningError(accountId);
-    return failureResult(message, permanentLocalRejection(message));
-  }
-  const target = parseTarget(params.to);
-  const reservation = reservePassiveReply({
-    replyToId: params.replyToId,
-    accountId: resolved.accountId,
-    scope: target.scope,
-    targetId: target.targetId,
-    quotaReserved: params.quotaReserved,
-  });
-  try {
-    const result = await resolved.gw.sendVoice(target, params.source, { msgId: reservation.msgId });
-    return { messageId: result.id };
-  } catch (err: unknown) {
-    reservation.rollback();
-    // 保留原始 cause + 失败分类（issue #194）：「确定没发出去」与「结果不明」
-    // 在框架侧是两种完全不同的处置（可重试 vs 终态）。
-    return formatError(err, classifySendFailure(err));
-  }
-}
-
-export async function sendVideo(params: {
-  to: string;
-  videoUrl: string;
-  accountId?: string;
-  replyToId?: string;
-  account: ResolvedQQBotAccount;
-  quotaReserved?: boolean;
-}): Promise<SendResult> {
-  const accountId = params.account.accountId;
-  const resolved = resolveGatewayForSend(accountId);
-  // 账号未运行 = 本地预检拒绝：确定没发出去，且**永久**（重试也不会变，
-  // 账号不会自己起来）⇒ 框架不重试（issue #194）。
-  if (!resolved) {
-    const message = notRunningError(accountId);
-    return failureResult(message, permanentLocalRejection(message));
-  }
-  const target = parseTarget(params.to);
-  const reservation = reservePassiveReply({
-    replyToId: params.replyToId,
-    accountId: resolved.accountId,
-    scope: target.scope,
-    targetId: target.targetId,
-    quotaReserved: params.quotaReserved,
-  });
-  try {
-    const result = await resolved.gw.sendVideo(target, params.videoUrl, { msgId: reservation.msgId });
-    return { messageId: result.id };
-  } catch (err: unknown) {
-    reservation.rollback();
-    // 保留原始 cause + 失败分类（issue #194）：「确定没发出去」与「结果不明」
-    // 在框架侧是两种完全不同的处置（可重试 vs 终态）。
-    return formatError(err, classifySendFailure(err));
-  }
-}
-
-// ── OutboundService（deliver-pipeline 专用）──
-
-export class OutboundService {
-  constructor(private readonly gw: QQBotGateway, private readonly accountId: string) {}
-
-  async sendText(to: string, text: string, msgId?: string): Promise<SendResult> {
-    const target = parseTarget(to);
-    const reservation = reservePassiveReply({
-      replyToId: msgId,
-      accountId: this.accountId,
-      scope: target.scope,
-      targetId: target.targetId,
-    });
-    try {
-      const result = await this.gw.sendText(target, text, {
-        msgId: reservation.msgId,
-        msgSeq: reservation.msgSeq,
-      });
-      return { messageId: result.id };
-    } catch (err: unknown) {
-      reservation.rollback();
-      // 保留原始 cause + 失败分类（issue #194）
-      return formatError(err, classifySendFailure(err));
-    }
-  }
-
-  async sendMedia(to: string, source: string, opts?: { text?: string; msgId?: string; mediaKind?: MediaKind }): Promise<SendResult> {
-    const target = parseTarget(to);
-    const reservation = reservePassiveReply({
-      replyToId: opts?.msgId,
-      accountId: this.accountId,
-      scope: target.scope,
-      targetId: target.targetId,
-    });
-    try {
-      const kind = opts?.mediaKind ?? 'image';
-      const resolvedMsgId = reservation.msgId;
-      if (kind === 'voice') {
-        const voiceSource = resolveVoiceSource(source);
-        const result = await this.gw.sendVoice(target, voiceSource, { text: opts?.text, msgId: resolvedMsgId });
-        return { messageId: result.id };
-      }
-      if (kind === 'video') {
-        const result = await this.gw.sendVideo(target, source, { text: opts?.text, msgId: resolvedMsgId });
-        return { messageId: result.id };
-      }
-      if (kind === 'file') {
-        const result = await this.gw.sendFile(target, source, { text: opts?.text, msgId: resolvedMsgId, fileName: path.basename(source) });
-        return { messageId: result.id };
-      }
-      const fileType = MEDIA_KIND_TO_FILE_TYPE[kind];
-      const result = await this.gw.sendMedia(target, source, { text: opts?.text, msgId: resolvedMsgId, fileType });
-      return { messageId: result.id };
-    } catch (err: unknown) {
-      reservation.rollback();
-      // 保留原始 cause + 失败分类（issue #194）
-      return formatError(err, classifySendFailure(err));
-    }
   }
 }
 
