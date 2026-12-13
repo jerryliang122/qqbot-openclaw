@@ -202,7 +202,8 @@ async function checkPairingMode(
     // 追加插件自身审批路径的参数形态（见 adapter/pairing.ts 的 approveViaCli：
     // `pairing approve --channel <channel> [--account <accountId>] <code>`）。
     // 默认账户不追加，避免与框架文案重复。
-    let reply = api.buildReply({
+    // buildReply 是异步的（配对运行时是 ESM-only 子路径，见 adapter/pairing.ts）
+    let reply = await api.buildReply({
       code: challenge.code,
       channel: 'qqbot',
     });
