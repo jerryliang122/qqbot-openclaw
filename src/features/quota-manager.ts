@@ -382,9 +382,11 @@ export function checkAndConsumePassiveReplyQuota(
 /**
  * 将某 msg_id 配额标记为死锚点（dead=true）——平台判定 msg_id 已过期
  * （40034036 实测 / 40034005 旧口径）或回复次数超限（40034128）后调用：
- * 该锚点永不再被选取/允许消耗，rollback 也无法复活（防上游发送失败的
- * 补偿回滚把死锚点再次挂接、再吃一次平台确定性拒绝）。count 只升不降
- * （Math.max 到文档上限——保住判死前的真实消耗证据）。不删条目（保留 seq
+ * 该锚点永不再被选取/允许消耗，rollback 也无法复活——**防复活靠的是
+ * `dead` 标志本身**（消耗/探测两侧先查 dead 即拒绝、rollback 拒绝死条目），
+ * 不是 count 数值。count **原样不动**（不回截也不上抬，判死前的真实消耗
+ * 证据超限与不足都如实留档；旧实现的 Math.max 上抬已随 PR-3 阶段 3 删除，
+ * 详见函数体内注释）。不删条目（保留 seq
  * 与窗口现场便于排障）。
  */
 export function invalidateMsgIdQuota(params: {
