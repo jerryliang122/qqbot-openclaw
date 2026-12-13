@@ -16,7 +16,7 @@
  *   "Channel is unavailable: qqbot"。
  */
 
-import { checkPassiveReplyQuota, inferQQBotScope } from './features/quota-manager.js';
+import { inferQQBotScope } from './features/quota-manager.js';
 import { reservePassiveReplyQuota } from './features/passive-reserve.js';
 import type { PluginLogger } from './utils/plugin-logger.js';
 import type { InlineKeyboard, ResolvedQQBotAccount } from './types.js';
@@ -102,12 +102,6 @@ export interface QQBotOutboundAdapter {
     agentId?: string;
     log?: PluginLogger;
   }) => Promise<SendMediaResult>;
-  canSendTyping: (params: {
-    to: string;
-    accountId: string;
-    replyToId: string;
-    log?: PluginLogger;
-  }) => Promise<boolean>;
   shouldSuppressLocalPayloadPrompt: (params: { payload: unknown }) => boolean;
   shouldTreatDeliveredTextAsVisible: (params: { kind: string; text?: string }) => boolean;
   preferFinalAssistantVisibleText: boolean;
@@ -221,30 +215,6 @@ export function createQQBotOutboundAdapter(params: QQBotOutboundAdapterParams): 
       }
 
       return result;
-    },
-
-    canSendTyping: async ({ to, accountId, replyToId, log }) => {
-      const scope = inferQQBotScope(to);
-
-      if (scope !== 'c2c' || !replyToId) {
-        return false;
-      }
-
-      // 锚点存活探测（typing 不占回复额度，只判 TTL/死锚点）
-      // 与 middleware/typing.ts 同口径：**锚点不可用 ⇒ 不发 typing**，
-      // 绝不降级为不带 msg_id 的主动形态（主动额度留给正文与前置消息）。
-      // 判活单一事实源：features/quota-manager.ts 的 checkPassiveReplyQuota。
-      const anchorAlive = checkPassiveReplyQuota({
-        accountId,
-        msgId: replyToId,
-        scope: 'c2c',
-      });
-
-      if (!anchorAlive) {
-        return false;
-      }
-
-      return true;
     },
 
     shouldSuppressLocalPayloadPrompt,
