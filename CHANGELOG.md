@@ -12,6 +12,12 @@
 
 ### 变更
 
+- **message 工具路径启用框架隐式锚点（`buildToolContext.replyToMode`：`'off'` → `'all'`）**：room_event 场景下最终发言**必须**走 message 工具（`message_tool_only`），而该路径此前拿不到任何锚点 ⇒ 只能主动发送（QQ 侧不呈现为「回复」，且受主动消息频次/风控约束）。现在 core 依 toolContext 的 `replyToMode='all'` 自动挂 `msg_id` 引用回复；锚点来源是 core 的 `currentMessageId`（插件未返回该 key ⇒ core 回落到 sessionCtx.MessageSid = 入站消息的真实 msg_id）——插件侧**不**从 msgid-cache 挑 msg_id（挂 msg_id 语义 = 「回复那条消息」，挑错即引错引用）。
+  - **两条 replyToMode 通道分工明确（本次只动其中一条）**：`resolveReplyToMode()` 仍是 `'off'`——它是**主回复路径**（agent-runner-run / dispatch-from-config / get-reply 的 applyReplyToMode），主回复的锚点由 dispatch 侧**显式**挂载（`deliverCtx.replyToId`），框架无需再自动补一次；改成 `'all'` 会让主回复重复挂锚点。只有 `buildToolContext().replyToMode` 改为 `'all'`（**message 工具的隐式锚点**）。
+  - **三重闸门保证不外发假锚点**：① core 目标闸门——显式 `to`/`target` 必须与 `currentMessagingTarget`/`currentChannelId` **逐字相等**，否则不挂锚点（安全降级主动）；② core 消耗语义——`'first'` 是单次消耗（分块只有首段带锚点），`'all'` 每段都带（平台实测同 msg_id 递增 msg_seq 1→10 全部受理）；③ 插件配额闸门（`features/quota-manager.ts`）——锚点未登记 / 已过期 / 判死 ⇒ 拒绝 ⇒ 发送降级主动。cron 会话 ctx 的 `MessageSid` 是 occurrenceId（非平台 msg_id），靠第③道闸门挡住——**不会**把 occurrence id 当 `msg_id` 下发给平台。
+  - **不变量**：插件**不**声明 `sameChannelThreadRequired`（core 的 agent-runner-run 一旦读到 `true` 就会让主回复路径改走 toolContext 的 mode，主回复锚点语义会悄悄改变）。
+  - 守卫：`tests/room-event.test.ts`（两条 mode 通道分工 + `sameChannelThreadRequired` 不变量）、`tests/passive-anchor-policy.test.ts`（未知 / 过期锚点降级主动、cron 假 id 不外发）。
+
 - **接入群成员昵称 `member_nickname`（PR-3 阶段 4.3）**：平台 20261116 起在群消息下发事件的 `author` 中新增该字段（官方 api-v2 changelog：「下发事件中增加 member_nickname（群内昵称）字段及头像」）；SDK 1.1.0（2026-12-02，晚于平台更新）未声明它——`GroupMessageEvent.author` 只有 `username`/`avatar` + OpenFields 透传 ⇒ 插件从 `msg.raw.author.member_nickname` 读（与 ctx-builder 读 `raw.author.member_role` 同一模式，无需升级 SDK / 无需 `bot.api` 原始请求）。接线点单一：`gateway/event-handlers.ts` 的 `applyGroupMemberNickname` 在 `handleMessage` 最顶部执行（`ctx.message` 与 `msg` 是同一引用——SDK `emit("message", ctx, ctx.message)`），覆盖 SDK 归一化的 `senderName` / `author.name`（默认取 QQ 用户名，不是群名片）。**display-only**：去重 key（messageId）、群标识（group_openid）、记账（senderId/openid）均不可被本函数触达；生效面是群正文 `[昵称]` 前缀、core 侧 `sender.name`、known-user 台账昵称与历史标签——群内身份比 QQ 用户名更贴近「这是谁在说话」。非群聊 / 字段缺失 / 非字符串 / 空白一律保持原值（旧推送零差异）。c2c 侧平台同日新增了「发送者昵称」但字段名 SDK 未声明，未在本次范围（需探针实测字段名后另行接入）。守卫：`tests/group-member-nickname.test.ts`（7 例）。
 
 - **清 outbound 侧零引用死代码（PR-3 阶段 3）**，逐项先 grep 全仓（src/tests/index.ts 导出桶/node_modules 框架包）确认无消费者再删：

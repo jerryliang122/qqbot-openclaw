@@ -447,6 +447,55 @@ await test('buildToolContext 从 context.To 提供可路由目标（修复 inter
   assert.equal(ctxBare, undefined);
 });
 
+await test('两条 replyToMode 通道分工：buildToolContext 返回 all（message 工具隐式锚点）/ resolveReplyToMode 返回 off（主回复路径）', async () => {
+  const { qqbotThreadingAdapter } = await import('../src/channel.ts');
+
+  // buildToolContext().replyToMode ⇒ core 的 resolveAndApplyOutboundReplyToId
+  // 消费的**隐式锚点**模式：room_event 的最终发言必须走 message 工具
+  // （message_tool_only），没有隐式锚点就只剩主动发送（不呈现为「回复」）。
+  const toolCtx = qqbotThreadingAdapter.buildToolContext?.({
+    cfg: {} as any,
+    accountId: 'default',
+    context: { To: 'qqbot:group:g1', ChatType: 'group' },
+  });
+  assert.ok(toolCtx, 'buildToolContext 必须返回对象');
+  assert.equal(toolCtx.replyToMode, 'all', 'message 工具路径的隐式锚点必须开启');
+
+  // resolveReplyToMode() ⇒ **主回复路径**（agent-runner-run /
+  // dispatch-from-config / get-reply）的 applyReplyToMode：必须保持 'off'
+  // ——主回复的锚点由 dispatch 侧显式挂载（deliverCtx.replyToId），框架无需
+  // 再自动补一次；改成 'all' 会让主回复重复挂锚点。
+  assert.equal(
+    qqbotThreadingAdapter.resolveReplyToMode(),
+    'off',
+    '主回复路径的 mode 必须保持 off（与 message 工具路径是两条通道）',
+  );
+});
+
+await test('不变量：插件未声明 sameChannelThreadRequired（主回复路径不得改走 toolContext 的 mode）', async () => {
+  const { qqbotThreadingAdapter, qqbotPlugin } = await import('../src/channel.ts');
+
+  // core 的 agent-runner-run：`const g = h.sameChannelThreadRequired===true;
+  // const v = g ? h.replyToMode : originatingReplyToMode ?? sessionCtx.ReplyToMode`
+  // ——一旦为 true，主回复路径的 applyReplyToMode 就改用 toolContext 的 mode
+  // （现在 = 'all'），主回复的锚点语义会**悄悄改变**。插件刻意不声明它。
+  const toolCtx = qqbotThreadingAdapter.buildToolContext?.({
+    cfg: {} as any,
+    accountId: 'default',
+    context: { To: 'qqbot:group:g1', ChatType: 'group' },
+  });
+  assert.ok(toolCtx);
+  assert.ok(
+    !('sameChannelThreadRequired' in toolCtx),
+    'buildToolContext 不得返回 sameChannelThreadRequired',
+  );
+  assert.equal(
+    (qqbotPlugin as any).threading?.sameChannelThreadRequired,
+    undefined,
+    '插件 threading 适配器不得声明 sameChannelThreadRequired',
+  );
+});
+
 await test('出站适配器接受限定目标（message 工具 to=qqbot:group:X 可达）', async () => {
   // 与 buildToolContext 提供的 currentChannelId 同格式，验证 parseTarget 链路
   const { parseTarget } = await import('../src/outbound/target.ts');
