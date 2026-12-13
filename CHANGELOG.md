@@ -31,7 +31,7 @@
   - 删除的是**从不执行**的代码，行为面零变更（`heartbeat.sendTyping` 此前零调用；`cleanupTypingByAccount` 清理的 session 集合恒为空）。
 
 - **出站失败语义改三态 + 按错误码白名单判定（issue #194；PR-3 阶段 2）**：`src/outbound/send-failure.ts` 原先只有 `not_dispatched` / `unknown` 两态，且**「带业务码 ⇒ not_dispatched」**——两个方向都出事：① 服务端错误（5xx）也带业务码时被判「没发出去」⇒ core 记 `prepared` ⇒ 将来 recovery **盲重投** ⇒ 用户收到两条；② 反过来把「平台明确没发出去」判成结果不明 ⇒ 丢掉本可安全重试的机会。现在是三态：`not_dispatched`（明确未发出、可安全重试）/ `dispatched`（明确已发出或已受理、**不可重试**）/ `unknown`（结果不明、**不可重试**）。
-  - **判定按错误码白名单**（`SEND_NOT_DISPATCHED_BIZ_CODES` / `SEND_DISPATCHED_BIZ_CODES`），不按「有没有业务码」这种过宽规则。**未登记的业务码一律按 `unknown`**（不重试）——宁可少重试，不可重复投递；平台新增错误码时补进白名单即可。
+  - **判定按错误码白名单**（`SEND_NOT_DISPATCHED_BIZ_CODES` / `SEND_DISPATCHED_BIZ_CODES`），不按「有没有业务码」这种过宽规则。**未登记的业务码一律按 `unknown`**（不重试）——宁可少重试，不可重复投递；平台新增错误码时补进白名单即可。例外收录：**40034036（群锚点过期）不在当前官方错误码表里**，但它是 2026-12-13 探针实测的过期码（T+61min 返回 HTTP 400 / err_code 40034036，与 `ANCHOR_DEAD_CODES` 同源）——按探针证据收录，否则会被当「未登记码」保守判成结果不明。
   - 白名单来源是官方文档（2026-12-13 抓取）：《发送群聊消息》/《发送单聊消息》的「错误码」表 + 《API 调用指南》的「公共错误码」表 + 「HTTP 状态码」表。**审核码**（304023/304024「异步调用成功，等待人工审核」）与**去重码**（40054005）归 `dispatched`；**安全打击码**（1100100~1100104、304025、3300006）与内容违规码（40034006）归 `not_dispatched`（消息被拦截、未创建 ⇒ 重试不会重复投递）。
   - **HTTP 状态码**：`0`（网络/超时）与 `5xx`（含 500/504）⇒ `unknown`；**201/202**（官方：「异步操作成功，虽然说成功，但是会返回一个 error body，需要特殊处理」）与 **204**（成功但无包体）⇒ `dispatched`——既不当普通成功、也不当可重试的失败；其余 4xx 且**无**业务码（401/404/405/429、网关 HTML 错误页）⇒ `not_dispatched`。
   - **201/202 此前根本到不了分类器**：QQ SDK 的 `ApiClient.request` **只回传解析后的 body、不暴露 HTTP 状态码**（只有非 2xx 才抛 `ApiError`）⇒ 201/202 的 error body 被当成「成功响应」交给上层——消息其实没投递，插件却报成功。现在网关侧按 body 形状识别（「带业务错误码、但没有消息 id」= error body）并按 202 构造 `ApiError` 抛出 ⇒ 归 `dispatched`、不重试。守卫：`tests/send-async-error-body.test.ts`。

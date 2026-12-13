@@ -120,6 +120,14 @@ async function main() {
     assert.strictEqual(verdict.failure, 'not_dispatched', '消息被拦截、未创建 ⇒ 重试不会重复投递');
   });
 
+  await test('探针实测过期码（40034036，不在官方错误码表）⇒ 明确没发出去', () => {
+    // 2026-12-13 探针：群锚点 T+61min 返回 HTTP 400 / err_code 40034036
+    // （「回复的msgid已经过期」）。该码不在当前官方错误码表里，但平台确实在
+    // 业务层拒绝、消息未创建 ⇒ 不能因「未登记」被保守地判成结果不明。
+    const verdict = classifySendFailure(new ApiError('msg_id expired', 400, '/v2/groups/g/messages', 40034036));
+    assert.strictEqual(verdict.failure, 'not_dispatched');
+  });
+
   await test('未登记的业务码 ⇒ 结果不明（不盲目重试）', () => {
     const verdict = classifySendFailure(new ApiError('brand new code', 400, '/v2/users/u/messages', 99999999));
     assert.strictEqual(
