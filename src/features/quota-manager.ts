@@ -134,15 +134,6 @@ function touchCacheEntry(key: string, entry: QuotaState): void {
 }
 
 /**
- * 平台被动回复窗口（自消息接收时刻起算）——与 msgid-cache 的候选 TTL 判定
- * 共用同一常量，防止两层窗口口径漂移。
- */
-export const PLATFORM_PASSIVE_WINDOW = {
-  c2c: QUOTA_LIMITS.c2c.ttlMs,
-  group: QUOTA_LIMITS.group.ttlMs,
-} as const;
-
-/**
  * 锚点来源 scope（记账 key 与窗口口径的唯一依据）。
  *
  * 平台的 msg_seq 计数是「**一个 msg_id 一条序列**」，与**回复目标**的 scope

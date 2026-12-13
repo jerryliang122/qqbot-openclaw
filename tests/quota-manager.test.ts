@@ -7,12 +7,14 @@ import {
   registerMsgIdWindow,
   invalidateMsgIdQuota,
   getQuotaStats,
-  PLATFORM_PASSIVE_WINDOW,
   ANCHOR_DEAD_CODES,
   isAnchorDeadError,
   isAnchorDeadBizCode,
   __test_getQuotaCache,
 } from '../src/features/quota-manager.js';
+
+/** 平台被动回复窗口（quota-manager QUOTA_LIMITS 的 ttl 口径：c2c/group 均 60min；c2c 档是本地保守取值） */
+const PASSIVE_WINDOW_MS = 60 * 60 * 1000;
 
 function test(name: string, fn: () => Promise<void> | void) {
   try {
@@ -202,7 +204,7 @@ await test('registerMsgIdWindow: 过期窗口自接收时刻起算（未消耗�
     accountId,
     msgId,
     scope: 'c2c',
-    receivedAt: Date.now() - PLATFORM_PASSIVE_WINDOW.c2c - 60_000,
+    receivedAt: Date.now() - PASSIVE_WINDOW_MS - 60_000,
   });
   const { canReply } = checkAndConsumePassiveReplyQuota({ accountId, msgId, scope: 'c2c' });
   assert.equal(canReply, false, '窗口已过（按接收时刻）应拒绝，即使 count=0');
@@ -223,7 +225,7 @@ await test('registerMsgIdWindow: 幂等——重复登记不重置窗口/计数'
   const entry = cache.get(`${accountId}:c2c:${msgId}`);
   assert.ok(entry);
   assert.equal(entry!.count, 1, '重复登记不应清零已消耗计数');
-  assert.ok(entry!.expiresAt <= oldReceived + PLATFORM_PASSIVE_WINDOW.c2c + 1, '重复登记不应推后窗口');
+  assert.ok(entry!.expiresAt <= oldReceived + PASSIVE_WINDOW_MS + 1, '重复登记不应推后窗口');
 });
 
 await test('registerMsgIdWindow: 群 60 分钟窗口（接收时刻起算）', () => {
@@ -234,7 +236,7 @@ await test('registerMsgIdWindow: 群 60 分钟窗口（接收时刻起算）', (
     accountId,
     msgId,
     scope: 'group',
-    receivedAt: Date.now() - PLATFORM_PASSIVE_WINDOW.group - 1_000,
+    receivedAt: Date.now() - PASSIVE_WINDOW_MS - 1_000,
   });
   const { canReply } = checkAndConsumePassiveReplyQuota({ accountId, msgId, scope: 'group' });
   assert.equal(canReply, false, '群消息接收超过 60 分钟窗口应拒绝');
@@ -337,7 +339,7 @@ await test('容量控制：超限先清扫过期条目，早期活跃窗口不�
 
   // 涌入大量「已过期」条目（receivedAt = 61min 前）——只做 FIFO 会把
   // 插入序最老的 LIVE 淘汰掉；过期清扫优先应保住它
-  const old = Date.now() - PLATFORM_PASSIVE_WINDOW.c2c - 60_000;
+  const old = Date.now() - PASSIVE_WINDOW_MS - 60_000;
   for (let i = 0; i < 10_060; i++) {
     registerMsgIdWindow({ accountId, msgId: `EXP_${i}`, scope: 'c2c', receivedAt: old });
   }
@@ -376,7 +378,7 @@ await test('诚实重建：条目缺失时按 receivedAt 重建窗口（非当�
     accountId,
     msgId: 'RB_OLD',
     scope: 'c2c',
-    receivedAt: Date.now() - PLATFORM_PASSIVE_WINDOW.c2c - 60_000,
+    receivedAt: Date.now() - PASSIVE_WINDOW_MS - 60_000,
   });
   assert.equal(denied.canReply, false, 'receivedAt 超窗口应拒绝（诚实重建）');
 

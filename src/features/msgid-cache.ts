@@ -18,9 +18,9 @@
  * （7a59a2c → e3e2be7 演进），2026-11-03 按「显式锚点 or 主动」模型移除。
  *
  * 时钟：条目 timestamp 存**平台事件时间**（Date.parse(平台事件 timestamp)，
- * 缺失时回退本地时钟），与 quota-manager 的配额窗口共用
- * PLATFORM_PASSIVE_WINDOW——两层窗口同源同起点；比对仍用本地时钟
- * （本地与平台若有偏差 Δ，判定会等量放宽/收紧 Δ）。
+ * 缺失时回退本地时钟）。本文件自身不做任何 TTL 判定——过期窗口与判活
+ * 全在 quota-manager（QUOTA_LIMITS.*.ttlMs）；比对用本地时钟（本地与平台
+ * 若有偏差 Δ，判定会等量放宽/收紧 Δ）。
  */
 
 import {
