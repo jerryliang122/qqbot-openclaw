@@ -65,7 +65,7 @@ const BASE_CTX = {
 };
 
 await test('发现2：媒体已送达 + 正文 not_dispatched ⇒ 部分投递错误，保留媒体 id，不重试', async () => {
-  const bizErr = new ApiError('invalid text', 400, '/v2/users/u/messages', 22009);
+  const bizErr = new ApiError('invalid markdown', 400, '/v2/users/u/messages', 40034011);
   const mediaSends: string[] = [];
   const outbound = createQQBotChannelOutbound({
     sendText: async (params: any) => {
@@ -111,7 +111,7 @@ await test('发现2：媒体已送达 + 正文 not_dispatched ⇒ 部分投递�
 });
 
 await test('发现2 守卫：无已送达内容 + 正文 not_dispatched ⇒ 仍是 retryable not_dispatched', async () => {
-  const bizErr = new ApiError('invalid text', 400, '/v2/users/u/messages', 22009);
+  const bizErr = new ApiError('invalid markdown', 400, '/v2/users/u/messages', 40034011);
   const outbound = createQQBotChannelOutbound({
     sendText: async (params: any) => ({
       error: 'biz rejected',
@@ -160,7 +160,7 @@ function installFailingMediaGateway(bizErr: Error) {
 }
 
 await test('发现3：媒体 not_dispatched + 失败提示已送达（无正文）⇒ 部分投递，不重试', async () => {
-  const bizErr = new ApiError('invalid media', 400, '/v2/users/u/messages', 22009);
+  const bizErr = new ApiError('media transfer failed', 400, '/v2/users/u/messages', 40034004);
   installFailingMediaGateway(bizErr);
   const notices: Array<{ text: string; messageId: string }> = [];
   let seq = 0;
@@ -198,7 +198,7 @@ await test('发现3：媒体 not_dispatched + 失败提示已送达（无正文�
 });
 
 await test('发现3 守卫：媒体 not_dispatched + 失败提示也失败 ⇒ 仍是 retryable not_dispatched', async () => {
-  const bizErr = new ApiError('invalid media', 400, '/v2/users/u/messages', 22009);
+  const bizErr = new ApiError('media transfer failed', 400, '/v2/users/u/messages', 40034004);
   installFailingMediaGateway(bizErr);
   const ctx: DeliverContext = {
     qualifiedTarget: TARGET,

@@ -3,6 +3,7 @@
  */
 import {
   QQBot,
+  ApiError,
   FileKVStore,
   kvSessionPersistence,
   MediaFileType,
@@ -305,6 +306,7 @@ export class QQBotGateway {
             : this.bot.sendText(resolved, text),
         this.textTimeout, 'sendText',
       );
+      assertNotAsyncErrorBody(result, `/v2/${resolved.scope === 'group' ? 'groups' : 'users'}/${resolved.targetId}/messages`);
       this.notifyTypingRefresh(target);
       return result;
     } catch (err) {
@@ -385,6 +387,7 @@ export class QQBotGateway {
       );
     try {
       const result = await send(resolvedTarget);
+      assertNotAsyncErrorBody(result.message, `/v2/${resolvedTarget.scope === 'group' ? 'groups' : 'users'}/${resolvedTarget.targetId}/messages`);
       this.notifyTypingRefresh(target);
       return result.message ?? { id: '', timestamp: Date.now() };
     } catch (err) {
@@ -428,6 +431,7 @@ export class QQBotGateway {
       );
     try {
       const result = await send(resolvedTarget, 'sendVoice');
+      assertNotAsyncErrorBody(result.message, `/v2/${resolvedTarget.scope === 'group' ? 'groups' : 'users'}/${resolvedTarget.targetId}/messages`);
       this.notifyTypingRefresh(target);
       return result.message ?? { id: '', timestamp: Date.now() };
     } catch (err) {
@@ -462,6 +466,7 @@ export class QQBotGateway {
       );
     try {
       const result = await send(resolvedTarget, 'sendVideo');
+      assertNotAsyncErrorBody(result.message, `/v2/${resolvedTarget.scope === 'group' ? 'groups' : 'users'}/${resolvedTarget.targetId}/messages`);
       this.notifyTypingRefresh(target);
       return result.message ?? { id: '', timestamp: Date.now() };
     } catch (err) {
@@ -496,6 +501,7 @@ export class QQBotGateway {
       );
     try {
       const result = await send(resolvedTarget, 'sendFile');
+      assertNotAsyncErrorBody(result.message, `/v2/${resolvedTarget.scope === 'group' ? 'groups' : 'users'}/${resolvedTarget.targetId}/messages`);
       this.notifyTypingRefresh(target);
       return result.message ?? { id: '', timestamp: Date.now() };
     } catch (err) {
@@ -769,6 +775,38 @@ export class QQBotGateway {
     recordProactiveSend(this.account.accountId);
     return retry();
   }
+}
+
+/**
+ * 2xx 响应里的 error body（官方《API 调用指南》HTTP 状态码表：201/202
+ * 「异步操作成功，虽然说成功，但是会返回一个 error body，需要特殊处理」）。
+ *
+ * ⚠️ SDK 的 `ApiClient.request` **只回传解析后的 body、不暴露 HTTP 状态码**
+ * （只有非 2xx 才抛 `ApiError`）⇒ 201/202 的 error body 会被当成「成功响应」
+ * 原样交给上层——消息其实没投递，插件却报成功。这里按 body 形状识别：
+ * 「带业务错误码、但没有消息 id」= error body。
+ *
+ * 命中 ⇒ 按 202 构造 `ApiError` 抛出 ⇒ 交给 send-failure 的三态分类
+ * （202 ⇒ `dispatched` ⇒ 明确已受理、**不可重试**）：既不当普通成功，
+ * 也不当可重试的失败。
+ */
+function assertNotAsyncErrorBody(result: MessageResponse | undefined, path: string): void {
+  if (!result) return;
+  const body = result as unknown as {
+    id?: unknown;
+    err_code?: unknown;
+    code?: unknown;
+    message?: unknown;
+  };
+  const bizCode = typeof body.err_code === 'number'
+    ? body.err_code
+    : typeof body.code === 'number'
+      ? body.code
+      : undefined;
+  if (bizCode === undefined || bizCode === 0) return; // 正常成功体（err_code 成功时为 0）
+  if (typeof body.id === 'string' && body.id.length > 0) return; // 有消息 id ⇒ 不是 error body
+  const message = typeof body.message === 'string' ? body.message : 'async error body';
+  throw new ApiError(`API Error [${path}]: ${message}`, 202, path, bizCode, message);
 }
 
 function resolveMediaSource(source: string): { url?: string; localPath?: string; fileData?: string } {

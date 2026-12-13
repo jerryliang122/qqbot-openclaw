@@ -12,7 +12,7 @@
  * - 配额记账（count / seq）
  * - 锚点状态（是否被剔除、是否判死）
  * - 每日主动预算计数
- * - 失败分类（not_dispatched / unknown，issue #194）
+ * - 失败分类（not_dispatched / dispatched / unknown，issue #194；PR-3 阶段 2 改三态）
  *
  * ⚠️ 阶段 0 不写死「死锚点码集合」的具体内容：PR-3 阶段 1 会把 2026-12-13
  * 实测到的群锚点过期码 40034036 补进集合——本文件只钉「命中的码走兜底、
@@ -109,8 +109,8 @@ interface FailureShape {
   make: () => unknown;
   /** 是否属于「锚点已死」业务码（死锚点兜底链会启动） */
   deadAnchor: boolean;
-  /** 失败分类（issue #194） */
-  failure: 'not_dispatched' | 'unknown';
+  /** 失败分类（issue #194；PR-3 阶段 2 改三态） */
+  failure: 'not_dispatched' | 'dispatched' | 'unknown';
 }
 
 const FAILURE_SHAPES: FailureShape[] = [
@@ -121,8 +121,8 @@ const FAILURE_SHAPES: FailureShape[] = [
     failure: 'not_dispatched',
   },
   {
-    name: '平台其他业务码（400001：内容超长）',
-    make: () => apiError(400001, 400),
+    name: '平台其他业务码（40054007：消息长度超限）',
+    make: () => apiError(40054007, 400),
     deadAnchor: false,
     failure: 'not_dispatched',
   },
@@ -133,6 +133,24 @@ const FAILURE_SHAPES: FailureShape[] = [
     failure: 'not_dispatched',
   },
   {
+    name: 'HTTP 201/202（异步受理但回 error body）',
+    make: () => apiError(undefined, 202),
+    deadAnchor: false,
+    failure: 'dispatched',
+  },
+  {
+    name: 'HTTP 204（成功但无包体）',
+    make: () => apiError(undefined, 204),
+    deadAnchor: false,
+    failure: 'dispatched',
+  },
+  {
+    name: '未登记的业务码（保守按结果不明）',
+    make: () => apiError(99999999, 400),
+    deadAnchor: false,
+    failure: 'unknown',
+  },
+  {
     name: '网络/超时（httpStatus=0，结果不明）',
     make: () => apiError(undefined, 0),
     deadAnchor: false,
@@ -141,6 +159,12 @@ const FAILURE_SHAPES: FailureShape[] = [
   {
     name: '服务端错误（5xx，结果不明）',
     make: () => apiError(undefined, 500),
+    deadAnchor: false,
+    failure: 'unknown',
+  },
+  {
+    name: '5xx 带业务码（仍是结果不明）',
+    make: () => apiError(40054007, 500),
     deadAnchor: false,
     failure: 'unknown',
   },
@@ -335,7 +359,7 @@ await test('被动车道：平台业务拒绝 ⇒ not_dispatched（可重试）'
   clearQuotaCache();
   const gw: any = {
     sendText: async () => {
-      throw apiError(400001, 400);
+      throw apiError(40054007, 400);
     },
   };
   registerGateway('lane-svc3', gw);
@@ -387,7 +411,7 @@ await test('两车道共同：账号未运行 ⇒ 本地预检永久拒绝（not
 group('对照表：框架侧错误类型');
 
 await test('not_dispatched ⇒ PlatformMessageNotDispatchedError（可重试）', async () => {
-  const classified = classifySendFailure(apiError(400001, 400));
+  const classified = classifySendFailure(apiError(40054007, 400));
   assert.equal(classified.failure, 'not_dispatched');
   // 抛错形态在 throwSendFailure 里统一转换（此处只钉分类口径）
   assert.ok(classified.failure !== 'unknown');

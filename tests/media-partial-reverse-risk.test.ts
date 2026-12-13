@@ -130,7 +130,7 @@ function makeCtx(opts: {
 group('反向：什么都没送达 ⇒ 不得抛 partial（否则该重试的被永久放弃）');
 
 await test('媒体全败 + 失败提示也败 + 无正文 ⇒ 可重试 not_dispatched（非 partial）', async () => {
-  const bizErr = new ApiError('invalid media', 400, '/v2/users/u/messages', 22009);
+  const bizErr = new ApiError('media transfer failed', 400, '/v2/users/u/messages', 40034004);
   const gw = installGateway([bizErr]);
   const { ctx } = makeCtx({ notice: 'fail' });
   let error: unknown;
@@ -148,7 +148,7 @@ await test('媒体全败 + 失败提示也败 + 无正文 ⇒ 可重试 not_disp
 });
 
 await test('媒体全败 + 失败提示也败 + 正文也败 ⇒ 可重试 not_dispatched（非 partial）', async () => {
-  const bizErr = new ApiError('invalid media', 400, '/v2/users/u/messages', 22009);
+  const bizErr = new ApiError('media transfer failed', 400, '/v2/users/u/messages', 40034004);
   const gw = installGateway([bizErr]);
   const { ctx } = makeCtx({ notice: 'fail', body: 'fail' });
   let error: unknown;
@@ -189,7 +189,7 @@ await test('网络错（结果不明）⇒ 原样上抛：非 partial、也非 n
 group('正向：已有可见内容被接受 ⇒ 必须 partial 且保留已送达 id');
 
 await test('媒体部分成功（1 成 1 败）+ 无正文 + 提示失败 ⇒ partial，保留成功媒体的 id', async () => {
-  const bizErr = new ApiError('invalid media', 400, '/v2/users/u/messages', 22009);
+  const bizErr = new ApiError('media transfer failed', 400, '/v2/users/u/messages', 40034004);
   const gw = installGateway(['ok', bizErr]);
   const { ctx } = makeCtx({ notice: 'fail' });
   let error: unknown;
@@ -214,7 +214,7 @@ await test('媒体部分成功（1 成 1 败）+ 无正文 + 提示失败 ⇒ pa
 });
 
 await test('媒体全败但失败提示成功 ⇒ partial（提示已送达，不能在重试里反复发）', async () => {
-  const bizErr = new ApiError('invalid media', 400, '/v2/users/u/messages', 22009);
+  const bizErr = new ApiError('media transfer failed', 400, '/v2/users/u/messages', 40034004);
   const gw = installGateway([bizErr]);
   const { ctx, sends } = makeCtx({ notice: 'ok' });
   let error: unknown;
@@ -237,7 +237,7 @@ await test('媒体全败但失败提示成功 ⇒ partial（提示已送达，�
 });
 
 await test('媒体全败但正文成功 ⇒ partial（正文已送达）', async () => {
-  const bizErr = new ApiError('invalid media', 400, '/v2/users/u/messages', 22009);
+  const bizErr = new ApiError('media transfer failed', 400, '/v2/users/u/messages', 40034004);
   const gw = installGateway([bizErr]);
   const { ctx, sends } = makeCtx({ notice: 'fail', body: 'ok' });
   let error: unknown;
@@ -262,7 +262,7 @@ await test('媒体全败但正文成功 ⇒ partial（正文已送达）', async
 group('媒体发送次数：同一 payload 的每条媒体只尝试一次');
 
 await test('2 条媒体（1 成 1 败）⇒ 恰好 2 次发送尝试', async () => {
-  const bizErr = new ApiError('invalid media', 400, '/v2/users/u/messages', 22009);
+  const bizErr = new ApiError('media transfer failed', 400, '/v2/users/u/messages', 40034004);
   const gw = installGateway(['ok', bizErr]);
   const { ctx } = makeCtx({ notice: 'fail' });
   try {

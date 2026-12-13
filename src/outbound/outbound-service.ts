@@ -206,9 +206,9 @@ export interface SendResult {
   errorCode?: string;
   qqBizCode?: number;
   /**
-   * 失败分类（issue #194）。
-   *
-   * - `not_dispatched` —— 确定没发出去，框架可安全重试；
+   * 失败分类（issue #194）。语义见 `src/outbound/send-failure.ts`：
+   * - `not_dispatched` —— 明确没发出去，框架可安全重试；
+   * - `dispatched` —— 明确已发出/已受理，框架不得重试（重试＝用户收到两条）；
    * - `unknown` —— 结果不明，框架不得重试（重试可能给用户发两份）。
    *
    * 缺省（无 `error`）时无意义。
