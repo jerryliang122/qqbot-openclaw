@@ -6,20 +6,17 @@
  * 存活管控（反应式配额：TTL/死锚点本地预检，次数不阻断——见
  * features/quota-manager.ts 文件头）。
  */
-import * as path from 'node:path';
-import { MediaFileType } from '@tencent-connect/qqbot-nodejs';
 import type { QQBotGateway } from '../gateway/index.js';
+import { MediaFileType } from '@tencent-connect/qqbot-nodejs';
 import type { InlineKeyboard, ResolvedQQBotAccount } from '../types.js';
 import { createPluginLogger } from '../utils/plugin-logger.js';
 import { isRemoteHttpUrl } from '../utils/ssrf-guard.js';
 import { sharedState } from '../utils/shared-state.js';
 import { parseTarget } from './target.js';
 import {
-  checkAndConsumePassiveReplyQuota,
-  checkPassiveReplyQuota,
   clearQuotaCacheForAccount,
 } from '../features/quota-manager.js';
-import { peekMsgIdReceivedAt } from '../features/msgid-cache.js';
+import { reservePassiveReplyQuota } from '../features/passive-reserve.js';
 import {
   classifySendFailure,
   permanentLocalRejection,
@@ -78,6 +75,9 @@ const gatewayFallbackLogged = sharedState<Set<string>>(
 
 /**
  * 为一次实际 API 调用预留被动回复配额。
+ *
+ * 统一走 features/passive-reserve.ts 的 `reservePassiveReplyQuota`
+ * （PR-3 阶段 1 收敛）——它负责补齐 `receivedAt`（诚实重建的窗口起点）。
  * quotaReserved=true 表示上层 adapter 已经原子预留（并已发号 msg_seq），
  * 避免同一发送重复计数。
  */
@@ -90,42 +90,30 @@ function reservePassiveReply(params: {
   quotaReserved?: boolean;
 }): { msgId?: string; msgSeq?: number; rollback: () => void } {
   if (!params.replyToId) return { rollback: () => {} };
-  if (params.quotaReserved) {
-    return { msgId: params.replyToId, msgSeq: params.msgSeq, rollback: () => {} };
-  }
-  const reservation = checkAndConsumePassiveReplyQuota({
+  const reservation = reservePassiveReplyQuota({
     accountId: params.accountId,
     msgId: params.replyToId,
     scope: params.scope,
-    // 诚实重建：配额条目被容量控制淘汰时按 msgid-cache 登记的真实接收
-    // 时刻重建窗口（缺失时退回 now+TTL 旧兜底）
-    ...(params.targetId
-      ? { receivedAt: peekMsgIdReceivedAt(params.scope, params.targetId, params.replyToId) }
-      : {}),
+    targetId: params.targetId,
+    quotaReserved: params.quotaReserved,
+    msgSeq: params.msgSeq,
     // 模块级 logger 兜底：dispatch 主回复/进度卡/static 收尾/失败兜底都走
     // 本函数，透传后超限观测 INFO 才能在主路径真正落盘（评审 #86-F1）
     log: getOutboundLogger(),
   });
   return {
-    msgId: reservation.canReply ? params.replyToId : undefined,
-    msgSeq: reservation.canReply ? reservation.seq : undefined,
+    msgId: reservation.msgId,
+    msgSeq: reservation.msgSeq,
     rollback: reservation.canReply ? reservation.rollback : () => {},
   };
 }
 
 /**
- * 探测 typing 指示器可用的被动锚点是否存活（纯探测，不消耗、不发号）。
- *
- * 反应式模型（2026-11-03）：平台实测 typing（msg_type=6）不占回复额度，
- * 这里只判 msg_id 是否在 TTL 窗口内/是否被判死——过期或判死的锚点挂上
- * 去也是平台 40034005 确定性拒绝。
- *
- * @returns true = 可带 msg_id 发送；false = 应不带 msg_id 发送
+ * ⚠️ 判活的**唯一事实源**是 `features/quota-manager.ts` 的
+ * `checkPassiveReplyQuota`（PR-3 阶段 1 收敛）——本模块曾另有一份拷贝
+ * （probePassiveAnchorAlive），把 scope 写死成 c2c，导致群锚点按单聊窗口
+ * 判活。判活调用点一律直接用 quota-manager 的那一个。
  */
-export function probePassiveAnchorAlive(accountId: string, msgId: string | undefined): boolean {
-  if (!msgId) return false; // 无 msg_id 无法走被动通道
-  return checkPassiveReplyQuota({ accountId, msgId, scope: 'c2c' });
-}
 
 export function registerGateway(accountId: string, gw: QQBotGateway): void {
   gateways.set(accountId, gw);
@@ -217,9 +205,9 @@ export interface SendResult {
   errorCode?: string;
   qqBizCode?: number;
   /**
-   * 失败分类（issue #194）。
-   *
-   * - `not_dispatched` —— 确定没发出去，框架可安全重试；
+   * 失败分类（issue #194）。语义见 `src/outbound/send-failure.ts`：
+   * - `not_dispatched` —— 明确没发出去，框架可安全重试；
+   * - `dispatched` —— 明确已发出/已受理，框架不得重试（重试＝用户收到两条）；
    * - `unknown` —— 结果不明，框架不得重试（重试可能给用户发两份）。
    *
    * 缺省（无 `error`）时无意义。
@@ -234,7 +222,7 @@ export interface SendResult {
   cause?: unknown;
 }
 
-// ── 公开 API（channel.ts / deliver-pipeline.ts 调用）──
+// ── 公开 API（dispatch / inbound-debounce / question-send 调用）──
 
 export async function sendText(params: {
   to: string;
@@ -253,7 +241,8 @@ export async function sendText(params: {
   /**
    * 只走被动回复（progress card 等非正文消息用）：配额不可用时直接返回
    * error（不调网关、不降级主动、不烧每日主动预算）；锚点被平台确定性
-   * 拒绝（40034005/40034128）时网关剔除死锚点后原错误上抛、同样不转
+   * 拒绝（过期码，见 quota-manager 的 ANCHOR_DEAD_CODES）时网关剔除死锚点
+   * 后原错误上抛、同样不转
    * 主动重发。调用方收到 error 应静默丢弃消息。
    *
    * ⚠️ **本层永不主动降级**——但**上层（进度卡片发布器）会自行降级主动**
@@ -355,137 +344,6 @@ export async function sendMedia(params: {
     // 保留原始 cause + 失败分类（issue #194）：「确定没发出去」与「结果不明」
     // 在框架侧是两种完全不同的处置（可重试 vs 终态）。
     return formatError(err, classifySendFailure(err));
-  }
-}
-
-export async function sendVoice(params: {
-  to: string;
-  source: { url?: string; base64?: string };
-  accountId?: string;
-  replyToId?: string;
-  account: ResolvedQQBotAccount;
-  quotaReserved?: boolean;
-}): Promise<SendResult> {
-  const accountId = params.account.accountId;
-  const resolved = resolveGatewayForSend(accountId);
-  // 账号未运行 = 本地预检拒绝：确定没发出去，且**永久**（重试也不会变，
-  // 账号不会自己起来）⇒ 框架不重试（issue #194）。
-  if (!resolved) {
-    const message = notRunningError(accountId);
-    return failureResult(message, permanentLocalRejection(message));
-  }
-  const target = parseTarget(params.to);
-  const reservation = reservePassiveReply({
-    replyToId: params.replyToId,
-    accountId: resolved.accountId,
-    scope: target.scope,
-    targetId: target.targetId,
-    quotaReserved: params.quotaReserved,
-  });
-  try {
-    const result = await resolved.gw.sendVoice(target, params.source, { msgId: reservation.msgId });
-    return { messageId: result.id };
-  } catch (err: unknown) {
-    reservation.rollback();
-    // 保留原始 cause + 失败分类（issue #194）：「确定没发出去」与「结果不明」
-    // 在框架侧是两种完全不同的处置（可重试 vs 终态）。
-    return formatError(err, classifySendFailure(err));
-  }
-}
-
-export async function sendVideo(params: {
-  to: string;
-  videoUrl: string;
-  accountId?: string;
-  replyToId?: string;
-  account: ResolvedQQBotAccount;
-  quotaReserved?: boolean;
-}): Promise<SendResult> {
-  const accountId = params.account.accountId;
-  const resolved = resolveGatewayForSend(accountId);
-  // 账号未运行 = 本地预检拒绝：确定没发出去，且**永久**（重试也不会变，
-  // 账号不会自己起来）⇒ 框架不重试（issue #194）。
-  if (!resolved) {
-    const message = notRunningError(accountId);
-    return failureResult(message, permanentLocalRejection(message));
-  }
-  const target = parseTarget(params.to);
-  const reservation = reservePassiveReply({
-    replyToId: params.replyToId,
-    accountId: resolved.accountId,
-    scope: target.scope,
-    targetId: target.targetId,
-    quotaReserved: params.quotaReserved,
-  });
-  try {
-    const result = await resolved.gw.sendVideo(target, params.videoUrl, { msgId: reservation.msgId });
-    return { messageId: result.id };
-  } catch (err: unknown) {
-    reservation.rollback();
-    // 保留原始 cause + 失败分类（issue #194）：「确定没发出去」与「结果不明」
-    // 在框架侧是两种完全不同的处置（可重试 vs 终态）。
-    return formatError(err, classifySendFailure(err));
-  }
-}
-
-// ── OutboundService（deliver-pipeline 专用）──
-
-export class OutboundService {
-  constructor(private readonly gw: QQBotGateway, private readonly accountId: string) {}
-
-  async sendText(to: string, text: string, msgId?: string): Promise<SendResult> {
-    const target = parseTarget(to);
-    const reservation = reservePassiveReply({
-      replyToId: msgId,
-      accountId: this.accountId,
-      scope: target.scope,
-      targetId: target.targetId,
-    });
-    try {
-      const result = await this.gw.sendText(target, text, {
-        msgId: reservation.msgId,
-        msgSeq: reservation.msgSeq,
-      });
-      return { messageId: result.id };
-    } catch (err: unknown) {
-      reservation.rollback();
-      // 保留原始 cause + 失败分类（issue #194）
-      return formatError(err, classifySendFailure(err));
-    }
-  }
-
-  async sendMedia(to: string, source: string, opts?: { text?: string; msgId?: string; mediaKind?: MediaKind }): Promise<SendResult> {
-    const target = parseTarget(to);
-    const reservation = reservePassiveReply({
-      replyToId: opts?.msgId,
-      accountId: this.accountId,
-      scope: target.scope,
-      targetId: target.targetId,
-    });
-    try {
-      const kind = opts?.mediaKind ?? 'image';
-      const resolvedMsgId = reservation.msgId;
-      if (kind === 'voice') {
-        const voiceSource = resolveVoiceSource(source);
-        const result = await this.gw.sendVoice(target, voiceSource, { text: opts?.text, msgId: resolvedMsgId });
-        return { messageId: result.id };
-      }
-      if (kind === 'video') {
-        const result = await this.gw.sendVideo(target, source, { text: opts?.text, msgId: resolvedMsgId });
-        return { messageId: result.id };
-      }
-      if (kind === 'file') {
-        const result = await this.gw.sendFile(target, source, { text: opts?.text, msgId: resolvedMsgId, fileName: path.basename(source) });
-        return { messageId: result.id };
-      }
-      const fileType = MEDIA_KIND_TO_FILE_TYPE[kind];
-      const result = await this.gw.sendMedia(target, source, { text: opts?.text, msgId: resolvedMsgId, fileType });
-      return { messageId: result.id };
-    } catch (err: unknown) {
-      reservation.rollback();
-      // 保留原始 cause + 失败分类（issue #194）
-      return formatError(err, classifySendFailure(err));
-    }
   }
 }
 

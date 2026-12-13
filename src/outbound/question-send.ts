@@ -18,7 +18,8 @@
  *
  * 1. 有显式锚点（= 本轮 inbound 的 msg_id）⇒ **先走被动**
  *    （`passiveOnly: true`）：不挂错引用、不耗主动预算；
- * 2. 锚点**不可用**（本地 TTL 预检判死 / 平台判死 40034005·40034128）
+ * 2. 锚点**不可用**（本地 TTL 预检判死 / 平台判死——过期码，见
+ *    quota-manager 的 ANCHOR_DEAD_CODES）
  *    ⇒ **降级为主动发送一次**——问题必须让用户看到，代价是烧 1 条
  *    每日主动预算（与进度卡同款代价）；
  * 3. 其他错误（网络错 `httpStatus===0` 结果不明、内容超长等）
@@ -88,7 +89,7 @@ export async function sendQuestionMessage(params: QuestionSendParams): Promise<S
 
   // 锚点不可用判定：
   // - passive-quota-exhausted：本地预检拦截（TTL 过期 / 死锚点 / 无 msg_id）
-  // - qqBizCode ∈ {40034005, 40034128}：平台判死该 msg_id
+  // - qqBizCode ∈ ANCHOR_DEAD_CODES：平台判死该 msg_id
   const anchorUnavailable =
     passive.error === 'passive-quota-exhausted' ||
     isAnchorDeadBizCode(passive.qqBizCode);

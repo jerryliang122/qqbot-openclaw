@@ -44,7 +44,7 @@ async function test(name: string, fn: () => Promise<void> | void) {
 const { dispatchToOpenClaw } = await import('../src/dispatch/dispatch.ts');
 const { registerGateway, unregisterGateway } = await import('../src/outbound/outbound-service.ts');
 const { _resetAdaptersCache } = await import('../src/adapter/resolve.ts');
-const { clearQuotaCache } = await import('../src/features/quota-manager.ts');
+const { clearQuotaCache, registerMsgIdWindow } = await import('../src/features/quota-manager.ts');
 const { cacheMsgId, clearMsgIdCache } = await import('../src/features/msgid-cache.ts');
 const { registerPendingMultiQuestion, registerPendingSingleQuestion, findPendingSingleQuestionByConversation } = await import('../src/features/question-helpers.ts');
 const { handleInteraction } = await import('../src/gateway/event-handlers.ts');
@@ -178,6 +178,14 @@ async function deliverAskUser(payload: any, opts: {
   gateway?: { failMode?: 'dead' | 'network' };
 }) {
   _resetAdaptersCache();
+  // 生产等价形态：入站事件处理器会为本轮 msg_id 预注册配额窗口
+  // （无 receivedAt 的重建会被拒绝 ⇒ 题卡会降级主动、不再挂锚点）
+  registerMsgIdWindow({
+    accountId: ACCOUNT_ID,
+    msgId: opts.messageId,
+    scope: opts.scope ?? 'c2c',
+    receivedAt: Date.now(),
+  });
   const { msg, ctx } = makeMsgAndCtx(opts);
   const runtime = makeFakeRuntime({
     onInboundRun: async (params: any) => {
@@ -474,6 +482,8 @@ const fakeLog = {
 await test('状态回执（已记录 1/2）挂同一锚点', async () => {
   clearQuotaCache();
   const messageId = 'M_FEEDBACK_1';
+  // 生产等价形态：入站登记预注册配额窗口（无 receivedAt 的重建会被拒绝）
+  registerMsgIdWindow({ accountId: ACCOUNT_ID, msgId: messageId, scope: 'c2c', receivedAt: Date.now() });
   const { sent, gw } = installFakeGateway();
   registerPendingMultiQuestion(
     ACCOUNT_ID,
@@ -505,6 +515,7 @@ await test('状态回执（已记录 1/2）挂同一锚点', async () => {
 await test('确认卡（全部答完）挂同一锚点 + keyboard', async () => {
   clearQuotaCache();
   const messageId = 'M_CONFIRM_1';
+  registerMsgIdWindow({ accountId: ACCOUNT_ID, msgId: messageId, scope: 'c2c', receivedAt: Date.now() });
   const { sent, gw } = installFakeGateway();
   registerPendingMultiQuestion(
     ACCOUNT_ID,

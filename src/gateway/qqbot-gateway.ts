@@ -31,9 +31,15 @@ import { recordOutboundMessageId } from '../features/outbound-echo-store.js';
 import { recordOutboundToGroupHistory } from '../features/history-store.js';
 import { resolveGroupConfigFromAccount } from '../config.js';
 import { resolveGroupRoomEventPolicy } from '../features/room-event.js';
-import { invalidateMsgIdQuota, ANCHOR_DEAD_CODES } from '../features/quota-manager.js';
+import {
+  invalidateMsgIdQuota,
+  isAnchorDeadError,
+  anchorDeadBizCode,
+} from '../features/quota-manager.js';
 import { recordProactiveSend } from '../features/proactive-budget.js';
 import { evictMsgId } from '../features/msgid-cache.js';
+import { reservePassiveReplyQuota } from '../features/passive-reserve.js';
+import { classifySendFailure } from '../outbound/send-failure.js';
 import { notifyOutboundMessageSent } from '../features/typing-refresh.js';
 import { installWebhookDispatchTracking, makeTrackedListener } from '../features/webhook-dispatch-tracker.js';
 
@@ -302,17 +308,38 @@ export class QQBotGateway {
             : this.bot.sendText(resolved, text),
         this.textTimeout, 'sendText',
       );
+      assertNotAsyncErrorBody(result, `/v2/${resolved.scope === 'group' ? 'groups' : 'users'}/${resolved.targetId}/messages`);
       this.notifyTypingRefresh(target);
       return result;
     } catch (err) {
       // 平台拒收 keyboard（例如格式不被接受、按钮数量超限）时，**降级为
-      // 不带键盘重发一次**——正文绝不能因为按钮失败而丢失。降级重发仍走
-      // 同一锚点与配额，不额外消耗被动配额（不重复 reservePassiveReply）。
-      if (keyboard && resolved.msgId) {
-        const degraded = await this.sendTextWithoutKeyboard(resolved, text, msgSeq);
-        if (degraded) {
-          this.notifyTypingRefresh(target);
-          return degraded;
+      // 不带键盘重发一次**——正文绝不能因为按钮失败而丢失。
+      //
+      // ⚠️ 两个门槛（PR-3 阶段 2 修正，原实现两条都缺）：
+      // ① 只在「确定没发出去」（not_dispatched，见 outbound/send-failure.ts
+      //    的三态分类）时降级。失败结果不明（网络/超时/5xx）或明确已发出
+      //    （201/202 异步受理、msg_seq 去重 40054005）时，消息可能已经在
+      //    用户手里——降级重发就是让用户收到两条。
+      // ② 降级重发用**新 msg_seq**（走 reservePassiveReplyQuota 预留唯一入口
+      //    发号）：探针实测相同 msg_id+msg_seq 重发必然返回 40054005——原实现
+      //    用同一个 seq 重发，等于自造一次平台拒绝，这条兜底从未真正成功过。
+      if (keyboard && resolved.msgId && classifySendFailure(err).failure === 'not_dispatched') {
+        const degradedReservation = reservePassiveReplyQuota({
+          accountId: this.account.accountId,
+          msgId: resolved.msgId,
+          scope: target.scope,
+          targetId: target.targetId,
+          log: this.log,
+        });
+        if (degradedReservation.canReply) {
+          const degraded = await this.sendTextWithoutKeyboard(resolved, text, degradedReservation.seq ?? msgSeq);
+          if (degraded) {
+            rollback(); // 首次尝试失败：回滚它的观测计数（降级重发这次保留）
+            this.notifyTypingRefresh(target);
+            return degraded;
+          }
+          // 降级重发也失败：回滚降级这次发号带来的计数，走原错误路径
+          degradedReservation.rollback();
         }
       }
       const retried = await this.retryOnDeadAnchor(err, {
@@ -382,7 +409,16 @@ export class QQBotGateway {
       );
     try {
       const result = await send(resolvedTarget);
+      assertNotAsyncErrorBody(result.message, `/v2/${resolvedTarget.scope === 'group' ? 'groups' : 'users'}/${resolvedTarget.targetId}/messages`);
       this.notifyTypingRefresh(target);
+      // `?? { id: '' }` 兜底（PR-3 阶段 2 遗留项）评估结论（2026-12，不改行为）：
+      // 钉版 SDK 1.1.0 的 sendMediaMessage 经 api-client.request 返回——2xx 响应
+      // 要么抛 ApiError（空 body / 非 JSON / HTML / err_code 体经上行的
+      // assertNotAsyncErrorBody 拦截），要么返回 JSON.parse 结果，`undefined`
+      // 实际不可达（唯一理论路径是字面 "null" body，无实测证据）。「无 id 的
+      // 接受发送」按 issue #195 的 no_identity 口径上报，刻意**不**判失败：
+      // 改成报失败会让 media-send 的 voice→file 兜底重发一条，把「平台可能
+      // 已收下」变成重复发送风险——宁可少报失败，不可重复投递。
       return result.message ?? { id: '', timestamp: Date.now() };
     } catch (err) {
       const retried = await this.retryOnDeadAnchor(err, {
@@ -425,6 +461,7 @@ export class QQBotGateway {
       );
     try {
       const result = await send(resolvedTarget, 'sendVoice');
+      assertNotAsyncErrorBody(result.message, `/v2/${resolvedTarget.scope === 'group' ? 'groups' : 'users'}/${resolvedTarget.targetId}/messages`);
       this.notifyTypingRefresh(target);
       return result.message ?? { id: '', timestamp: Date.now() };
     } catch (err) {
@@ -459,6 +496,7 @@ export class QQBotGateway {
       );
     try {
       const result = await send(resolvedTarget, 'sendVideo');
+      assertNotAsyncErrorBody(result.message, `/v2/${resolvedTarget.scope === 'group' ? 'groups' : 'users'}/${resolvedTarget.targetId}/messages`);
       this.notifyTypingRefresh(target);
       return result.message ?? { id: '', timestamp: Date.now() };
     } catch (err) {
@@ -493,6 +531,7 @@ export class QQBotGateway {
       );
     try {
       const result = await send(resolvedTarget, 'sendFile');
+      assertNotAsyncErrorBody(result.message, `/v2/${resolvedTarget.scope === 'group' ? 'groups' : 'users'}/${resolvedTarget.targetId}/messages`);
       this.notifyTypingRefresh(target);
       return result.message ?? { id: '', timestamp: Date.now() };
     } catch (err) {
@@ -712,9 +751,15 @@ export class QQBotGateway {
   }
 
   /**
-   * 锚点失效兜底：被动发送被平台以 40034005（msg_id 已过期）/40034128
-   * （回复次数超限）**确定性拒绝**（内容未投递）时——剔除死锚点、回滚配额
-   * 计数、同内容转主动重发一次（烧每日预算，记账）。
+   * 锚点失效兜底：被动发送被平台以「锚点已死」业务码（过期码，见
+   * quota-manager 的 ANCHOR_DEAD_CODES；另有 40034128 历史事故码）
+   * **确定性拒绝**（内容未投递）时——剔除死锚点、回滚配额计数、同内容
+   * 转主动重发一次（烧每日预算，记账）。
+   *
+   * ⚠️ 死锚点判定用**鸭子类型**（读 `bizCode` 字段）而非 `instanceof
+   * ApiError`：SDK 跨模块实例时 instanceof 不可靠（双实例 ⇒ 漏判 ⇒
+   * 整条「判死 → 剔除锚点 → 同内容转主动重发一次」的兜底链不启动，
+   * 消息直接硬失败）。判定口径与 quota-manager.isAnchorDeadError 同源。
    *
    * 返回 null 表示非兜底场景（调用方 rollback 后照常上抛）；重发失败直接
    * 抛出重发错误交上层既有处理（主动路径无 msg_id，不可能再触发同码）。
@@ -737,8 +782,9 @@ export class QQBotGateway {
     },
   ): Promise<T | null> {
     const { target, resolved, rollback, passiveOnly, retry } = params;
-    const anchorDead = err instanceof ApiError && ANCHOR_DEAD_CODES.has(err.bizCode ?? -1);
+    const anchorDead = isAnchorDeadError(err);
     if (!anchorDead || !resolved.msgId) return null;
+    const deadCode = anchorDeadBizCode(err);
 
     rollback();
     evictMsgId(target.scope, target.targetId, resolved.msgId);
@@ -749,16 +795,48 @@ export class QQBotGateway {
     });
     if (passiveOnly) {
       this.log.warn?.(
-        `[quota] passive anchor rejected by platform (code=${err.bizCode}) msgId=${resolved.msgId}; evicted, passiveOnly — dropping without proactive retry`,
+        `[quota] passive anchor rejected by platform (code=${deadCode}) msgId=${resolved.msgId}; evicted, passiveOnly — dropping without proactive retry`,
       );
       throw err;
     }
     this.log.warn?.(
-      `[quota] passive anchor rejected by platform (code=${err.bizCode}) msgId=${resolved.msgId}; evicted, retrying proactively`,
+      `[quota] passive anchor rejected by platform (code=${deadCode}) msgId=${resolved.msgId}; evicted, retrying proactively`,
     );
     recordProactiveSend(this.account.accountId);
     return retry();
   }
+}
+
+/**
+ * 2xx 响应里的 error body（官方《API 调用指南》HTTP 状态码表：201/202
+ * 「异步操作成功，虽然说成功，但是会返回一个 error body，需要特殊处理」）。
+ *
+ * ⚠️ SDK 的 `ApiClient.request` **只回传解析后的 body、不暴露 HTTP 状态码**
+ * （只有非 2xx 才抛 `ApiError`）⇒ 201/202 的 error body 会被当成「成功响应」
+ * 原样交给上层——消息其实没投递，插件却报成功。这里按 body 形状识别：
+ * 「带业务错误码、但没有消息 id」= error body。
+ *
+ * 命中 ⇒ 按 202 构造 `ApiError` 抛出 ⇒ 交给 send-failure 的三态分类
+ * （202 ⇒ `dispatched` ⇒ 明确已受理、**不可重试**）：既不当普通成功，
+ * 也不当可重试的失败。
+ */
+function assertNotAsyncErrorBody(result: MessageResponse | undefined, path: string): void {
+  if (!result) return;
+  const body = result as unknown as {
+    id?: unknown;
+    err_code?: unknown;
+    code?: unknown;
+    message?: unknown;
+  };
+  const bizCode = typeof body.err_code === 'number'
+    ? body.err_code
+    : typeof body.code === 'number'
+      ? body.code
+      : undefined;
+  if (bizCode === undefined || bizCode === 0) return; // 正常成功体（err_code 成功时为 0）
+  if (typeof body.id === 'string' && body.id.length > 0) return; // 有消息 id ⇒ 不是 error body
+  const message = typeof body.message === 'string' ? body.message : 'async error body';
+  throw new ApiError(`API Error [${path}]: ${message}`, 202, path, bizCode, message);
 }
 
 function resolveMediaSource(source: string): { url?: string; localPath?: string; fileData?: string } {

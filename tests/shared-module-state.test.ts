@@ -683,7 +683,6 @@ const REQUIRED_SHARED_KEYS: Array<[string, string]> = [
   ['src/bot-instance.ts', 'botInstance.openclawVersion'],
   ['src/runtime.ts', 'runtime'],
   ['src/runtime.ts', 'runtime.flags'],
-  ['src/typing-lifecycle.ts', 'typingLifecycle.activeTypingSessions'],
   // src/dispatch
   ['src/dispatch/dispatch.ts', 'dispatch.flags'],
   ['src/dispatch/dispatch.ts', 'dispatch.roomEventDegradedGroups'],
@@ -693,8 +692,6 @@ const REQUIRED_SHARED_KEYS: Array<[string, string]> = [
   ['src/features/access-notice.ts', 'accessNotice.dailyCounters'],
   ['src/features/access-notice.ts', 'accessNotice.tokenSeq'],
   ['src/features/group-mode-store.ts', 'groupModeStore.store'],
-  ['src/features/group-session-busy.ts', 'groupSessionBusy.inflight'],
-  ['src/features/group-session-busy.ts', 'groupSessionBusy.idleListeners'],
   ['src/features/history-store.ts', 'historyStore'],
   ['src/features/inbound-debounce.ts', 'inboundDebounce.debouncers'],
   ['src/features/inbound-debounce.ts', 'inboundDebounce.announced'],

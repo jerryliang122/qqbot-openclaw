@@ -48,6 +48,33 @@ import { getOpenClawVersion } from '../bot-instance.js';
 import { sendQuestionMessage } from '../outbound/question-send.js';
 import type { ParsedMultiQuestionAction } from '../features/question-helpers.js';
 
+/**
+ * 群成员昵称接入（平台 20261116 起在群消息下发事件的 author 中新增
+ * `member_nickname`（群内昵称）字段；SDK 1.1.0 未声明它，仅经 OpenFields
+ * 透传 ⇒ 从 `msg.raw.author` 读——与 ctx-builder 读 `raw.author.member_role`
+ * 同一模式）。
+ *
+ * 覆盖 SDK 归一化的 `senderName` / `author.name`（两者默认取
+ * `author.username`——那是用户的 QQ 用户名，不是该群内的群名片）。
+ * **display-only**：去重 key（messageId）、群标识（group_openid）、记账
+ * （senderId）均不受影响；改的只是正文 `[昵称]` 前缀、sender.name、
+ * known-user 台账昵称与历史记录标签。
+ *
+ * 在 handleMessage 最顶部调用——之后所有消费点（recordKnownUser、
+ * envelope/ctx/body 组装、durable 入队载荷）都读同一个 msg 引用。
+ * 非群聊 / 字段缺失 / 非字符串 / 空白：一律不动（保持 username 原值）。
+ */
+export function applyGroupMemberNickname(msg: QQBotInboundMessage): void {
+  if (msg.kind !== 'group') return;
+  const raw = msg.raw as { author?: { member_nickname?: unknown } } | undefined;
+  const nick = raw?.author?.member_nickname;
+  if (typeof nick !== 'string') return;
+  const trimmed = nick.trim();
+  if (!trimmed) return;
+  msg.senderName = trimmed;
+  if (msg.author) msg.author.name = trimmed;
+}
+
 export async function handleMessage(
   ctx: MiddlewareContext,
   msg: QQBotInboundMessage,
@@ -55,6 +82,7 @@ export async function handleMessage(
   runtime: PluginRuntime,
   log: PluginLogger,
 ): Promise<void> {
+  applyGroupMemberNickname(msg);
   const hlog = log.child('handle');
   const scope = msg.replyTarget.scope;
   const targetId = scope === 'group'

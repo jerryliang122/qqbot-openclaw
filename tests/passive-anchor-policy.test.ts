@@ -21,6 +21,7 @@ import { ApiError } from '@tencent-connect/qqbot-nodejs';
 import {
   clearQuotaCache,
   checkPassiveReplyQuota,
+  registerMsgIdWindow,
 } from '../src/features/quota-manager.js';
 import {
   cacheMsgId,
@@ -250,6 +251,8 @@ await test('outbound sendText 把 passiveOnly 透传网关 opts（死锚点决�
     },
   };
   registerGateway('po-svc', gw);
+  // 生产等价形态：入站登记时预注册窗口（无 receivedAt 的重建会被拒绝）
+  registerMsgIdWindow({ accountId: 'po-svc', msgId: 'SVC_M', scope: 'c2c', receivedAt: Date.now() });
   try {
     const result = await serviceSendText({
       to: 'qqbot:c2c:po-u1',
@@ -328,6 +331,9 @@ group('adapter：显式锚点 seq 发号 / 失败回滚 / 无锚点不预选取'
 
 await test('sendTextWithQuota：显式锚点 → msgSeq/quotaReserved 随链下传', async () => {
   clearQuotaCache();
+  // 生产等价形态：入站登记（cacheMsgId）预注册配额窗口并留下接收时刻
+  // ——无 receivedAt 的重建会被拒绝
+  cacheMsgId('c2c', 'ad-u1', 'EXPLICIT_M', { accountId: 'adacc', receivedAt: Date.now() });
   const { createQQBotOutboundAdapter } = await import('../src/outbound-adapter.ts');
   let captured: any = null;
   const adapter = createQQBotOutboundAdapter({
@@ -372,6 +378,7 @@ await test('sendTextWithQuota：无锚点 → replyToId=undefined（不查缓存
 
 await test('sendTextWithQuota：发送失败 → 回滚观测计数（count 归零）', async () => {
   clearQuotaCache();
+  cacheMsgId('c2c', 'ad-u3', 'ROLLBACK_M', { accountId: 'adacc', receivedAt: Date.now() });
   const { createQQBotOutboundAdapter } = await import('../src/outbound-adapter.ts');
   const { __test_getQuotaCache } = await import('../src/features/quota-manager.ts');
   const adapter = createQQBotOutboundAdapter({

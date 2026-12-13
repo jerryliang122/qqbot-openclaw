@@ -7,12 +7,14 @@ import {
   registerMsgIdWindow,
   invalidateMsgIdQuota,
   getQuotaStats,
-  PLATFORM_PASSIVE_WINDOW,
   ANCHOR_DEAD_CODES,
   isAnchorDeadError,
   isAnchorDeadBizCode,
   __test_getQuotaCache,
 } from '../src/features/quota-manager.js';
+
+/** 平台被动回复窗口（quota-manager QUOTA_LIMITS 的 ttl 口径：c2c/group 均 60min；c2c 档是本地保守取值） */
+const PASSIVE_WINDOW_MS = 60 * 60 * 1000;
 
 function test(name: string, fn: () => Promise<void> | void) {
   try {
@@ -56,6 +58,9 @@ await test('反应式：count 超文档上限不阻断（平台实测不执行 4
   clearQuotaCache();
   const accountId = 'test-account-2';
   const msgId = 'test-msg-2';
+  // 生产等价形态：入站登记时预注册窗口（PR-3 阶段 1 起，条目缺失且无
+  // receivedAt ⇒ 拒绝重建，不再回落 now+TTL）
+  registerMsgIdWindow({ accountId, msgId, scope: 'c2c', receivedAt: Date.now() });
 
   // 连续消耗 6 次（文档口径 c2c 上限 4）——反应式模型下全部放行
   for (let i = 0; i < 6; i++) {
@@ -76,6 +81,7 @@ await test('超文档上限只打一次 INFO 观测日志', () => {
   clearQuotaCache();
   const accountId = 'test-account-obs';
   const msgId = 'test-msg-obs';
+  registerMsgIdWindow({ accountId, msgId, scope: 'c2c', receivedAt: Date.now() });
   const infos: string[] = [];
   const log = { info: (m: string) => infos.push(m), debug: () => {} };
 
@@ -97,6 +103,7 @@ await test('观测标志不被无 logger 的消耗烧死（评审 #86-F1）', ()
   clearQuotaCache();
   const accountId = 'test-account-obs2';
   const msgId = 'test-msg-obs2';
+  registerMsgIdWindow({ accountId, msgId, scope: 'c2c', receivedAt: Date.now() });
   const infos: string[] = [];
 
   // 主出站路径形态：不传 logger——超限消耗不得置位一次性标志
@@ -134,10 +141,28 @@ await test('invalidate 不回截观测计数（评审 #86-F2）', () => {
   assert.equal(entry!.dead, true);
 });
 
+await test('invalidate 不伪造观测计数：count 低于文档上限不得上抬（PR-3 阶段 3）', () => {
+  clearQuotaCache();
+  const accountId = 'test-account-inv-low';
+  const msgId = 'test-msg-inv-low';
+  registerMsgIdWindow({ accountId, msgId, scope: 'group', receivedAt: Date.now() });
+  // 只消耗 1 次（< 文档上限 5）后判死（如锚点过期 40034036）
+  checkAndConsumePassiveReplyQuota({ accountId, msgId, scope: 'group' });
+  invalidateMsgIdQuota({ accountId, msgId, scope: 'group' });
+  const entry = __test_getQuotaCache().get(`${accountId}:group:${msgId}`);
+  assert.ok(entry);
+  assert.equal(entry!.count, 1, '判死不得把 count 抬到文档上限——上抬=伪造「已耗尽」证据');
+  assert.equal(entry!.dead, true);
+  // 死标记照旧阻断消耗与探测（count 数值不参与判定）
+  assert.equal(checkAndConsumePassiveReplyQuota({ accountId, msgId, scope: 'group' }).canReply, false);
+  assert.equal(checkPassiveReplyQuota({ accountId, msgId, scope: 'group' }), false);
+});
+
 await test('rollback（闭包）：只回滚观测计数（无阻断语义）', async () => {
   clearQuotaCache();
   const accountId = 'test-account-rollback';
   const msgId = 'test-msg-rollback';
+  registerMsgIdWindow({ accountId, msgId, scope: 'c2c', receivedAt: Date.now() });
 
   const first = checkAndConsumePassiveReplyQuota({ accountId, msgId, scope: 'c2c' });
   checkAndConsumePassiveReplyQuota({ accountId, msgId, scope: 'c2c' });
@@ -162,6 +187,7 @@ await test('checkPassiveReplyQuota: 过期配额返回 false', async () => {
   clearQuotaCache();
   const accountId = 'test-account-expired';
   const msgId = 'test-msg-expired';
+  registerMsgIdWindow({ accountId, msgId, scope: 'c2c', receivedAt: Date.now() });
 
   checkAndConsumePassiveReplyQuota({
     accountId,
@@ -195,7 +221,7 @@ await test('registerMsgIdWindow: 过期窗口自接收时刻起算（未消耗�
     accountId,
     msgId,
     scope: 'c2c',
-    receivedAt: Date.now() - PLATFORM_PASSIVE_WINDOW.c2c - 60_000,
+    receivedAt: Date.now() - PASSIVE_WINDOW_MS - 60_000,
   });
   const { canReply } = checkAndConsumePassiveReplyQuota({ accountId, msgId, scope: 'c2c' });
   assert.equal(canReply, false, '窗口已过（按接收时刻）应拒绝，即使 count=0');
@@ -216,10 +242,10 @@ await test('registerMsgIdWindow: 幂等——重复登记不重置窗口/计数'
   const entry = cache.get(`${accountId}:c2c:${msgId}`);
   assert.ok(entry);
   assert.equal(entry!.count, 1, '重复登记不应清零已消耗计数');
-  assert.ok(entry!.expiresAt <= oldReceived + PLATFORM_PASSIVE_WINDOW.c2c + 1, '重复登记不应推后窗口');
+  assert.ok(entry!.expiresAt <= oldReceived + PASSIVE_WINDOW_MS + 1, '重复登记不应推后窗口');
 });
 
-await test('registerMsgIdWindow: 群 5 分钟窗口（接收时刻起算）', () => {
+await test('registerMsgIdWindow: 群 60 分钟窗口（接收时刻起算）', () => {
   clearQuotaCache();
   const accountId = 'test-account-gwin';
   const msgId = 'test-msg-gwin';
@@ -227,10 +253,10 @@ await test('registerMsgIdWindow: 群 5 分钟窗口（接收时刻起算）', ()
     accountId,
     msgId,
     scope: 'group',
-    receivedAt: Date.now() - PLATFORM_PASSIVE_WINDOW.group - 1_000,
+    receivedAt: Date.now() - PASSIVE_WINDOW_MS - 1_000,
   });
   const { canReply } = checkAndConsumePassiveReplyQuota({ accountId, msgId, scope: 'group' });
-  assert.equal(canReply, false, '群消息接收超过 5 分钟应拒绝');
+  assert.equal(canReply, false, '群消息接收超过 60 分钟窗口应拒绝');
 });
 
 // ── msg_seq 发号 ──
@@ -239,6 +265,7 @@ await test('checkAndConsumePassiveReplyQuota: 连续消耗发号 1,2,3…', () =
   clearQuotaCache();
   const accountId = 'test-account-seq';
   const msgId = 'test-msg-seq';
+  registerMsgIdWindow({ accountId, msgId, scope: 'c2c', receivedAt: Date.now() });
   const seqs: number[] = [];
   for (let i = 0; i < 3; i++) {
     const { canReply, seq } = checkAndConsumePassiveReplyQuota({ accountId, msgId, scope: 'c2c' });
@@ -252,6 +279,7 @@ await test('超文档上限后 seq 仍单调发号（唯一性是平台硬约束
   clearQuotaCache();
   const accountId = 'test-account-seq-over';
   const msgId = 'test-msg-seq-over';
+  registerMsgIdWindow({ accountId, msgId, scope: 'c2c', receivedAt: Date.now() });
   const seqs: number[] = [];
   for (let i = 0; i < 6; i++) {
     const { canReply, seq } = checkAndConsumePassiveReplyQuota({ accountId, msgId, scope: 'c2c' });
@@ -265,6 +293,7 @@ await test('rollback 只回滚 count，seq 不回退', () => {
   clearQuotaCache();
   const accountId = 'test-account-seq-rb';
   const msgId = 'test-msg-seq-rb';
+  registerMsgIdWindow({ accountId, msgId, scope: 'c2c', receivedAt: Date.now() });
   const first = checkAndConsumePassiveReplyQuota({ accountId, msgId, scope: 'c2c' });
   assert.equal(first.seq, 1);
   first.rollback(); // 模拟 API 失败
@@ -290,6 +319,7 @@ await test('invalidate 后 rollback 不得复活死锚点（dead 标记）', () 
   clearQuotaCache();
   const accountId = 'test-account-dead-rb';
   const msgId = 'test-msg-dead-rb';
+  registerMsgIdWindow({ accountId, msgId, scope: 'c2c', receivedAt: Date.now() });
   // 模拟真实链路：adapter 消耗成功（拿到 rollback）→ 平台判死锚点 invalidate
   // → 主动重发也失败 → 上游补偿 rollback()——不得复活死锚点
   const { rollback } = checkAndConsumePassiveReplyQuota({ accountId, msgId, scope: 'c2c' });
@@ -326,7 +356,7 @@ await test('容量控制：超限先清扫过期条目，早期活跃窗口不�
 
   // 涌入大量「已过期」条目（receivedAt = 61min 前）——只做 FIFO 会把
   // 插入序最老的 LIVE 淘汰掉；过期清扫优先应保住它
-  const old = Date.now() - PLATFORM_PASSIVE_WINDOW.c2c - 60_000;
+  const old = Date.now() - PASSIVE_WINDOW_MS - 60_000;
   for (let i = 0; i < 10_060; i++) {
     registerMsgIdWindow({ accountId, msgId: `EXP_${i}`, scope: 'c2c', receivedAt: old });
   }
@@ -365,29 +395,37 @@ await test('诚实重建：条目缺失时按 receivedAt 重建窗口（非当�
     accountId,
     msgId: 'RB_OLD',
     scope: 'c2c',
-    receivedAt: Date.now() - PLATFORM_PASSIVE_WINDOW.c2c - 60_000,
+    receivedAt: Date.now() - PASSIVE_WINDOW_MS - 60_000,
   });
   assert.equal(denied.canReply, false, 'receivedAt 超窗口应拒绝（诚实重建）');
 
-  // 条目缺失 + receivedAt 在窗口内（5min 前）→ 允许
+  // 条目缺失 + receivedAt 在窗口内（30min 前）→ 允许（窗口 60min）
   const allowed = checkAndConsumePassiveReplyQuota({
     accountId,
     msgId: 'RB_FRESH',
     scope: 'c2c',
-    receivedAt: Date.now() - 5 * 60_000,
+    receivedAt: Date.now() - 30 * 60_000,
   });
   assert.equal(allowed.canReply, true);
   assert.equal(allowed.seq, 1);
 
-  // 无 receivedAt（调用方无从得知接收时间）→ 旧兜底 now+TTL 放行
+  // 无 receivedAt（调用方无从得知接收时间）→ **拒绝**（PR-3 阶段 1 行为修正）
+  // 旧实现回落 now+TTL：窗口起点被静默搬到当下 ⇒ 给出超出平台真实窗口的
+  // expiresAt ⇒ 平台拒绝而本地毫无察觉。
   const legacy = checkAndConsumePassiveReplyQuota({ accountId, msgId: 'RB_LEGACY', scope: 'c2c' });
-  assert.equal(legacy.canReply, true);
+  assert.equal(legacy.canReply, false, '无 receivedAt 的重建必须被拒绝（不再回落 now+TTL）');
+  assert.equal(
+    __test_getQuotaCache().get(`${accountId}:c2c:RB_LEGACY`),
+    undefined,
+    '被拒绝的重建不得留下配额条目',
+  );
 });
 
 // ── 锚点已死判定（共享） ──
 
-await test('isAnchorDeadError：40034005 / 40034128 判死，其余不判', () => {
+await test('isAnchorDeadError：40034036 / 40034005 / 40034128 判死，其余不判', () => {
   // SDK ApiError 的业务码字段名是 bizCode（鸭子类型判定，不依赖 instanceof）
+  assert.equal(isAnchorDeadError({ bizCode: 40034036 }), true, '群锚点过期码（2026-12-13 实测）');
   assert.equal(isAnchorDeadError({ bizCode: 40034005 }), true);
   assert.equal(isAnchorDeadError({ bizCode: 40034128 }), true);
   assert.equal(isAnchorDeadError({ bizCode: 40034100 }), false, '主动消息超限不是锚点死');
@@ -398,10 +436,12 @@ await test('isAnchorDeadError：40034005 / 40034128 判死，其余不判', () =
 });
 
 await test('isAnchorDeadBizCode：与 isAnchorDeadError 同口径', () => {
+  assert.equal(isAnchorDeadBizCode(40034036), true);
   assert.equal(isAnchorDeadBizCode(40034005), true);
   assert.equal(isAnchorDeadBizCode(40034128), true);
   assert.equal(isAnchorDeadBizCode(40034122), false);
   assert.equal(isAnchorDeadBizCode(undefined), false);
+  assert.equal(ANCHOR_DEAD_CODES.has(40034036), true);
   assert.equal(ANCHOR_DEAD_CODES.has(40034005), true);
   assert.equal(ANCHOR_DEAD_CODES.has(40034128), true);
 });

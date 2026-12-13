@@ -27,7 +27,7 @@ import {
   type SendFailureKind,
 } from './send-failure.js';
 import { parseTarget } from './target.js';
-import { checkAndConsumePassiveReplyQuota } from '../features/quota-manager.js';
+import { reservePassiveReplyQuota } from '../features/passive-reserve.js';
 import {
   isLocalFilePath,
   isDataUrl,
@@ -72,8 +72,9 @@ export interface SendMediaResult {
   fallback?: boolean;
   /**
    * 失败分类（issue #194）。语义见 `src/outbound/send-failure.ts`：
-   * - `not_dispatched` —— 确定没发出去（本地预检拒绝 / 平台业务拒绝）；
-   * - `unknown` —— 结果不明（网络/超时），框架不得重试。
+   * - `not_dispatched` —— 明确没发出去（本地预检拒绝 / 平台明确拒绝），可重试；
+   * - `dispatched` —— 明确已发出/已受理（平台已创建或已受理），不可重试；
+   * - `unknown` —— 结果不明（网络/超时），不可重试。
    */
   failure?: SendFailureKind;
   /** 永久性本地预检拒绝 ⇒ 框架不重试 */
@@ -239,14 +240,18 @@ export async function sendMedia(params: SendMediaParams): Promise<SendMediaResul
 
   const target = parseTarget(params.to);
 
-  const reservation = params.quotaReserved || !params.replyToId
-    ? { canReply: Boolean(params.replyToId), rollback: () => {} }
-    : checkAndConsumePassiveReplyQuota({
-        accountId: sendGateway.accountId,
-        msgId: params.replyToId,
-        scope: target.scope,
-        log,
-      });
+  // 配额预留走统一入口（features/passive-reserve.ts）：**自动补齐 receivedAt**
+  // ——此前本路径直接调 checkAndConsumePassiveReplyQuota 且**漏传 receivedAt**
+  // ⇒ 配额条目缺失（容量淘汰）时回落 now+TTL 重建窗口，窗口起点被静默搬到
+  // 当下、给出超出平台真实窗口的 expiresAt ⇒ 平台拒绝。
+  const reservation = reservePassiveReplyQuota({
+    accountId: sendGateway.accountId,
+    msgId: params.replyToId,
+    scope: target.scope,
+    targetId: target.targetId,
+    quotaReserved: params.quotaReserved,
+    log,
+  });
   const sendParams: SendMediaParams = {
     ...params,
     replyToId: reservation.canReply ? params.replyToId : undefined,

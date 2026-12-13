@@ -79,7 +79,7 @@ async function main() {
   console.log('\n=== 媒体失败 + 正文成功 ⇒ 不重复投递（PR #209 审查回归）===\n');
 
   await test('媒体 not_dispatched（可重试）+ 正文成功 ⇒ partial delivery，而非 retryable not_dispatched', async () => {
-    const bizErr = new ApiError('invalid media', 400, '/v2/users/u/messages', 22009);
+    const bizErr = new ApiError('media transfer failed', 400, '/v2/users/u/messages', 40034004);
     installGateway(bizErr);
     const { ctx, sends } = makeCtx();
     let error: unknown;
@@ -126,7 +126,7 @@ async function main() {
 
   await test('媒体 not_dispatched（可重试）+ 正文成功且无 messageId ⇒ 仍走 partial delivery', async () => {
     // 正文成功但平台未回 id：accepted 仍应 ++（可见即证据），不能退回 not_dispatched。
-    const bizErr = new ApiError('invalid media', 400, '/v2/users/u/messages', 22009);
+    const bizErr = new ApiError('media transfer failed', 400, '/v2/users/u/messages', 40034004);
     installGateway(bizErr);
     const sends: string[] = [];
     const ctx: DeliverContext = {
@@ -159,7 +159,7 @@ async function main() {
   await test('守卫：媒体 + 正文都失败（均 not_dispatched）⇒ 仍是 retryable not_dispatched（什么都没送达，重试安全）', async () => {
     // 防止「一律 partial」的过度修复：没有任何可见内容时，仍须按分类抛
     // not_dispatched，让 core 有机会重试注定能成功的发送。
-    const bizErr = new ApiError('invalid media', 400, '/v2/users/u/messages', 22009);
+    const bizErr = new ApiError('media transfer failed', 400, '/v2/users/u/messages', 40034004);
     installGateway(bizErr);
     const ctx: DeliverContext = {
       qualifiedTarget: TARGET,

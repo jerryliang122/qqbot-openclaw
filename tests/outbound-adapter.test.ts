@@ -44,7 +44,6 @@ async function main() {
     assert(adapter !== undefined);
     assert(typeof adapter.sendTextWithQuota === 'function');
     assert(typeof adapter.sendMediaWithQuota === 'function');
-    assert(typeof adapter.canSendTyping === 'function');
   });
 
   await test('shouldSuppressLocalPayloadPrompt: 审批 payload 抑制', () => {
@@ -89,6 +88,8 @@ async function main() {
 
   await test('sendTextWithQuota: 有配额时包含 replyToId', async () => {
     clearQuotaCache();
+    // 生产等价形态：入站登记预注册配额窗口（无 receivedAt 的重建会被拒绝）
+    registerMsgIdWindow({ accountId: mockAccount.accountId, msgId: 'original-msg-id', scope: 'c2c', receivedAt: Date.now() });
     
     let capturedReplyToId: string | undefined;
     const adapter = createQQBotOutboundAdapter({
@@ -110,6 +111,7 @@ async function main() {
 
   await test('sendTextWithQuota: 超文档上限仍带 replyToId（反应式，次数不阻断）', async () => {
     clearQuotaCache();
+    registerMsgIdWindow({ accountId: mockAccount.accountId, msgId: 'msg-id-exhausted', scope: 'c2c', receivedAt: Date.now() });
     
     let capturedReplyToId: string | undefined;
     const adapter = createQQBotOutboundAdapter({
@@ -168,6 +170,7 @@ async function main() {
 
   await test('sendMediaWithQuota: 有配额时包含 replyToId', async () => {
     clearQuotaCache();
+    registerMsgIdWindow({ accountId: mockAccount.accountId, msgId: 'original-media-msg-id', scope: 'c2c', receivedAt: Date.now() });
     
     let capturedReplyToId: string | undefined;
     const adapter = createQQBotOutboundAdapter({
@@ -212,67 +215,9 @@ async function main() {
     assert(capturedReplyToId === undefined, '判死锚点应省略 replyToId（降级主动）');
   });
 
-  await test('canSendTyping: C2C 有配额且有 replyToId 返回 true', async () => {
-    clearQuotaCache();
-    
-    const adapter = createQQBotOutboundAdapter({});
-    const canSend = await adapter.canSendTyping({
-      to: 'qqbot:c2c:user111',
-      accountId: mockAccount.accountId,
-      replyToId: 'typing-msg-id',
-    });
-
-    assert(canSend === true, 'Should allow typing for C2C with quota and replyToId');
-  });
-
-  await test('canSendTyping: 群聊返回 false', async () => {
-    clearQuotaCache();
-    
-    const adapter = createQQBotOutboundAdapter({});
-    const canSend = await adapter.canSendTyping({
-      to: 'qqbot:group:group123',
-      accountId: mockAccount.accountId,
-      replyToId: 'typing-group-msg-id',
-    });
-
-    assert(canSend === false, 'Should NOT allow typing for group scope');
-  });
-
-  await test('canSendTyping: 无 replyToId 返回 false', async () => {
-    clearQuotaCache();
-    
-    const adapter = createQQBotOutboundAdapter({});
-    const canSend = await adapter.canSendTyping({
-      to: 'qqbot:c2c:user222',
-      accountId: mockAccount.accountId,
-      replyToId: '',
-    });
-
-    assert(canSend === false, 'Should NOT allow typing without replyToId');
-  });
-
-  await test('canSendTyping: 锚点判死返回 false（反应式：次数不阻断）', async () => {
-    clearQuotaCache();
-
-    const adapter = createQQBotOutboundAdapter({
-      sendText: async () => ({ messageId: 'msg' }),
-    });
-
-    // 反应式模型下 count 不再阻断 typing——能触发 false 的是判死锚点
-    registerMsgIdWindow({ accountId: mockAccount.accountId, msgId: 'quota-msg-id', scope: 'c2c', receivedAt: Date.now() });
-    invalidateMsgIdQuota({ accountId: mockAccount.accountId, msgId: 'quota-msg-id', scope: 'c2c' });
-
-    const canSend = await adapter.canSendTyping({
-      to: 'qqbot:c2c:user333',
-      accountId: mockAccount.accountId,
-      replyToId: 'quota-msg-id',
-    });
-
-    assert(canSend === false, '判死锚点不应再带 msg_id 发 typing');
-  });
-
   await test('配额检查与发送之间过期', async () => {
     clearQuotaCache();
+    registerMsgIdWindow({ accountId: mockAccount.accountId, msgId: 'msg-id-expired', scope: 'c2c', receivedAt: Date.now() });
     
     let capturedReplyToId: string | undefined;
     const adapter = createQQBotOutboundAdapter({
@@ -335,6 +280,8 @@ async function main() {
     const { registerGateway, unregisterGateway } = await import('../src/outbound/outbound-service.js');
     clearQuotaCache();
     const sentMsgIds: Array<string | undefined> = [];
+    // 生产等价形态：入站登记预注册配额窗口（无 receivedAt 的重建会被拒绝）
+    registerMsgIdWindow({ accountId: mockAccount.accountId, msgId: 'group-source-msg', scope: 'group', receivedAt: Date.now() });
     registerGateway(mockAccount.accountId, {
       sendText: async (_target: unknown, _text: string, opts: { msgId?: string }) => {
         sentMsgIds.push(opts.msgId);

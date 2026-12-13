@@ -31,7 +31,6 @@ import { qqbotMessagingAdapter } from './messaging-adapter.js';
 import { qqbotStatusAdapter } from './status-adapter.js';
 import { qqbotGatewayAdapter } from './gateway-adapter.js';
 import { qqbotChannelOutbound } from './outbound-adapter.js';
-import { qqbotHeartbeatAdapter } from './heartbeat-adapter.js';
 import { qqbotAgentPromptAdapter } from './agent-prompt-adapter.js';
 import { getQQBotApprovalCapability } from './features/approval-capability.js';
 import { stripMentionText } from './utils/mention.js';
@@ -341,7 +340,13 @@ export const qqbotPlugin = createChatChannelPlugin({
     outbound: qqbotChannelOutbound,
 
     agentPrompt: qqbotAgentPromptAdapter,
-    heartbeat: qqbotHeartbeatAdapter,
+    // ⚠️ 不声明 heartbeat 适配器（PR-3 阶段 1，删除 #199 死代码）：
+    // openclaw 的 typing 生命周期只调 `heartbeat.sendTypingGuarded`
+    // （2026.11.12 / 2026.12.10 两版 dist 实测），`heartbeat.sendTyping`
+    // 零调用——此前那套实现永不执行。官方文档
+    // `docs/plugins/sdk-channel-plugins/status-and-media.md:42` 仍写
+    // 「暴露 heartbeat.sendTyping(...)」，与实现不一致，照文档加回来会
+    // 再造一份死代码。turn 内的 typing 指示器走 middleware/typing.ts。
     threading: qqbotThreadingAdapter,
     groups: qqbotGroupsAdapter,
     mentions: qqbotMentionsAdapter,

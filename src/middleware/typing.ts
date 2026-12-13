@@ -7,7 +7,7 @@
  * 2. 配额口径（2026-11-03 反应式 + 2026-11-03 修订）：typing 不占回复
  *    额度（平台探针实测 20 次 typing + 5 次回复同 msg_id 全过），只做
  *    锚点存活探测（TTL/死锚点）——**锚点不可用（TTL 过期 / 死锚点 /
- *    平台 40034005·40034128 拒收）⇒ 本轮停发**。**绝不降级为「不带
+ *    平台过期码拒收）⇒ 本轮停发**。**绝不降级为「不带
  *    msg_id 的主动形态」**：主动额度（每日 1000 条）要留给正文与前置
  *    消息，typing 不参与竞争。
  * 3. 出站消息后续期：QQ 客户端收到机器人消息（如思维链中间输出）
@@ -19,9 +19,8 @@
  * input_notify 推送才会重新显示 —— 这是需要周期性续期的原因。
  */
 import type { Middleware } from '@tencent-connect/qqbot-nodejs';
-import { probePassiveAnchorAlive } from '../outbound/outbound-service.js';
 import { subscribeOutboundMessage } from '../features/typing-refresh.js';
-import { invalidateMsgIdQuota, isAnchorDeadError } from '../features/quota-manager.js';
+import { invalidateMsgIdQuota, isAnchorDeadError, checkPassiveReplyQuota } from '../features/quota-manager.js';
 
 /** QPS 约束：续期间隔不得低于 20s */
 export const MIN_TYPING_INTERVAL_MS = 20_000;
@@ -84,13 +83,21 @@ export function c2cTypingIndicator(opts: TypingIndicatorMiddlewareOptions): Midd
       if (!active) return;
       // 锚点存活探测（不消耗额度）：typing 永不降级为主动形态——
       // 锚点不可用 ⇒ 本轮停发（主动额度留给正文/前置消息）。
-      if (!probePassiveAnchorAlive(accountId, ctx.replyTarget.msgId)) {
+      // 判活口径单一事实源：features/quota-manager.ts 的
+      // checkPassiveReplyQuota（此前此处经 outbound-service 的
+      // probePassiveAnchorAlive 拷贝，scope 写死 c2c）。
+      if (!checkPassiveReplyQuota({
+        accountId,
+        msgId: ctx.replyTarget.msgId,
+        scope: 'c2c',
+      })) {
         stopTyping('passive anchor unavailable (expired/dead) — typing will not fall back to proactive');
         return;
       }
       ctx.bot.sendTyping(ctx.replyTarget, TYPING_DURATION_SEC).catch((err: unknown) => {
         if (isAnchorDeadError(err)) {
-          // 平台判定该 msg_id 已过期/不可用（40034005 / 40034128）⇒
+          // 平台判定该 msg_id 已过期/不可用（过期码，见 quota-manager 的
+          // ANCHOR_DEAD_CODES）⇒
           // 标记死锚点：本轮后续消息一律不得走被动回复（转主动）。
           const msgId = ctx.replyTarget.msgId;
           if (msgId) {

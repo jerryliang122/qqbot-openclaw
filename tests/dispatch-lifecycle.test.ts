@@ -40,7 +40,7 @@ async function test(name: string, fn: () => Promise<void> | void) {
 const { dispatchToOpenClaw } = await import('../src/dispatch/dispatch.ts');
 const { registerGateway, sendText } = await import('../src/outbound/outbound-service.ts');
 const { _resetAdaptersCache } = await import('../src/adapter/resolve.ts');
-const { isGroupBusy, resetGroupBusyStateForTests } = await import('../src/features/group-session-busy.ts');
+const { registerMsgIdWindow } = await import('../src/features/quota-manager.ts');
 
 // ── 测试基础设施 ──
 
@@ -290,6 +290,8 @@ await test('底层 sendText 全部失败 → 发送兜底消息', async () => {
   });
 
   const account = makeAccount();
+  // 生产等价形态：入站登记预注册配额窗口（无 receivedAt 的重建会被拒绝）
+  registerMsgIdWindow({ accountId: account.accountId, msgId: msg.messageId, scope: 'c2c', receivedAt: Date.now() });
   // 所有出站 sendText 均失败
   const { sentTexts } = installFakeGateway({ failTexts: true });
   await dispatchToOpenClaw(ctx, msg, account, runtime);
@@ -565,13 +567,12 @@ await test('runtime 无 ingress API（旧桩）→ 行为同现状，不传 chan
   assert.equal('channelIngress' in builtParams, false, '无 ingress 时保持旧版入参形态');
 });
 
-// ── 评审补强：busy 窗口 / accountId 归一 / 多参与者透传 ──
+// ── 评审补强：evidence 窗口 / accountId 归一 / 多参与者透传 ──
 
-group('修5: 群 busy 窗口（evidence resolve 不得阻塞 busy 标记，评审 #4）');
+group('修5: evidence 挂起不阻塞派发（resolve 只启动不 await，评审 #4）');
 
-await test('evidence 挂起期间群 busy 已标记；resolve 放行后 turn 完成且 busy 归零', async () => {
+await test('evidence 挂起期间 buildContext 不先行；resolve 放行后 turn 完成', async () => {
   _resetAdaptersCache();
-  resetGroupBusyStateForTests();
   const { msg, ctx } = makeMsgAndCtx({ scope: 'group', targetId: 'GROUP_BUSY' });
 
   let release!: (v: any) => void;
@@ -587,17 +588,14 @@ await test('evidence 挂起期间群 busy 已标记；resolve 放行后 turn 完
   installFakeGateway();
   const dispatchPromise = dispatchToOpenClaw(ctx, msg, account, runtime);
 
-  // gate 未放行 ⇒ dispatch 停在 try 内 await evidence；但 markGroupTurnStarted
-  // 已同步执行——合批判定（isGroupBusy）必须立即看到「该群在忙」，否则
-  // 窗口内到达的群消息会绕过合批直发（并发 turn / 语义退化）
-  assert.ok(isGroupBusy('test-account', 'GROUP_BUSY'), 'evidence 挂起期间群 busy 必须已标记');
+  // gate 未放行 ⇒ dispatch 停在 try 内 await evidence；buildContext 不得先行
+  // （原「群 busy 已标记」断言随 group-session-busy 删除——issue #178，2026-12）
   assert.equal(builtParams, undefined, 'evidence 未决时 buildContext 不得先行');
 
   release({ ingress: { admission: 'dispatch' }, senderAccess: { allowed: true } });
   await dispatchPromise;
   assert.ok(builtParams, 'evidence 放行后 buildContext 执行');
   assert.notEqual(builtParams.channelIngress, undefined);
-  assert.ok(!isGroupBusy('test-account', 'GROUP_BUSY'), 'turn 结束后 busy 归零');
 });
 
 group('修6: accountId 归一（evidence 与 context 同源，评审 #1）');
@@ -633,7 +631,6 @@ group('修7: 多参与者证据透传（跨发言人合批，评审 #3）');
 
 await test('载体 ctx.state.ingressParticipants → 逐参与者 resolve，buildContext 收到数组', async () => {
   _resetAdaptersCache();
-  resetGroupBusyStateForTests();
   const { msg, ctx } = makeMsgAndCtx({ scope: 'group', targetId: 'GROUP_M' });
   // 到达序去重、载体（msg.senderId）末位——与合批路径写入的形态一致
   (ctx.state as Record<string, unknown>).ingressParticipants = ['A_OPENID', 'B_OPENID', 'USER_123'];

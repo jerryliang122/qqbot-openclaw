@@ -55,7 +55,7 @@ async function test(name: string, fn: () => Promise<void> | void) {
 const { dispatchToOpenClaw } = await import('../src/dispatch/dispatch.ts');
 const { registerGateway, unregisterGateway } = await import('../src/outbound/outbound-service.ts');
 const { _resetAdaptersCache } = await import('../src/adapter/resolve.ts');
-const { clearQuotaCache } = await import('../src/features/quota-manager.ts');
+const { clearQuotaCache, registerMsgIdWindow } = await import('../src/features/quota-manager.ts');
 const { handleInteraction } = await import('../src/gateway/event-handlers.ts');
 const {
   buildSequentialAnswerPrefix,
@@ -234,6 +234,14 @@ function installFakeGateway() {
 /** 投递一次 ask_user payload 并**保留** fake gateway（后续 interaction 复用） */
 async function deliverAskUserKeepingGateway(payload: any, opts: { messageId: string }) {
   _resetAdaptersCache();
+  // 生产等价形态：入站事件处理器会为本轮 msg_id 预注册配额窗口
+  // （无 receivedAt 的重建会被拒绝 ⇒ 题卡会降级主动、不再挂锚点）
+  registerMsgIdWindow({
+    accountId: ACCOUNT_ID,
+    msgId: opts.messageId,
+    scope: 'c2c',
+    receivedAt: Date.now(),
+  });
   const { msg, ctx } = makeMsgAndCtx(opts);
   const runtime = makeFakeRuntime({
     onInboundRun: async (params: any) => {
