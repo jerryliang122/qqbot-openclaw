@@ -75,7 +75,7 @@ export type SendFailureKind = 'not_dispatched' | 'dispatched' | 'unknown';
  * 标注「请稍后重试」的码同样收录——**可重试**指的是「重试不会造成重复投递」，
  * 不是「重试一定会成功」。
  */
-export const SEND_NOT_DISPATCHED_BIZ_CODES: ReadonlySet<number> = new Set([
+export const SEND_NOT_DISPATCHED_BIZ_CODES: ReadonlySet<number> = new Set([ // shared-state:exempt(constant)
   // ── 请求 / 参数 / 权限类（消息未创建）──
   22006, // 消息类型与内容不匹配
   50059, // 输入类型错误
@@ -152,7 +152,7 @@ export const SEND_NOT_DISPATCHED_BIZ_CODES: ReadonlySet<number> = new Set([
  *   已经创建**（2026-12-13 探针：同 msg_id+msg_seq 重发必然返回该码）。重试
  *   只会再撞一次去重，或让用户收到第二份内容。
  */
-export const SEND_DISPATCHED_BIZ_CODES: ReadonlySet<number> = new Set([
+export const SEND_DISPATCHED_BIZ_CODES: ReadonlySet<number> = new Set([ // shared-state:exempt(constant)
   304023, // PUSH_MSG_ASYNC_OK 推送消息异步调用成功，等待人工审核
   304024, // REPLY_MSG_ASYNC_OK 回复消息异步调用成功，等待人工审核
   40054005, // 消息被去重（该 msg_seq 对应的消息此前已创建）
