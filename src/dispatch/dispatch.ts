@@ -49,6 +49,7 @@ import {
   parseSingleQuestionPrompt,
   formatQuestionCard,
   buildQuestionOptionKeyboard,
+  type QuestionDef,
 } from '../features/question-card.js';
 import { sendSequentialQuestionCard } from '../features/question-flow.js';
 import { resolveGroupConfigFromAccount, resolveMentionPatterns, resolveProgressCardConfig } from '../config.js';
@@ -779,9 +780,11 @@ export async function dispatchToOpenClaw(
   const deliverHandler = async (payload: DeliverPayload, info?: DeliverInfo): Promise<DeliveryResult | undefined> => {
     // 按调用作用域收集：多次 deliver 调用可能交错，禁止用模块级「当前调用」变量
     const delivery = createSyncDeliveryScope(deliverCtx);
+    // deliver 抛错 ⇒ 异常直接上抛给框架（结算语义由抛出的错误类型决定，见
+    // outbound/send-failure.ts 的三态分类）⇒ **不会**走到下面的 resolve()。
+    // （此前这里有一处 `if (delivery.threw) return undefined;`——不可达的死代码：
+    // 置位 threw 的 catch 块末尾必定 rethrow。）
     await deliverPayloadOnce(payload, info, delivery);
-    // deliver 抛错 ⇒ 结算时刻结果不明，不回传结算对象（catch 内已计数 + 记日志）
-    if (delivery.threw) return undefined;
     return delivery.resolve();
   };
 
@@ -793,9 +796,42 @@ export async function dispatchToOpenClaw(
   ): Promise<void> => {
     try {
       const kind = (info as any)?.kind as string | undefined;
-      const text = payload.text?.trim() ?? '';
+      // **本次实际投递的正文**（issue #208）：ask_user 题卡发送失败后的纯文本
+      // 兜底会把它重渲成中文卡文（payload.text 随之改写）⇒ 此变量必须跟着
+      // 改写同步更新，否则下游（去重集合 / 结算 content / 流式吸收）拿到的
+      // 仍是框架英文原文。
+      let text = payload.text?.trim() ?? '';
       const hasMedia = !!(payload.mediaUrl || payload.mediaUrls?.length);
       dlog?.debug(`deliver kind=${kind ?? 'none'} textLen=${text.length} voice=${!!payload.audioAsVoice} media=${hasMedia}`);
+
+      /**
+       * 登记「已送达（或已排期）」的正文到去重集合（issue #207）。
+       *
+       * 只有**确实会送达**的文本才登记：失败/没发出去的文本进了集合，后续同
+       * 文本的 final 会命中去重跳过（「同文本已发过」）——但「已可见」这个前提
+       * 并不成立，用户永远收不到那条回复（框架还会把它记成 delivered）。
+       *
+       * 证据取自本次调用的收集器：
+       * - `deliveredBodyTexts`：**成功发出**的正文（辅助提示如「媒体发送失败」
+       *   不在此列）；
+       * - `queuedBodyTexts`：**已排期**的正文（并入防抖窗口，窗口到期才真发送）——
+       *   还没发出去，但它已经在队列里，按「会送达」处理（否则同一段文字会在
+       *   窗口里出现两次）；
+       * - `voiceDelivered`：正文以**语音条**形态送达（不经 ctx.sendText，不进
+       *   `deliveredBodyTexts`）。
+       */
+      const markDeliveredText = (value: string, voiceDelivered = false): void => {
+        if (!value) return;
+        if (delivery.deliveredBodyTexts.includes(value)) {
+          deliveredTexts.add(value);
+          return;
+        }
+        if (delivery.queuedBodyTexts.includes(value)) {
+          deliveredTexts.add(value);
+          return;
+        }
+        if (voiceDelivered) deliveredTexts.add(value);
+      };
 
       // Progress card：正文级投递开始（final/媒体/ask_user/审批等；kind 'tool'
       // 是 verbose 工具进度通知，不算）后停止卡片发布，并等待 in-flight 的
@@ -919,11 +955,14 @@ export async function dispatchToOpenClaw(
         // 但以 keyboardAttached:false 重渲——键盘没发出去，正文不得再指引
         // 用户「点下方按钮」（2026-11-05 评审 F1）。用新对象而非原地改，
         // 避免动到框架持有的 payload。
+        //
+        // ⚠️ `text` 必须同步更新（issue #208）：它下游还要用于「同文本去重」
+        // 与「去重集合登记」——不更新的话登记的是框架英文原文，与实际发出的
+        // 中文卡文对不上（去重集合会失配）。
         if (singleDef) {
-          payload = {
-            ...payload,
-            text: formatQuestionCard(singleDef, { variant: 'single', keyboardAttached: false }),
-          };
+          const rendered = formatQuestionCard(singleDef, { variant: 'single', keyboardAttached: false });
+          payload = { ...payload, text: rendered };
+          text = rendered;
         }
         // fallback 到纯文本发送（正文用渲染后的卡片文本）
       }
@@ -984,6 +1023,10 @@ export async function dispatchToOpenClaw(
             retirePendingMultiQuestion(questionId);
             return;
           }
+          // 纯文本兜底要补的题目区间 [from, to)：顺序发题只补「本次尝试过的
+          // 那张卡」（第 1 题），群聊旧路径补「从失败那张起的后续题」。
+          let undeliveredFrom = 0;
+          let undeliveredTo = 0;
           try {
             if (sequential) {
               // 只发第 1 题；后续题卡由用户点选后经 interaction 回调续发
@@ -996,6 +1039,8 @@ export async function dispatchToOpenClaw(
                 to: qualifiedTarget,
                 log: dlog,
               });
+              undeliveredFrom = 0;
+              undeliveredTo = 1; // 顺序发题本轮只尝试第 1 题
               if (cardResult.error) {
                 throw new Error(`question card send failed: ${cardResult.error}`);
               }
@@ -1008,6 +1053,8 @@ export async function dispatchToOpenClaw(
                 const keyboard = buildMultiQuestionKeyboard(questionId, index, question);
                 // 每张卡都挂**同一个显式锚点**（本轮 inbound msg_id）走被动
                 // 回复；锚点不可用时逐张降级主动。
+                undeliveredFrom = index; // 这张卡没发出去 ⇒ 兜底从这里开始补
+                undeliveredTo = questions.length;
                 const cardResult = await sendQuestionMessage({
                   account,
                   accountId: account.accountId,
@@ -1038,6 +1085,17 @@ export async function dispatchToOpenClaw(
             // 用户至少看得见第一题，可以作答。
             if (outboundSendOk === 0) retirePendingMultiQuestion(questionId);
             // 已发出的卡片仍可点选；此处走纯文本兜底补全未送达部分
+            //
+            // ⚠️ **兜底正文必须重渲**（issue #208）：此前直接落到默认路径，
+            // 发出去的是框架的**英文原文**（`Question for you:` / `Reply by
+            // number or question id.`）——用户看到的是一段机器生成的英文题目
+            // 列表。这里按「未送达的题目」重渲成中文卡文（无键盘引导，与
+            // 单题卡兜底同构），并同步更新 `text`（下游去重/结算都用它）。
+            const rendered = renderMultiQuestionFallback(questions, undeliveredFrom, undeliveredTo);
+            if (rendered) {
+              payload = { ...payload, text: rendered };
+              text = rendered;
+            }
           }
         } else {
           dlog?.debug(`[question] multi-question prompt unparseable questionId=${questionId}; plain text`);
@@ -1052,7 +1110,16 @@ export async function dispatchToOpenClaw(
           // 已取消的 turn 不发语音（TTS 合成 + 投递都是耗时操作，取消后仍发
           // 等于把用户已经放弃的回复推过去——PR #81 复审 R1）
           if (!combinedAbortSignal.aborted) {
-            await deliverReply(payload, info, delivery.ctx);
+            const voiceSendsBefore = delivery.mediaSends;
+            try {
+              await deliverReply(payload, info, delivery.ctx);
+            } finally {
+              // 语音条已送达 ⇒ 这段正文已以语音形态可见 ⇒ 登记去重集合
+              // （issue #207 的「确实送达」口径：语音不经 ctx.sendText，不进
+              //  deliveredBodyTexts，这里按媒体发送计数判定）
+              const voiceDelivered = delivery.mediaSends > voiceSendsBefore;
+              markDeliveredText(text, voiceDelivered);
+            }
           }
         } else if (!combinedAbortSignal.aborted) {
           // 已取消的 turn 不发附件（PR #81 评审 N3：取消后仍收到媒体）
@@ -1108,8 +1175,13 @@ export async function dispatchToOpenClaw(
             if (streamingController.currentPhase === 'failed' && text && payload.isError !== true) {
               dlog?.warn(`parked finalize send failed — delivering final via default path chars=${text.length}`);
               const rescuePayload = filterDeliveredMedia(payload, deliveredMediaUrls);
-              await deliverReply(rescuePayload, info, delivery.ctx);
-              deliveredTexts.add(text);
+              const rescueMediaBefore = delivery.mediaSends;
+              try {
+                await deliverReply(rescuePayload, info, delivery.ctx);
+              } finally {
+                const voiceDelivered = payload.audioAsVoice === true && delivery.mediaSends > rescueMediaBefore;
+                markDeliveredText(text, voiceDelivered);
+              }
               return;
             }
           }
@@ -1190,12 +1262,18 @@ export async function dispatchToOpenClaw(
 
       // ── 5. 默认路径：过滤已发媒体 + 发送 ──
       const filteredPayload = filterDeliveredMedia(payload, deliveredMediaUrls);
-      await deliverReply(filteredPayload, info, delivery.ctx);
-      if (text) deliveredTexts.add(text);
+      const mediaSendsBefore = delivery.mediaSends;
+      try {
+        await deliverReply(filteredPayload, info, delivery.ctx);
+      } finally {
+        // ⚠️ 只在**确实会送达**时登记（issue #207）：失败文本进集合 ⇒ 后续同
+        // 文本 final 被判「已可见」静默跳过 ⇒ 用户永远收不到那条回复。
+        // 用 finally：部分投递（正文已送达、后续失败）也要登记已送达的那部分。
+        const voiceDelivered = payload.audioAsVoice === true && delivery.mediaSends > mediaSendsBefore;
+        markDeliveredText(text, voiceDelivered);
+      }
     } catch (err) {
       deliverErrorCount++;
-      // 结算时刻结果不明 ⇒ deliverHandler 对本次调用回传 undefined（框架维持 delivered 记法）
-      delivery.threw = true;
       dlog?.error(`deliver error: ${err instanceof Error ? err.message : String(err)}`);
       // 交给**框架**判定失败语义（issue #194）。
       //
@@ -1214,6 +1292,10 @@ export async function dispatchToOpenClaw(
       // 逐 payload 抛出不影响后续 payload：框架的 reply dispatcher 在
       // **每次 deliver 调用**外层都有 catch（openclaw
       // `dist/reply-dispatcher-*.mjs` 的 `deliverOnce`），失败只结算本次。
+      //
+      // ⚠️ 这里**不回传结算对象**（不是「undefined」）：异常直接上抛给框架，
+      // 由框架按上面的错误类型结算（此前注释写的「回传 undefined、框架维持
+      // delivered 记法」是过期描述——`delivery.threw` 那条分支本就不可达）。
       throw err;
     }
   };
@@ -1703,10 +1785,16 @@ interface SyncDeliveryScope {
   enqueued: boolean;
   /** 本次调用把发送委托给了流式控制器等收集器看不到的通道 ⇒ 结算时刻结果未知 */
   unobserved: boolean;
-  /** 本次调用内 deliver 抛错（catch 已计数 + 记日志）⇒ 结算时刻结果不明 */
-  threw: boolean;
   /** 本次调用成功发出的**正文**可见文本（含防抖窗口首条；content 结算用；辅助提示如「媒体发送失败」不在此列） */
   deliveredBodyTexts: string[];
+  /**
+   * 本次调用**已排期**（并入防抖窗口、窗口到期才真发送、此刻结果未知）的正文。
+   *
+   * 与 `deliveredBodyTexts` 分开记：并入窗口的文本**还没发出去**，但已经排进
+   * 队列——「同文本去重」要按「会送达」处理（否则同一段文字会在窗口里出现两次），
+   * 而「确实送达」的判定不能把它算进去（issue #207）。
+   */
+  queuedBodyTexts: string[];
   /** 本次调用成功发出的 ask_user 问题卡张数（直发不经收集器，由 recordCard 显式登记） */
   cardSends: number;
   /** 本次调用成功发出的媒体条数（ctx.sendMedia / onSendResult 登记路径；receipt kind 判定用） */
@@ -1717,6 +1805,38 @@ interface SyncDeliveryScope {
   recordCard: (result: SendResult) => void;
   /** 按规则表结算本次调用的回传值 */
   resolve: () => DeliveryResult | undefined;
+}
+
+/**
+ * 多题卡的**纯文本兜底正文**（issue #208）。
+ *
+ * 题卡发送失败后走纯文本兜底时，正文必须**重渲**成中文卡文：框架的 ask_user
+ * 多题投递文本是英文原文（`Question for you:` / `Reply by number or question
+ * id.`）——直接发出去，用户看到的是一段机器生成的英文题目列表。
+ *
+ * 与单题卡兜底同构：以 `keyboardAttached: false` 重渲（键盘没发出去，正文不得
+ * 再指引用户「点下方按钮」）；只补**未送达**的题目（`from` 之后的），此前已经
+ * 发出去的卡片仍可点选，不必重复。
+ */
+function renderMultiQuestionFallback(
+  questions: readonly QuestionDef[],
+  from: number,
+  to: number,
+): string {
+  const start = Math.max(0, from);
+  const end = Math.min(questions.length, Math.max(start, to));
+  const remaining = questions.slice(start, end);
+  if (remaining.length === 0) return '';
+  return remaining
+    .map((question, i) =>
+      formatQuestionCard(question, {
+        variant: 'multi',
+        index: start + i,
+        total: questions.length,
+        keyboardAttached: false,
+      }),
+    )
+    .join('\n\n');
 }
 
 /**
@@ -1744,8 +1864,12 @@ interface SyncDeliveryScope {
  *    钉版通用结算对该对象与裸 `{ visibleReplySent: false }` 同判——
  *    `delivered-not-visible` + shouldRetry；suppression 的差异要到 core 消费
  *    ChannelDeliveryResult.suppression 的版本才体现，本字段按 SDK 契约补齐语义）。
+ *
+ * ⚠️ 导出（PR-3 阶段 2）：此前是模块私有函数，测试只能「抽源码 → 转译 → 沙箱
+ * 执行」来测真实实现（tests/delivery-settlement-rules.test.ts）——导出后测试
+ * 可以直接 import 调用。**规则本身一字未改**。
  */
-function resolveDeliveryResult(
+export function resolveDeliveryResult(
   results: readonly SendResult[],
   deliveredBodyTexts: readonly string[],
   cardSends: number,
@@ -1805,8 +1929,8 @@ function createSyncDeliveryScope(base: DeliverContext): SyncDeliveryScope {
     ctx: {} as DeliverContext,
     enqueued: false,
     unobserved: false,
-    threw: false,
     deliveredBodyTexts: [],
+    queuedBodyTexts: [],
     cardSends: 0,
     mediaSends: 0,
     dedupSkipped: false,
@@ -1838,6 +1962,10 @@ function createSyncDeliveryScope(base: DeliverContext): SyncDeliveryScope {
       if (result) {
         record(result);
         if (!result.error && text) scope.deliveredBodyTexts.push(text);
+      } else if (text) {
+        // 并入已有窗口 / flush 无返回：真发送在窗口到期，此刻结果未知
+        // ⇒ 记「已排期」（issue #207：与「确实送达」分开）
+        scope.queuedBodyTexts.push(text);
       }
       return result;
     };

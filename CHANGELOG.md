@@ -38,6 +38,16 @@
   - 抛错层不变：`not_dispatched` ⇒ `PlatformMessageNotDispatchedError`（永久本地预检拒绝再带 `retryable: false`）；`dispatched` / `unknown` ⇒ **原样抛原始错误**（两者在框架侧同属「不重试」，差别只在插件自己的分类与日志）。**durable 对账/recovery 不在本次范围**（已拆出），本次只吸收「错误分类三态化 + 按码白名单」。
   - 守卫：`tests/send-failure-semantics.test.ts`（分类口径 + 抛错形态）、`tests/passive-active-lane-semantics.test.ts`（两车道对照表扩到三态）、`tests/send-async-error-body.test.ts`（2xx error body）。
 
+- **#208：题卡纯文本兜底改发「重渲后的中文卡文」（多题卡与单题卡对称）**：框架的 ask_user 投递文本是 core 的 `formatAgentHarnessUserInputPrompt` 生成的**英文原文**（`Question for you:` / `Reply by number or question id.`）。单题卡此前已按「渲染后的卡片正文 + `keyboardAttached:false`」重渲兜底，**多题卡没有**——题卡发送失败时兜底发出去的是英文原文，用户看到的是一段机器生成的英文题目列表。现在多题卡兜底按「未送达的题目」重渲成中文卡文（顺序发题只补本轮尝试过的那张卡；群聊旧路径补从失败那张起的后续题），与单题卡兜底同构。**重渲后的正文同时回写 `payload.text` 与本次调用的 `text` 变量**（此前 `text` 在重写之前取值，下游去重/结算拿到的是英文原文）。
+  - 守卫：`tests/question-card-fallback-raw-text.test.ts`（阶段 0 钉的是错误行为，阶段 2 改为钉正确行为：兜底正文 = 重渲后的中文卡文、不得含英文脚手架、不得指引用户点不存在的按钮）。
+  - ⚠️ **未纳入本阶段**：#208 的另一半——「流式已启动时兜底文本被流式早退吞掉」（卡失败 + 流式已启动 ⇒ 用户看不到任何问题）。修它要决定「兜底 payload 如何绕过 `hasStarted` 分支」，属结构性改动，另开一次处理。
+
+- **#207：同文本去重集合只登记「确实会送达」的正文**：`deliveredTexts` 是 dispatch 级的同文本去重集合（某个 final 的正文已在此前调用中发出并可见 ⇒ 后续同文本 final 跳过，避免重复投递）。此前默认路径与流式 parked 补发路径都是 `await deliverReply(...)` 之后**无条件** `deliveredTexts.add(text)`——不看发送结果。失败文本进了集合 ⇒ 后续同文本 final 命中去重跳过（「同文本已发过」），但「已可见」这个前提并不成立 ⇒ 用户永远收不到那条回复（框架还把它记成 delivered）。
+  - 现在登记条件显式化：只登记**成功发出**（收集器观测到成功结果）、**已排期**（并入防抖窗口，窗口到期才真发送）或**以语音条形态送达**的正文；失败/没发出去的文本不进集合。
+  - ⚠️ **事实澄清（复核后写明）**：`#194` 落地后 `deliver-pipeline` 发送失败**会抛错**（`throwSendFailure`），而登记语句在 `await` 之后 ⇒ 「失败也登记」这个失败面在当前代码里**已不可达**。本次改动的实际收益是：① 登记条件从「靠抛错隐式保证」变成**显式不变量**（将来若再把失败改成不抛错，不会静默回归）；② 补上「部分投递（正文已送达、后续失败）时正文没被登记」这个口子（登记改到 `finally`，已送达的那部分照记）。行为面在所有可达路径上与改前一致。守卫：`tests/delivered-texts-conditional.test.ts`。
+
+- **dispatch 死代码与过期注释清理 + 导出 `resolveDeliveryResult`**：① `deliverHandler` 里的 `if (delivery.threw) return undefined;` 是**不可达的死代码**（置位 `threw` 的 catch 块末尾必定 rethrow，异常直接上抛给框架）——连同 `SyncDeliveryScope.threw` 字段一起删除；catch 块里「结算时刻结果不明 ⇒ 回传 undefined（框架维持 delivered 记法）」是**过期描述**（现在异常上抛、由框架按错误类型结算），一并更正。② 导出 `resolveDeliveryResult`（此前是模块私有函数，测试只能「抽源码 → 转译 → 沙箱执行」来测真实实现，见 `tests/delivery-settlement-rules.test.ts`）——**规则本身一字未改**，导出后测试可直接 import 调用。③ `resolveTurn` 里 `delivery` 处的「core 独占 … durable 分支」注释**保留**：它描述的是 core 在插件未声明 `delivery.durable` 时的默认归属（插件确实没有设置该字段），不是死注释。
+
 ### 新增
 
 - **deliver 回传投递结果（同步发送路径，媒体可观测，防抖首条文本如实回传）**：钉版框架对 deliver 返回值的结算规则是「非对象一律记 `delivered`」——此前 `deliverHandler` 恒返回 `void`，底层发送失败时框架侧仍记已投递，失败只是插件本地计数。现在 `deliverHandler` 按「本次调用内实际发生的事」回传框架 `ChannelDeliveryResult` 的子集：**有观测到的同步发送成功 ⇒ `{ messageIds, visibleReplySent: true }`**（成功的 messageId 去重、跳过 undefined；媒体发送由 `onSendResult` 回报钩子观测；**防抖窗口首条文本在 deliver 返回前已实际发出**——`enqueue` 在 flush 后才 resolve——其结果同样如实回传）；**无并入、观测到的同步发送全部失败 ⇒ `{ visibleReplySent: false }`**（框架不再记成功 message_sent）；**并入防抖窗口的后续文本 / 存在不可观测的委托发送（流式控制器承接）/ 无任何发送（空 payload、turn 取消、文本去重跳过）/ deliver 抛错 ⇒ `undefined`**（框架记 delivered，与改动前一致）。实现按调用作用域收集——每次调用浅拷贝 deliverCtx，包装 `sendText` / `sendMedia`（先调原函数、登记结果、原样返回）、提供 `onSendResult` 回报钩子（`sendMediaUrls` / `forwardMediaUrls` 直接调模块级 `sendMedia` 的发送经此登记，成功与失败都报）、包装 `debouncer.enqueue`（登记首条文本的 flush 结果）——多次 deliver 调用交错互不污染。钩子**只做登记，不改任何计数**。修复评审发现的假「不可见」：媒体成功 + 文本失败此前会误报 `false`，现在如实回传 `true` + 媒体 ID；流式控制器承接的调用一律不回传 `false`。

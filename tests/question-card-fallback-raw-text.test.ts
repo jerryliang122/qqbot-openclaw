@@ -1,5 +1,5 @@
 /**
- * 多题卡兜底发「英文原文」——已知缺陷基线（issue #208，PR-3 阶段 0）
+ * 题卡纯文本兜底正文（issue #208，PR-3 阶段 0 基线 → 阶段 2 修正）
  *
  * 背景：框架的 ask_user 多问题投递文本由 core 的
  * `formatAgentHarnessUserInputPrompt` 生成，**是英文原文**：
@@ -18,13 +18,14 @@
  * 插件用 `parseMultiQuestionPrompt` 反解结构、用 `formatMultiQuestionCard` /
  * `renderSequentialCard` 渲染成**中文题卡**（正文含「第 1/3 题」等）。
  *
- * ⚠️ **当前缺陷（issue #208）**：题卡发送失败时，dispatch 走**纯文本兜底**，
- * 兜底发出去的是**未经渲染的英文原文**（payload.text 原样），不是中文渲染的
- * 题卡正文 —— 用户看到的是一段机器生成的英文题目列表。
+ * ⚠️ **阶段 0 钉住的缺陷（issue #208）**：题卡发送失败时，dispatch 走**纯文本
+ * 兜底**，兜底发出去的是**未经渲染的英文原文**（payload.text 原样），不是
+ * 中文渲染的题卡正文 —— 用户看到的是一段机器生成的英文题目列表。
  *
- * 本文件把**当前的错误行为钉成测试**（阶段 0 语义：钉住现状，不修）。
- * 阶段 2 修完之后，本文件里标记为「当前缺陷」的两条用例应当**变红**——
- * 那正是「修对了」的信号。阶段 2 需要把这两条断言改成新期望（中文兜底正文）。
+ * ✅ **阶段 2 已修**：兜底正文按「未送达的题目」**重渲**成中文卡文
+ * （`keyboardAttached: false`——键盘没发出去，正文不得再指引用户「点下方按钮」），
+ * 与单题卡兜底同构。本文件因此改为钉住**正确行为**：兜底正文必须是重渲后的
+ * 中文卡文，且不得含英文脚手架。
  *
  * 运行方式: npx tsx tests/question-card-fallback-raw-text.test.ts
  */
@@ -230,9 +231,9 @@ await test('c2c 顺序发题成功 ⇒ 正文含「第 1/3 题」、不含英文
   assert.ok(!body.includes('Reply by number or question id.'), '成功路径不得发英文原文');
 });
 
-group('当前缺陷（issue #208）：题卡发送失败 ⇒ 兜底发英文原文');
+group('题卡发送失败 ⇒ 兜底发重渲后的中文卡文（issue #208 已修）');
 
-await test('c2c 顺序发题：首卡失败 ⇒ 兜底纯文本是英文原文（当前缺陷，阶段 2 后应变红）', async () => {
+await test('c2c 顺序发题：首卡失败 ⇒ 兜底纯文本是重渲后的中文卡文（第 1 题）', async () => {
   const { sent } = await deliverAskUser(THREE_QUESTION_PAYLOAD, {
     messageId: 'M_FAIL_1',
     failCard: true,
@@ -242,18 +243,17 @@ await test('c2c 顺序发题：首卡失败 ⇒ 兜底纯文本是英文原文�
   assert.equal(plain.length, 1, `兜底应发出 1 条纯文本，实际 ${plain.length}`);
   const body = String(plain[0]!.text ?? '');
 
-  // ⚠️ 当前缺陷：兜底发的是**未经渲染的英文原文**（payload.text 原样）
   assert.equal(
     body,
-    THREE_QUESTION_TEXT,
-    '当前行为：兜底发的是英文原文（payload.text 原样，未渲染）',
+    '**第 1/3 题 · 甲**\n\n第一题？\n\n**1.** a1\n\n**2.** a2',
+    '兜底正文 = 重渲后的中文卡文（顺序发题本轮只尝试第 1 题）',
   );
-  assert.ok(body.includes('Question for you:'), '兜底文本含英文 intro 行');
-  assert.ok(body.includes('Reply by number or question id.'), '兜底文本含英文收尾行');
-  assert.ok(!body.includes('第 1/3 题'), '兜底文本不含中文卡文（这正是缺陷所在）');
+  assert.ok(!body.includes('Question for you:'), '兜底不得发英文原文');
+  assert.ok(!body.includes('Reply by number or question id.'), '兜底不得发英文原文');
+  assert.ok(!body.includes('👇 点下方按钮作答'), '键盘没发出去，正文不得指引用户点按钮');
 });
 
-await test('群聊多题（旧路径）：题卡失败 ⇒ 兜底纯文本是英文原文（当前缺陷，阶段 2 后应变红）', async () => {
+await test('群聊多题（旧路径）：题卡失败 ⇒ 兜底纯文本是重渲后的中文卡文（全部题）', async () => {
   const { sent } = await deliverAskUser(THREE_QUESTION_PAYLOAD, {
     messageId: 'M_FAIL_G1',
     scope: 'group',
@@ -264,11 +264,20 @@ await test('群聊多题（旧路径）：题卡失败 ⇒ 兜底纯文本是英
   const plain = sent.filter((s) => !s.opts?.keyboard);
   assert.equal(plain.length, 1, `兜底应发出 1 条纯文本，实际 ${plain.length}`);
   const body = String(plain[0]!.text ?? '');
+
   assert.equal(
     body,
-    THREE_QUESTION_TEXT,
-    '当前行为：兜底发的是英文原文（payload.text 原样，未渲染）',
+    [
+      '**第 1/3 题 · 甲**', '', '第一题？', '', '**1.** a1', '', '**2.** a2',
+      '',
+      '**第 2/3 题 · 乙**', '', '第二题？', '', '**1.** b1', '', '**2.** b2',
+      '',
+      '**第 3/3 题 · 丙**', '', '第三题？', '', '**1.** c1', '', '**2.** c2',
+    ].join('\n'),
+    '兜底正文 = 重渲后的中文卡文（群聊旧路径一次发全部题，兜底补全部）',
   );
+  assert.ok(!body.includes('Question for you:'), '兜底不得发英文原文');
+  assert.ok(!body.includes('Reply by number or question id.'), '兜底不得发英文原文');
 });
 
 await test('兜底文本不带任何按钮（keyboard 缺失）⇒ 用户只能手打作答', async () => {
