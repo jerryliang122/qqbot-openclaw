@@ -41,12 +41,40 @@ import { foldQqbotDmPolicy, resolveQqbotAccessPolicy } from './middleware/access
 /**
  * QQBot Threading Adapter
  *
- * QQBot 无 thread/topic（replyToMode 恒 off），但 buildToolContext **不能**
+ * QQBot 无 thread/topic（平台没有话题/线程概念），但 buildToolContext **不能**
  * 返回 undefined：框架在 message_tool_only（room_event）模式下，靠它提供的
  * currentChannelId/currentMessagingTarget 解析 message 工具的隐式当前来源
  * 路由——缺失时发送会落入 internal-ui sink（只进 openclaw 会话记录/WebUI，
  * QQ 侧无消息、无出站 HTTP 请求；2026-09-09 用户反馈事故）。context.To 即
  * 限定可路由目标（qqbot:group:{gid} / qqbot:c2c:{openid}），直接透传即可。
+ *
+ * ## 两条 replyToMode 通道（作用面不同，勿合并成一个取值）
+ *
+ * | 声明点 | 作用面 | 本插件取值 |
+ * |---|---|---|
+ * | `resolveReplyToMode()` | **主回复路径**（agent-runner-run / dispatch-from-config / get-reply）的 applyReplyToMode | `'off'` |
+ * | `buildToolContext().replyToMode` | **message 工具的隐式锚点**（core 的 resolveAndApplyOutboundReplyToId） | `'all'` |
+ *
+ * - 主回复保持 `'off'`：主回复的锚点由 dispatch 侧**显式**挂载
+ *   （deliverCtx.replyToId，见 src/dispatch/dispatch.ts），框架无需再自动补
+ *   一次；改成 `'all'` 会让主回复重复挂锚点，且会连带影响
+ *   agent-runner-run / dispatch-from-config / get-reply 三条路径。
+ * - message 工具改 `'all'`：room_event 的最终发言**必须**走 message 工具
+ *   （message_tool_only），此前该路径拿不到隐式锚点 ⇒ 只能主动发送
+ *   （不呈现为「回复」，且受 QQ 主动消息频次约束）。
+ *
+ * 隐式锚点不是无条件生效——core 目标闸门 + core 消耗语义 + 插件配额闸门：
+ * - core 目标闸门：显式 to/target 必须与 currentMessagingTarget /
+ *   currentChannelId **逐字相等**，否则不挂锚点（安全降级主动）；
+ * - core 消耗语义：`'first'` 是单次消耗（分块只有首段带锚点），`'all'`
+ *   每段都带（平台实测同 msg_id 递增 msg_seq 1→10 全部受理）；
+ * - 插件配额闸门（features/quota-manager.ts）：锚点未登记 / 已过期 / 判死
+ *   ⇒ 拒绝 ⇒ 发送降级主动（cron 的 occurrence id 等假 id 由此挡住）。
+ *
+ * 锚点来源是 core 的 currentMessageId：插件**不**返回该 key ⇒ core 回落到
+ * sessionCtx.MessageSid（即入站消息的真实 msg_id）。插件侧**不**从
+ * msgid-cache 里挑 msg_id（挂 msg_id 语义 = 「回复那条消息」，挑错即引错
+ * 引用）。
  */
 export const qqbotThreadingAdapter = {
   resolveReplyToMode: () => 'off' as const,
@@ -61,7 +89,7 @@ export const qqbotThreadingAdapter = {
       ...(context.ChatType === 'group' || context.ChatType === 'direct'
         ? { currentChatType: context.ChatType as 'group' | 'direct' }
         : {}),
-      replyToMode: 'off' as const,
+      replyToMode: 'all' as const,
     };
   },
   resolveAutoThreadId: () => undefined,

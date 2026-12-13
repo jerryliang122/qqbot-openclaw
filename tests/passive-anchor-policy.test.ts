@@ -23,6 +23,7 @@ import {
   checkPassiveReplyQuota,
   registerMsgIdWindow,
 } from '../src/features/quota-manager.js';
+import { reservePassiveReplyQuota } from '../src/features/passive-reserve.js';
 import {
   cacheMsgId,
   evictMsgId,
@@ -459,6 +460,122 @@ await test('evictMsgId：剔除指定条目，其余保留', () => {
   evictMsgId('c2c', 'reg-u2', 'R_A');
   assert.equal(peekMsgIdReceivedAt('c2c', 'reg-u2', 'R_A'), undefined);
   assert.equal(peekMsgIdReceivedAt('c2c', 'reg-u2', 'R_B'), now - 30_000);
+});
+
+// ── 隐式锚点降级（message 工具的框架隐式锚点）──
+
+group('隐式锚点降级：未知 / 过期锚点不得外发，一律转主动');
+
+await test('正向：新近入站登记的 msg_id → 隐式锚点被动挂载（replyToId 原样 + quotaReserved=true）', async () => {
+  clearQuotaCache();
+  // 生产等价形态：入站登记（gateway/event-handlers.ts 的 cacheMsgId +
+  // registerMsgIdWindow）——core 的隐式锚点就是这条真实 msg_id
+  clearMsgIdCache('group', 'implicit-g2');
+  const now = Date.now();
+  cacheMsgId('group', 'implicit-g2', 'FRESH_MSG_ID', { accountId: 'adacc', receivedAt: now });
+  registerMsgIdWindow({ accountId: 'adacc', msgId: 'FRESH_MSG_ID', scope: 'group', receivedAt: now });
+  const { createQQBotOutboundAdapter } = await import('../src/outbound-adapter.ts');
+  let captured: any = null;
+  const adapter = createQQBotOutboundAdapter({
+    sendText: async (params) => {
+      captured = params;
+      return { messageId: 'ok' };
+    },
+  });
+  await adapter.sendTextWithQuota({
+    to: 'qqbot:group:implicit-g2',
+    text: 'hi',
+    account: { accountId: 'adacc' } as any,
+    replyToId: 'FRESH_MSG_ID',
+  });
+  assert.equal(captured.replyToId, 'FRESH_MSG_ID', '可用的入站锚点必须被动挂载');
+  assert.equal(captured.quotaReserved, true);
+  assert.equal(captured.msgSeq, 1, '被动车道发号 seq=1');
+});
+
+await test('sendTextWithQuota：未登记的锚点（无 receivedAt）→ replyToId=undefined + quotaReserved=false', async () => {
+  clearQuotaCache();
+  // 该 msgId 从未在 msgid-cache 登记 ⇒ 查不到接收时刻 ⇒ 配额层拒绝重建窗口
+  clearMsgIdCache('c2c', 'implicit-u1');
+  const { createQQBotOutboundAdapter } = await import('../src/outbound-adapter.ts');
+  let captured: any = null;
+  const adapter = createQQBotOutboundAdapter({
+    sendText: async (params) => {
+      captured = params;
+      return { messageId: 'ok' };
+    },
+  });
+  await adapter.sendTextWithQuota({
+    to: 'qqbot:c2c:implicit-u1',
+    text: 'hi',
+    account: { accountId: 'adacc' } as any,
+    replyToId: 'UNKNOWN_MSG_ID',
+  });
+  assert.equal(captured.replyToId, undefined, '未知锚点必须降级主动（不得把 msg_id 外发）');
+  assert.equal(captured.quotaReserved, false, '未预留配额不得声称已预留');
+  assert.equal(captured.msgSeq, undefined, '主动车道不发 msg_seq');
+});
+
+await test('sendTextWithQuota：已登记但超出被动窗口的过期锚点 → replyToId=undefined（转主动）', async () => {
+  clearQuotaCache();
+  // 登记过但接收时刻早于窗口（60min）⇒ 诚实重建后已过期 ⇒ 拒绝
+  clearMsgIdCache('group', 'implicit-g1');
+  cacheMsgId('group', 'implicit-g1', 'STALE_MSG_ID', {
+    accountId: 'adacc',
+    receivedAt: Date.now() - 61 * 60_000,
+  });
+  const { createQQBotOutboundAdapter } = await import('../src/outbound-adapter.ts');
+  let captured: any = null;
+  const adapter = createQQBotOutboundAdapter({
+    sendText: async (params) => {
+      captured = params;
+      return { messageId: 'ok' };
+    },
+  });
+  await adapter.sendTextWithQuota({
+    to: 'qqbot:group:implicit-g1',
+    text: 'hi',
+    account: { accountId: 'adacc' } as any,
+    replyToId: 'STALE_MSG_ID',
+  });
+  assert.equal(captured.replyToId, undefined, '过期锚点必须降级主动');
+  assert.equal(captured.quotaReserved, false);
+});
+
+await test('cron 系统事件的 occurrence id 不外发（无 cache 条目 / 无 receivedAt → 配额闸门拒绝）', async () => {
+  clearQuotaCache();
+  // cron 会话 ctx 的 MessageSid = occurrenceId（非平台 msg_id）。若 agent 在
+  // cron 里调 message 工具发到同一 qqbot 目标，core 会把这个假 id 当隐式
+  // 锚点挂上——插件配额闸门必须挡住（绝不把 occurrence id 当 msg_id 下发）。
+  clearMsgIdCache('group', 'cron-g1');
+  const occurrenceId = 'cron-occurrence-2026-12-13T21:00:00Z';
+  const reservation = reservePassiveReplyQuota({
+    accountId: 'cronacc',
+    msgId: occurrenceId,
+    scope: 'group',
+    targetId: 'cron-g1',
+  });
+  assert.equal(reservation.canReply, false, '假 id 必须被配额闸门拒绝');
+  assert.equal(reservation.msgId, undefined, '不得把 occurrence id 当 msg_id');
+  assert.equal(reservation.msgSeq, undefined, '拒绝时不发 msg_seq');
+
+  // 端到端：走 sendTextWithQuota 也必须降级主动（不得外发假 id）
+  const { createQQBotOutboundAdapter } = await import('../src/outbound-adapter.ts');
+  let captured: any = null;
+  const adapter = createQQBotOutboundAdapter({
+    sendText: async (params) => {
+      captured = params;
+      return { messageId: 'ok' };
+    },
+  });
+  await adapter.sendTextWithQuota({
+    to: 'qqbot:group:cron-g1',
+    text: 'cron output',
+    account: { accountId: 'cronacc' } as any,
+    replyToId: occurrenceId,
+  });
+  assert.equal(captured.replyToId, undefined, 'cron 假 id 不得外发给平台');
+  assert.equal(captured.quotaReserved, false);
 });
 
 console.log('All passive anchor policy tests passed');

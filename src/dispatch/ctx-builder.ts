@@ -139,8 +139,16 @@ export function buildCtxPayload(params: CtxPayloadParams): any {
        * 回灌、非新指令」而拒绝响应（2026-09-22 事故）。
        *
        * QQ 被动回复锚点不依赖此字段：deliverCtx.replyToId 显式透传、
-       * 网关无显式锚点一律主动（池化选取已于 2026-11-03 移除），
-       * threading resolveReplyToMode='off' 阻断框架隐式回复线程。
+       * 网关无显式锚点一律主动（池化选取已于 2026-11-03 移除）。
+       *
+       * threading 的两条 mode 通道分工不同（见 src/channel.ts 的 JSDoc）：
+       * - `resolveReplyToMode()` 仍为 `'off'` ⇒ **主回复路径**不自动补隐式
+       *   线程锚点（主回复的锚点由 dispatch 侧显式挂载）；
+       * - `buildToolContext().replyToMode` 为 `'all'` ⇒ **message 工具路径**
+       *   的框架隐式锚点**不再被阻断**（room_event 的最终发言必须走 message
+       *   工具，此前该路径只能主动发送）。该隐式锚点由 core 依
+       *   currentMessageId（= 入站消息的真实 msg_id）产生，且仍受 core 目标
+       *   闸门与插件配额闸门约束——锚点不可用时降级主动。
        *
        * 防御守卫：即使上游异常传入当前消息 ID（自引用），也强制置空——
        * 「reply_to_id == message_id」这一假回灌签名在任何路径都不允许再现。
