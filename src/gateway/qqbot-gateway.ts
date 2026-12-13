@@ -99,6 +99,18 @@ export interface SendOptions {
    * （`body.keyboard`），平台拒收时由 `sendText` 降级为不带键盘重发。
    */
   keyboard?: InlineKeyboard;
+  /**
+   * 引用回复（`body.message_reference`）——与 `msg_id` **正交**：
+   * - `msg_id` 决定「这条算被动回复」（走被动窗口、不耗主动额度/频控）；
+   * - `message_reference` 只决定客户端是否渲染成「引用回复」UI。
+   *
+   * 真机探针（2026-12）：`msg_id` + `message_reference` 同挂 → HTTP 200 且
+   * 客户端渲染为引用回复。
+   *
+   * ⚠️ 只有**被动分支**（`opts.msgId` 存在）才带引用：引用目标恒等于
+   * 被动锚点（同一个 msg_id），锚点不可用时上游已降级主动、不会走到这里。
+   */
+  messageReference?: { message_id: string };
 }
 
 /**
@@ -293,6 +305,7 @@ export class QQBotGateway {
                 ? { markdown: { content: text } }
                 : { content: text }),
               ...(keyboard ? { keyboard } : {}),
+              ...(opts?.messageReference ? { messageReference: opts.messageReference } : {}),
               extra: { msg_seq: msgSeq },
             })
           : keyboard
@@ -332,7 +345,12 @@ export class QQBotGateway {
           log: this.log,
         });
         if (degradedReservation.canReply) {
-          const degraded = await this.sendTextWithoutKeyboard(resolved, text, degradedReservation.seq ?? msgSeq);
+          const degraded = await this.sendTextWithoutKeyboard(
+            resolved,
+            text,
+            degradedReservation.seq ?? msgSeq,
+            opts?.messageReference,
+          );
           if (degraded) {
             rollback(); // 首次尝试失败：回滚它的观测计数（降级重发这次保留）
             this.notifyTypingRefresh(target);
@@ -371,6 +389,7 @@ export class QQBotGateway {
     resolved: ReplyTarget,
     text: string,
     msgSeq?: number,
+    messageReference?: { message_id: string },
   ): Promise<MessageResponse | null> {
     try {
       return await withTimeout(
@@ -379,6 +398,7 @@ export class QQBotGateway {
           ...(this.account.markdownSupport
             ? { markdown: { content: text } }
             : { content: text }),
+          ...(messageReference ? { messageReference } : {}),
           extra: { msg_seq: msgSeq },
         }),
         this.textTimeout, 'sendText(no-keyboard)',

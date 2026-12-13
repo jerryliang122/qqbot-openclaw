@@ -251,6 +251,15 @@ export async function sendText(params: {
    * passiveOnly 读成「这条消息永远不会走主动通道」。
    */
   passiveOnly?: boolean;
+  /**
+   * 引用回复（`body.message_reference`）——与 `replyToId`（被动锚点）正交：
+   * 前者只影响客户端是否渲染「引用回复」UI，后者决定这条算不算被动回复。
+   *
+   * 只有 message 工具路径的隐式锚点携带（见 `src/outbound-adapter.ts` 的
+   * `resolveMessageReference`）。本函数**不**产生引用——插件自己的主回复
+   * 走这里（routed-delivery 模式的 `delivery.deliver`），不经过契约入口。
+   */
+  messageReference?: { message_id: string };
 }): Promise<SendResult> {
   const accountId = params.account.accountId;
   const resolved = resolveGatewayForSend(accountId);
@@ -284,6 +293,11 @@ export async function sendText(params: {
       // 原错误上抛，本层 catch 返回 error、调用方丢弃）
       passiveOnly: params.passiveOnly,
       ...(params.keyboard ? { keyboard: params.keyboard } : {}),
+      // 引用只在**被动锚点**成立时才有意义（引用目标 = 锚点本身）：
+      // 锚点不可用 ⇒ 降级主动 ⇒ 不带引用（不能引用一条不存在的消息）。
+      ...(reservation.msgId && params.messageReference
+        ? { messageReference: params.messageReference }
+        : {}),
     });
     return { messageId: result.id };
   } catch (err: unknown) {
