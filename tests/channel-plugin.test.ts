@@ -69,15 +69,18 @@ test('qqbotPlugin has outbound adapter', () => {
   assert.ok(qqbotPlugin.outbound, 'qqbotPlugin should have outbound adapter');
   assert.ok(typeof qqbotPlugin.outbound.sendTextWithQuota === 'function', 'outbound should have sendTextWithQuota');
   assert.ok(typeof qqbotPlugin.outbound.sendMediaWithQuota === 'function', 'outbound should have sendMediaWithQuota');
-  assert.ok(typeof qqbotPlugin.outbound.canSendTyping === 'function', 'outbound should have canSendTyping');
 });
 
 test('qqbotPlugin has agentPrompt adapter', () => {
   assert.ok(qqbotPlugin.agentPrompt, 'qqbotPlugin should have agentPrompt adapter');
 });
 
-test('qqbotPlugin has heartbeat adapter', () => {
-  assert.ok(qqbotPlugin.heartbeat, 'qqbotPlugin should have heartbeat adapter');
+test('qqbotPlugin does NOT declare heartbeat adapter（#199 死代码删除，见 CHANGELOG）', () => {
+  // openclaw 的 typing 生命周期只调 heartbeat.sendTypingGuarded，本插件从未
+  // 实现它 ⇒ 2026-12 阶段 1 刻意不声明 heartbeat 适配器（dist 侧
+  // createLifecycleTypingManager/startSubagentTyping 都是
+  // heartbeat?.sendTypingGuarded，undefined 即整体跳过）。
+  assert.ok(!qqbotPlugin.heartbeat, 'heartbeat adapter must stay undeclared');
 });
 
 test('qqbotPlugin has threading adapter', () => {
