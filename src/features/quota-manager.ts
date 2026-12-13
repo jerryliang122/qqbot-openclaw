@@ -402,9 +402,14 @@ export function invalidateMsgIdQuota(params: {
   const cached = quotaCache.get(key);
   if (!cached) return;
   cached.dead = true;
-  // 观测计数只升不降：判死前的真实消耗次数（可能已超文档上限）是
-  // 「平台是否执行次数上限」的定位证据，不得回截抹掉（评审 #86-F2）
-  cached.count = Math.max(cached.count, QUOTA_LIMITS[anchorScope].count);
+  // 观测计数**不动**：判死前的真实消耗次数（可能超限、也可能远低于文档
+  // 上限）是「平台是否执行次数上限」的定位证据——既不回截也不上抬。
+  // 旧实现 `Math.max(count, 文档上限)`（评审 #86-F2「只升不降」）在
+  // count < 上限时把 2 抬成 4/5，恰好伪造出「已耗尽」的证据，违背 F2
+  // 「保住真实消耗证据」的本意；PR-3 阶段 3 改为原样保留。
+  // 防回滚复活由 dead 标志承担：消耗/探测两侧先查 dead、rollback 拒绝
+  // 死条目（见 checkAndConsumePassiveReplyQuota / checkPassiveReplyQuota
+  // / rollback）——count 数值对行为零影响，只进 getQuotaStats 观测统计。
   quotaCache.set(key, cached);
 }
 

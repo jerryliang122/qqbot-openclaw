@@ -141,6 +141,23 @@ await test('invalidate 不回截观测计数（评审 #86-F2）', () => {
   assert.equal(entry!.dead, true);
 });
 
+await test('invalidate 不伪造观测计数：count 低于文档上限不得上抬（PR-3 阶段 3）', () => {
+  clearQuotaCache();
+  const accountId = 'test-account-inv-low';
+  const msgId = 'test-msg-inv-low';
+  registerMsgIdWindow({ accountId, msgId, scope: 'group', receivedAt: Date.now() });
+  // 只消耗 1 次（< 文档上限 5）后判死（如锚点过期 40034036）
+  checkAndConsumePassiveReplyQuota({ accountId, msgId, scope: 'group' });
+  invalidateMsgIdQuota({ accountId, msgId, scope: 'group' });
+  const entry = __test_getQuotaCache().get(`${accountId}:group:${msgId}`);
+  assert.ok(entry);
+  assert.equal(entry!.count, 1, '判死不得把 count 抬到文档上限——上抬=伪造「已耗尽」证据');
+  assert.equal(entry!.dead, true);
+  // 死标记照旧阻断消耗与探测（count 数值不参与判定）
+  assert.equal(checkAndConsumePassiveReplyQuota({ accountId, msgId, scope: 'group' }).canReply, false);
+  assert.equal(checkPassiveReplyQuota({ accountId, msgId, scope: 'group' }), false);
+});
+
 await test('rollback（闭包）：只回滚观测计数（无阻断语义）', async () => {
   clearQuotaCache();
   const accountId = 'test-account-rollback';
