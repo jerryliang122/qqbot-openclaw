@@ -12,16 +12,23 @@
  * 另：SDK 1.0.5 起新增 `disconnected` 事件，插件据此把 status 的 `connected`
  * 置回 false（长断线期间不再对外谎报「已连接」）。
  *
+ * 覆盖到**真实 lifecycle 接线**：驱动 `startAccountWithCredentialRecovery`，
+ * 验证 SDK 触发 `disconnected` 后对外 status 的 `connected` 确实变 false——
+ * lifecycle 里 `onDisconnected → setStatus` 那条接线被删/改 no-op 时本文件必红。
+ *
  * 运行方式: npx tsx tests/sdk-1.1.0-reconnect-status.test.ts
  */
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GatewayError, GatewayErrorCode } from '@tencent-connect/qqbot-nodejs';
 import { MAX_RECONNECT_ATTEMPTS } from '@tencent-connect/qqbot-nodejs/protocol';
 import { QQBotGateway } from '../src/gateway/qqbot-gateway.js';
-import { disconnectedStatusPatch } from '../src/gateway/lifecycle.js';
+import { disconnectedStatusPatch, startAccountWithCredentialRecovery } from '../src/gateway/lifecycle.js';
+import { getGateway, unregisterGateway } from '../src/outbound/outbound-service.js';
+import { setQQBotRuntime } from '../src/runtime.js';
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -177,6 +184,80 @@ await test('启动失败：走既有 onError 口径（status.lastError 有值）
     errors.some((m) => m.includes('Gateway start failed')),
     `应记一条 error 日志（实际：${JSON.stringify(errors)}）`,
   );
+});
+
+group('lifecycle 接线（真实入口）');
+
+await test('真实 lifecycle：SDK 触发 disconnected → 对外 status.connected 变 false', async () => {
+  // 隔离 HOME：插件的 session/媒体目录挂在 ~/.openclaw/qqbot 下，别落进真实用户目录
+  const tmpHome = mkdtempSync(join(tmpdir(), 'qqbot-sdk110-'));
+  const prevHome = process.env.HOME;
+  const prevBase = process.env.QQBOT_BASE_URL;
+  const prevTokenBase = process.env.QQBOT_TOKEN_BASE_URL;
+  process.env.HOME = tmpHome;
+  // 令牌/网关地址指向本地不可达端口 ⇒ 启动快速失败（预期），全程不触外网
+  process.env.QQBOT_BASE_URL = 'http://127.0.0.1:1';
+  process.env.QQBOT_TOKEN_BASE_URL = 'http://127.0.0.1:1';
+
+  const accountId = 'sdk110-lifecycle';
+  // 前置状态：已连接（ready/resumed 之后的形态）
+  const status: Record<string, unknown> = {
+    running: true,
+    connected: true,
+    lastConnectedAt: 1_700_000_000_000,
+  };
+  const controller = new AbortController();
+  const ctx: any = {
+    account: {
+      accountId,
+      appId: '102400000',
+      clientSecret: 'fake-secret',
+      secretSource: 'config',
+      markdownSupport: false,
+      enabled: true,
+      config: { transport: 'websocket' },
+    },
+    abortSignal: controller.signal,
+    cfg: {},
+    log: { info: () => {}, warn: () => {}, error: () => {}, debug: () => {} },
+    getStatus: () => ({ ...status }),
+    setStatus: (s: Record<string, unknown>) => { Object.assign(status, s); },
+  };
+
+  setQQBotRuntime({ version: '2026.11.12' } as any);
+
+  let startPromise: Promise<unknown> | undefined;
+  try {
+    // 不 await：启动必然失败（令牌拉不到），但 `disconnected` 监听器在此之前已挂上
+    startPromise = startAccountWithCredentialRecovery(ctx).catch((e) => e);
+    const gw = getGateway(accountId);
+    assert.ok(gw, 'lifecycle 应已注册 gateway');
+    assert.equal(status.connected, true, '前置：status 应处于「已连接」');
+
+    // 用 SDK 自己的事件分发路径触发 disconnected（TS `private` 只在编译期生效）
+    await (gw.bot as any).emit('disconnected', {
+      code: 4009,
+      reason: 'server requested reconnect',
+      willReconnect: true,
+    });
+
+    assert.equal(
+      status.connected,
+      false,
+      'SDK 触发 disconnected 后，插件对外 status.connected 必须变 false'
+      + '（lifecycle 的 onDisconnected → setStatus 接线被删/改 no-op 时本例必须变红）。',
+    );
+  } finally {
+    controller.abort();
+    await startPromise?.catch(() => undefined);
+    unregisterGateway(accountId);
+    if (prevHome === undefined) delete process.env.HOME; else process.env.HOME = prevHome;
+    if (prevBase === undefined) delete process.env.QQBOT_BASE_URL; else process.env.QQBOT_BASE_URL = prevBase;
+    if (prevTokenBase === undefined) delete process.env.QQBOT_TOKEN_BASE_URL; else process.env.QQBOT_TOKEN_BASE_URL = prevTokenBase;
+    // 临时 HOME 的清理放到进程退出时：ref-index store 的初始化是异步的，
+    // 在这里立刻删目录会让它的落盘报 ENOENT（噪声，且与断言无关）。
+    process.on('exit', () => rmSync(tmpHome, { recursive: true, force: true }));
+  }
 });
 
 console.log(`\n${'='.repeat(50)}`);
