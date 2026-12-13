@@ -12,6 +12,8 @@
 
 ### 变更
 
+- **删除只写不读的群忙闲模块 `src/features/group-session-busy.ts`（兑现 issue #178 的追记项，PR-3 阶段 3）**：PR-B 删内存合批路径（#153）后本模块只剩写侧——`markGroupTurnStarted` / `markGroupTurnFinished` 仍被 `dispatchToOpenClaw` 无条件调用，读侧 `isGroupBusy` / `onGroupIdle` 零生产调用方（唯一消费者 `group-merge.ts` 已随 #153 删除）。删除前提（#178 追记列明）已核实成立：现行群忙闲/合批判据是 **durable lane 的时间窗合批**（`ingress-batcher.ts` 的 `resolveGroupMergeWindowMs`），不消费任何进程内 busy 信号。连带清理：dispatch.ts 两个调用点与 `groupTurnOpenid` 局部变量、`tests/source-invariants.test.ts` 的「dispatch 入口 → markGroupTurnStarted 零 await」不变量（其守护对象「busy 标记同步于派发」随读侧消亡而失去意义；evidence promise「只启动不 await」的纪律仍由代码注释承载）、`tests/shared-module-state.test.ts` 两行键登记、`tests/inbound-group-state-shared.test.ts` 的群忙闲跨实例用例与相关断言、`tests/dispatch-lifecycle.test.ts` 的 busy 窗口断言（evidence 挂起 ⇒ buildContext 不先行的断言保留）。**零行为变更**：读侧本就无人调用。issue #178 的主诉求（dispatch.ts 拆分）仍按原 issue 口径「本期不处理」。
+
 - **抬 SDK 地板：openclaw `2026.11.12` → `2026.12.10`**。`peerDependencies.openclaw` → `>=2026.12.10`，`devDependencies.openclaw` → 精确钉版 `2026.12.10`（**两者恒等**——钉版必须恒等于 peer 承诺的最低版本，两者脱钩就测不出「误用旧版没有的 API」，虚假承诺只在用户运行时炸；仓库既有守卫 `tests/repo-conventions.test.ts` 的「devDependency openclaw 钉版 === peer 最低版本」与 `tests/sdk-surface.test.ts` 的「钉版一致性」共同锁住这条不变式）。
   - ⚠️ **运行要求变更（Breaking）**：装本版插件**必须先把 openclaw 升到 `>=2026.12.10`**。peer 是硬性下限，低于它的 openclaw 装不上（或装上后行为未定义）。配置格式零变更，`channels.qqbot` 配置无需改动。
   - **为什么 peer 下限跟着抬**（而不是保留 `>=2026.11.12`）：钉版 = 验证**最旧受支持 API 面**，typecheck 只对 12.10 跑 ⇒ 保留 11.12 就是对外承诺一个**没有被验证过**的 API 面（虚假承诺只在用户运行时炸，v7.0.0 的原话）。

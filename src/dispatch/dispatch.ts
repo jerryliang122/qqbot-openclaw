@@ -53,7 +53,6 @@ import {
 } from '../features/question-card.js';
 import { sendSequentialQuestionCard } from '../features/question-flow.js';
 import { resolveGroupConfigFromAccount, resolveMentionPatterns, resolveProgressCardConfig } from '../config.js';
-import { markGroupTurnFinished, markGroupTurnStarted } from '../features/group-session-busy.js';
 import { detectEventMention, matchesNamePattern } from '../utils/mention.js';
 import {
   classifyInboundEventKind,
@@ -455,7 +454,10 @@ export async function dispatchToOpenClaw(
     return;
   }
 
-  const groupTurnOpenid = envelope.chatScope === 'group' ? envelope.groupId : undefined;
+  // 注：原「群 turn 在途标记」（group-session-busy 的
+  // markGroupTurnStarted/Finished，以 groupTurnOpenid 为键）已按 issue #178
+  // 整体删除——读侧 isGroupBusy/onGroupIdle 随内存合批（#153）消亡，现行
+  // 合批走 ingress-batcher 的时间窗，不需要进程内 busy 信号。
 
   const assembled: AssembledBody =
     ((ctx.state as Record<string, unknown>).assembledBody as AssembledBody | undefined) ??
@@ -618,10 +620,9 @@ export async function dispatchToOpenClaw(
     ? (stashedParticipants as unknown[]).filter((s): s is string => typeof s === 'string' && s.length > 0)
     : [];
 
-  // ⚠️ 这里只**启动** resolve（不 await）：dispatch 入口到 markGroupTurnStarted
-  // 之间必须保持零 await（见下方标记处的不变量注释，评审 #4）；结果在 try 块
-  // 内、buildCtxPayload 之前 await。每 turn 新鲜 resolve（单次移交约束），
-  // 失败/超时/不可用一律降级为不传——绝不阻断入站派发。
+  // ⚠️ 这里只**启动** resolve（不 await）：结果在 try 块内、buildCtxPayload
+  // 之前 await——evidence 不阻塞入站派发（失败/超时/不可用一律降级为不传）。
+  // 每 turn 新鲜 resolve（单次移交约束）。
   const evidencePromise = resolveIngressEvidence({
     adapters,
     route,
@@ -1401,30 +1402,9 @@ export async function dispatchToOpenClaw(
   let dispatchError: unknown;
   const hadDispatchError = () => dispatchError !== undefined;
 
-  // ── 群 turn 在途标记（"正在工作"信号，2026-10-23）──
-  // 框架没有向通道插件暴露"某会话是否正在工作"的查询 API，但插件自己知道：
-  // 下面的 `await adapters.inboundRun!(...)` 在**该 turn 被采纳并跑完**时
-  // resolve。该信号在群合批仍走插件侧的年代供内存合批路径判定"该攒批还是
-  // 直发"并在归零时触发冲刷——内存合批已按 #153 删除，本模块现为
-  // **只写不读**（调用点贴着 custody「dispatch 入口 → markGroupTurnStarted
-  // 零 await」红线，清理见 issue #178）。
-  // ⚠️ 被框架**排队**（defer）的 turn 会在仅入队时就 resolve ⇒ busy 提前
-  //    归零（口径失真，详见 features/group-session-busy.ts 头注释）。
-  //
-  // **标记点必须紧贴 try/finally**（评审修复）：早前放在函数入口，与
-  // 归零点之间隔着数百行同步代码——其中任一处同步抛错都会让异常直接
-  // 传播出本函数、finally 根本不执行 ⇒ 该群 busy 永久为 1（内存合批
-  // 年代会借此兜底放出批次；路径已删，历史见 #153）。挪到 try 前无行为
-  // 差异：此处到 try 之间全是同步代码（无顶层 await），单线程下不会有
-  // 别的入站消息在此窗口被处理。
-  // ⚠️ 「dispatch 入口 → 本标记之间零 await」是不变量（评审 #4）：上游的
-  // channelIngress evidence resolve 只启动 promise、不在此窗口 await（结果
-  // 在 try 内取用）；新增逻辑若需 await，必须放到 markGroupTurnStarted 之后。
-  if (groupTurnOpenid) markGroupTurnStarted(account.accountId, groupTurnOpenid);
-
   try {
-    // channelIngress evidence 结果在此取用（busy 已标记，见上不变量）。
-    // ctxPayload 也在 try 内构建——构建抛错时 finally 的 busy 归零仍配对执行。
+    // channelIngress evidence 结果在此取用（入口只启动 promise，见上不变量）。
+    // ctxPayload 也在 try 内构建。
     const channelIngress = await evidencePromise;
     const ctxPayload = buildCtxPayload({
       assembled,
@@ -1573,9 +1553,6 @@ export async function dispatchToOpenClaw(
   } catch (err) {
     dispatchError = err;
     dlog?.error(`dispatch failed: ${err instanceof Error ? err.message : String(err)}`);
-  } finally {
-    // 群 turn 在途计数归零 → 触发合批冲刷（攒批的消息一次性发出）
-    if (groupTurnOpenid) markGroupTurnFinished(account.accountId, groupTurnOpenid);
   }
 
   dlog?.debug(`dispatch completed sessionKey=${route.sessionKey}`);
