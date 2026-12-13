@@ -13,6 +13,7 @@ import {
   type InteractionEvent,
   type MessageResponse,
   type StreamSession,
+  type GatewayDisconnect,
 } from '@tencent-connect/qqbot-nodejs';
 import os from 'node:os';
 import type { PluginRuntime } from 'openclaw/plugin-sdk';
@@ -39,6 +40,13 @@ import { installWebhookDispatchTracking, makeTrackedListener } from '../features
 export interface GatewayCallbacks {
   onReady?: () => void;
   onError?: (error: Error) => void;
+  /**
+   * 传输层断开（SDK `disconnected` 事件）。
+   *
+   * `willReconnect` 为 true 表示 SDK 会自动重连（退避中），false 表示不再恢复
+   * （重连预算耗尽 / 不可重试关闭）——此时 `bot.start()` 随之 reject。
+   */
+  onDisconnected?: (event: GatewayDisconnect) => void;
 }
 
 /**
@@ -101,6 +109,16 @@ export interface SendOptions {
 const TEXT_TIMEOUT_MS = 30_000;
 const MEDIA_TIMEOUT_MS = 300_000;
 
+/**
+ * WebSocket 重连预算（连续重连次数上限）。
+ *
+ * SDK 1.1.0 起 `MAX_RECONNECT_ATTEMPTS` 默认值为 `Infinity`（1.0.4 是 100）：
+ * 无限重连会让「重连耗尽 → `bot.start()` reject → 框架感知失败并重启」这条
+ * 兜底路径失效（退避末档 60s 无尽循环，账号永远不会失败退出）。
+ * 显式钉回 100 = 1.0.4 的默认值，恢复升级前语义，不引入新的调参口径。
+ */
+const RECONNECT_MAX_ATTEMPTS = 100;
+
 function resolveMs(envKey: string, defaultMs: number): number {
   const env = process.env[envKey];
   if (env) {
@@ -155,6 +173,8 @@ export class QQBotGateway {
       }),
       tokenPrefetch: 'sync',
       logger: this.log,
+      // SDK 1.1.0 默认无限重连 → 显式给回有限预算（见 RECONNECT_MAX_ATTEMPTS）
+      reconnect: { maxAttempts: RECONNECT_MAX_ATTEMPTS },
     });
 
     // 包装 sendText/sendMedia，回复后自动写入 ref-index store
@@ -185,6 +205,18 @@ export class QQBotGateway {
     this.bot.on('error', (err: Error) => {
       this.log.error(`Gateway error: ${err.message}`);
       callbacks?.onError?.(err);
+    });
+
+    // 传输层断开：断线瞬间 status 里的 `connected` 还是旧值 true，长断线期间
+    // 对外谎报「已连接」。这里把 status 置回未连接（`ready`/`resumed` 会再置 true），
+    // 不另起一套状态位。`willReconnect=false` 表示 SDK 不再恢复（重连预算耗尽 /
+    // 不可重试关闭），此时 `bot.start()` 随之 reject，由下面的 catch 统一上报。
+    this.bot.on('disconnected', (event: GatewayDisconnect) => {
+      this.log.info(
+        `Gateway disconnected: code=${event.code} reason=${event.reason}`
+        + ` willReconnect=${event.willReconnect}`,
+      );
+      callbacks?.onDisconnected?.(event);
     });
 
     const gatewayLog = this.log.child('gateway');
@@ -219,7 +251,19 @@ export class QQBotGateway {
       this.log.info(`[rawEvent] t=${evt?.eventType ?? '?'} payload=${preview}`);
     });
 
-    await this.bot.start(signal);
+    // SDK 1.1.0：启动失败以 GatewayError reject（重连预算耗尽
+    // GATEWAY_RETRY_EXHAUSTED / 不可重试关闭 GATEWAY_FATAL_CLOSE / 令牌获取失败）。
+    // 记日志 + 走既有 onError 口径（写 status.lastError），然后**继续抛出**：
+    // 框架的通道启动任务靠这个 rejection 判定「启动失败」并进入重启监督，
+    // 吞掉只会得到无信息量的「channel exited without an error」。
+    try {
+      await this.bot.start(signal);
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      this.log.error(`Gateway start failed: ${error.message}`);
+      callbacks?.onError?.(error);
+      throw error;
+    }
   }
 
   async stop(): Promise<void> {

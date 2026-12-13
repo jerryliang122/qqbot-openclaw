@@ -42,6 +42,14 @@
   - **行为影响**：**零行为变更**——本条是**清理 + 归一化口径归官方**，**不是**修复一个已发生的错配 bug。钉版 `2026.11.12` 实测（用 core 真实 `buildChannelInboundEventContext` 端到端复刻改动前的输入）：core 会**用 facts 重投影遗留字段并覆盖插件 `extra` 里的旧值**（`MediaPaths` 从 `["/tmp/img.png"]` 变成 facts 对齐的 `["", "/tmp/img.png"]`），随后 `finalizeInboundContext` 再 `stripLegacyMediaContextFields` 剥离 ⇒ 插件手写的遗留数组**从未参与按下标合并**，`ctx.media` 始终正确（语音事实不会拿到图片的 `path`）。`media` facts 的**内容**不变（同一批附件仍是同一组事实，只是归一化交给官方口径）。**不影响**正文装配（`- Images:` / `- Voice:` 元数据行读的是 `imageUrls` / `transcripts`，未动）、不影响出站媒体发送。**无需改配置。**
   - **守卫**：`tests/ctx-media-facts.test.ts` 改写为断言官方归一化后的形状（逐字段断言，不再整对象 `deepEqual`），并新增一条**反向锁**——`ctxPayload` 与 `extra` 都不应再出现六个遗留字段（任何回潮必红）；反向锁的 mock **刻意携带已被删除的三个旧平行数组**，否则「条件投影」形态的回潮（基线原代码）条件恒为 falsy、投影分支不进、用例会误报通过（已实测：补齐后注入基线代码，该用例如期变红）。
 
+- **QQ 官方 SDK 1.0.4 → 1.1.0（无 breaking change），并修掉升级带来的两个回归**：
+  - **依赖**：`@tencent-connect/qqbot-nodejs` 提到 `^1.1.0`（lockfile 同步）。1.1.0 未封装任何平台新能力，发送面不变，插件全部 30 个 SDK 子路径照常可用；**唯一影响运行时语义的行为变化是关闭码 `4009` 的处理**：1.0.4 清 session（退化成 IDENTIFY 新会话，丢离线消息），1.1.0 保留 session 走 RESUME（按 `seq > lastSeq` 补发离线消息）。补发事件体与首发完全一致（`messageId` 取自 `d.id`、`msgIdx` 相同），插件 `src/middleware/inbound-guard.ts` 的去重 key（`accountId:kind:messageId:msgIdx`，TTL 30 分钟、存 `globalThis` 进程级、跨 gateway 重建保留）挡住重复处理——**无需改代码**。
+  - **回归一（重连次数上限）**：1.1.0 的 `MAX_RECONNECT_ATTEMPTS` 默认值从 100 变成 `Infinity`。插件没有自己的重连循环（`gw.start()` 全程挂在 `bot.start()` 上），无限重连会让「重连耗尽 → `start()` reject → 框架感知失败并重启」这条兜底失效（退避末档 60s 无尽循环）。修法：构造 `QQBot` 时显式传 `reconnect: { maxAttempts: 100 }`——100 = 1.0.4 的默认值，恢复升级前语义，不引入新的调参口径。
+  - **回归二（`disconnected` 事件）**：SDK 1.0.5 起新增 `disconnected` 事件，插件此前没监听，长断线期间 status 里的 `connected` 一直是旧值 `true`（对外谎报「已连接」）。修法：网关接住该事件并回调上层，lifecycle 按**现有 status 口径**（不新增状态位）把 `connected` 置回 `false`——`ready`/`resumed` 会再置 `true`，`running` / `lastConnectedAt` 不动。终态失败（`willReconnect=false`）的 `lastError` 仍由启动失败路径统一写，不重复维护。
+  - **启动失败处理**：1.1.0 的 `bot.start()` 在启动失败（重连预算耗尽 `GATEWAY_RETRY_EXHAUSTED` / 不可重试关闭 `GATEWAY_FATAL_CLOSE` / 令牌获取失败）时以 `GatewayError` reject。插件此前没有 try/catch；现在记 error 日志 + 走既有 `onError` 口径（写 `status.lastError`）后**继续向上抛**——框架的通道启动任务靠这个 rejection 判定「启动失败」并进入重启监督（吞掉只会得到无信息量的「channel exited without an error」）。
+  - **Node 版本口径**：SDK 1.1.0 的 `engines.node` 抬到 `>=20`，插件 `tsup.config.ts` 仍是 `target: 'node18'`。**不改**：① 唯一宿主 openclaw 自身要求 `node >=24.16.0 <25 || >=26.1.0`（CI 也是 Node 24），SDK 的 `>=20` 下限在实际运行时早已满足；② esbuild 的 `target` 只约束**产物语法**降级，不决定运行时 API 可用性，保留 `node18` 不会让 SDK 的新语法/API 失效；③ 改 `target` 属构建口径变更（影响已发布产物的语法基线与根 AGENTS.md 的「tsup 产物目标 node18」），不在本次升级范围内。升级后 `npm run build` 实测通过（产物语法基线未变）。
+  - **守卫**：`tests/sdk-1.1.0-reconnect-status.test.ts`（6 例：SDK 默认已是无穷、插件显式钉 100、`disconnected` 事件接线、status 补丁只翻 `connected`、启动失败原样抛出、`onError` 与日志口径）。
+
 ---
 
 ## [8.0.0] - 2026-12-08

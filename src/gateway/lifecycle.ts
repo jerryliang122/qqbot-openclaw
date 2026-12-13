@@ -89,9 +89,27 @@ export async function startAccountWithCredentialRecovery(ctx: StartAccountContex
         log?.error(`[qqbot:${account.accountId}] Gateway error: ${error.message}`);
         ctx.setStatus({ ...ctx.getStatus(), lastError: error.message });
       },
+      // 断线即置未连接（`ready`/`resumed` 会再置 true）——复用现有 status 口径，
+      // 不新增状态位。`willReconnect=false` 的终态失败由 start() 的 reject 路径
+      // 写 lastError，这里不重复维护。
+      onDisconnected: () => {
+        ctx.setStatus(disconnectedStatusPatch(ctx.getStatus()));
+      },
     },
     abortSignal,
   );
+}
+
+/**
+ * 断线时的 status 补丁（导出供回归测试驱动真实接线）。
+ *
+ * 断线即置 `connected: false`——`ready`/`resumed` 会再置 true。复用现有 status
+ * 口径，不新增状态位；`running` 不动（账号进程仍在，重连由 SDK 负责）。
+ */
+export function disconnectedStatusPatch(
+  current: Record<string, unknown>,
+): Record<string, unknown> {
+  return { ...current, connected: false };
 }
 
 /**
