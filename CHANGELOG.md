@@ -8,7 +8,7 @@
 
 ---
 
-## [Unreleased]
+## [9.0.0] - 2026-12-14
 
 ### 变更
 
@@ -113,7 +113,7 @@
   - **顺带修掉一个真实断点**：`src/outbound/media-send.ts` 的媒体路径此前调 `checkAndConsumePassiveReplyQuota` 时**漏传 `receivedAt`** ⇒ 媒体发送在条目被淘汰后会重建出超窗窗口 ⇒ 平台拒绝。现在走统一入口，`receivedAt` 自动补齐。
   - **影响面**：任何「配额条目缺失且拿不到接收时刻」的被动发送会**降级为主动**（此前是「按 now+TTL 假装还在窗口内」→ 平台拒绝）。用户可见差异：这类消息**能发出去**（主动），而不是硬失败。
 
-：core 的出站目标解析（`dist/targets-resolve-shared-*.mjs`）在通道插件**没有**实现 `resolveTarget` 时走兜底分支——`to` 非空即放行，通道的 `allowFrom` / `groupAllowFrom` **完全不参与出站判定**（入站闸门 `src/middleware/access-control.ts` 只管入站）。12.10 起 core 自带 cron（定时任务），cron 的 `delivery.to` 直接走这条出站通路 ⇒ 任何能建 job 的一方（含被提示注入的 agent 自己，`grant.automations`）都能建一个 `delivery.channel=qqbot` + `delivery.to=<任意 openid 或群>` 的 job 把消息投出去，入站闸门形同虚设。
+- **实现 `outbound.resolveTarget`，堵住 cron 定时任务投递绕过准入白名单的口子**：core 的出站目标解析（`dist/targets-resolve-shared-*.mjs`）在通道插件**没有**实现 `resolveTarget` 时走兜底分支——`to` 非空即放行，通道的 `allowFrom` / `groupAllowFrom` **完全不参与出站判定**（入站闸门 `src/middleware/access-control.ts` 只管入站）。12.10 起 core 自带 cron（定时任务），cron 的 `delivery.to` 直接走这条出站通路 ⇒ 任何能建 job 的一方（含被提示注入的 agent 自己，`grant.automations`）都能建一个 `delivery.channel=qqbot` + `delivery.to=<任意 openid 或群>` 的 job 把消息投出去，入站闸门形同虚设。
   - **实现**：`src/outbound/resolve-target.ts` 新增 `resolveQQBotOutboundTarget`，在 `src/outbound-adapter.ts` 的 outbound 对象上声明 `resolveTarget`（core 见到该钩子就不再走兜底分支）。**同步**返回 `{ok:true,to}` / `{ok:false,error}`——钉版 2026.12.10 的真实契约是**同步**钩子（不是 Promise）。
   - **口径与入站闸门同源**（`src/middleware/access-control.ts` 的 fail-open 口径逐字对齐，否则会误杀正常会话继承的投递）：**scope 分流**（c2c 查 `allowFrom`、群查 `groupAllowFrom`——core 只把 **DM 名单**交给插件，群名单必须插件自己从账号配置读）；**空名单 / 归一化后含 `*` ⇒ 放行**（空名单按**原始**长度判、纯空白条目不算空名单；通配按**归一化**名单判，`qqbot:*` 同样算通配）；`open` 放行、`disabled` 拒绝，其余（allowlist / pairing）走名单判定；归一化走 `utils/allow-from.ts`（与 core `formatAllowFrom` 钩子同向折叠）。
   - **mode 三态**：`explicit`（显式目标，最严）与 `implicit`（会话继承）一律走同一套名单判定（名单外一律拒绝）；`heartbeat` 额外认 core 显式给出的许可收件人（core 在心跳路径传 `allowFrom:[ownerId]`，只对 c2c 生效）与**非 id-like 的保留字面量**（core 只在非 heartbeat 模式下拒保留字面量）——避免误杀 core 的隐式 owner 心跳投递。
@@ -154,6 +154,12 @@
   - **启动失败处理**：1.1.0 的 `bot.start()` 在启动失败（重连预算耗尽 `GATEWAY_RETRY_EXHAUSTED` / 不可重试关闭 `GATEWAY_FATAL_CLOSE` / 令牌获取失败）时以 `GatewayError` reject。插件此前没有 try/catch；现在记 error 日志 + 走既有 `onError` 口径（写 `status.lastError`）后**继续向上抛**——框架的通道启动任务靠这个 rejection 判定「启动失败」并进入重启监督（吞掉只会得到无信息量的「channel exited without an error」）。
   - **Node 版本口径**：SDK 1.1.0 的 `engines.node` 抬到 `>=20`，插件 `tsup.config.ts` 仍是 `target: 'node18'`。**不改**：① 唯一宿主 openclaw 自身要求 `node >=24.16.0 <25 || >=26.1.0`（CI 也是 Node 24），SDK 的 `>=20` 下限在实际运行时早已满足；② esbuild 的 `target` 只约束**产物语法**降级，不决定运行时 API 可用性，保留 `node18` 不会让 SDK 的新语法/API 失效；③ 改 `target` 属构建口径变更（影响已发布产物的语法基线与根 AGENTS.md 的「tsup 产物目标 node18」），不在本次升级范围内。升级后 `npm run build` 实测通过（产物语法基线未变）。
   - **守卫**：`tests/sdk-1.1.0-reconnect-status.test.ts`（6 例：SDK 默认已是无穷、插件显式钉 100、`disconnected` 事件接线、status 补丁只翻 `connected`、启动失败原样抛出、`onError` 与日志口径）。
+
+- **媒体 source 的远程 URL 判定统一到 `isRemoteHttpUrl`，堵住「是否走 SSRF 校验」被绕过的口子——v3.1.3 记的「暂不加固」结论已作废，现已加固**。v3.1.3 的「已知限制」里写过「媒体 source 的 SSRF 防护实测可被绕过——本次决定暂不加固」，当时的判断是「这是『假防护』而非『无防护』」，并把触发器（出现「先下载再上传」的媒体路径 / source 可信度假设改为「不可信」/ 出现提示注入可触达外部内容的部署形态）与届时做法（`new URL()` 解析式判定 + 校验与消费共用同一份解析结果）记入了 `AGENTS.md`。**该结论现已作废**：修复已经落地，防护已加固，本插件不再处于「假防护」状态。落地提交 `364a365`（提交标题是守卫测试，修复写在 commit body 里）。
+  - **问题（原先可绕过）**：远程 URL 的判定原先是**前缀匹配**（`source.startsWith('http://') || source.startsWith('https://')`）⇒ `HTTPS://x`（大写 scheme）、`http:/x`（单斜杠）、` http://x`（前导空白）、`http:\\x`（反斜杠）这些形态**不被识别为远程** ⇒ 不进 `validateRemoteUrl` 的 SSRF 校验；而平台侧的 URL 解析器会把它们**归一化成同一个 `http://` 绝对 URL** ⇒ **「是否走 SSRF 校验」这一层被绕过**，内网地址拦截可被原样绕过（这正是 v3.1.3 记录的那条实测结论）。
+  - **实现**：判定统一到 `src/utils/ssrf-guard.ts` 新增的 `isRemoteHttpUrl`——用 WHATWG `URL` 解析（先 `trim()`，再用 scheme 正则快速排除无 scheme 的本地路径 / 纯 base64 / 空串），只看 `new URL(trimmed).protocol` 是否落在 `http:` / `https:` 白名单内 ⇒ **「是否远程」从此只有一个事实源**，判定与校验、消费共用同一份解析结果。原先散落的前缀判定全部改走它：`src/outbound/media-send.ts`（媒体路径 + 语音源，命中远程分支后先 `trim()` 再 `validateRemoteUrl`）、`src/outbound/outbound-service.ts`、`src/outbound/local-file-router.ts`、`src/gateway/qqbot-gateway.ts`。本地文件读取面（`file://` / 绝对路径 / `~` / `./` / `C:\` 走 realpath + 根目录白名单）**不受影响**。
+  - **顺带**：`ssrf-guard` 的 DNS 解析失败告警改用 `createPluginLogger`（原先是 `console.warn`，绕过插件日志的前缀与脱敏口径）；其后两次收尾（`9fc297c` 惰性创建 logger、`8fbb70b` 改为无状态按次创建）**无用户可见行为**——模块顶层实例化 logger 会让「导入 ssrf-guard」变成有副作用的运行时调用。
+  - **守卫**：`tests/ssrf-remote-detection.test.ts`（远程 URL 判定面 + SSRF 校验面 + 源码级前缀判定 lint）。
 
 ---
 
