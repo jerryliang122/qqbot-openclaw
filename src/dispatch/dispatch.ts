@@ -795,6 +795,22 @@ export async function dispatchToOpenClaw(
     info: DeliverInfo | undefined,
     delivery: SyncDeliveryScope,
   ): Promise<void> => {
+    /**
+     * 「ask_user 题卡发送失败 ⇒ 纯文本兜底需要真的发出去」标志（issue #208 残余面）。
+     *
+     * ask_user 的问题卡走框架的 **block reply**（队列 key 'block' ⇒ deliver 的
+     * `info.kind === 'block'`），而流式早退块里承接文本的分支**只认 'final'**
+     * ⇒ `kind='block'` 的兜底正文没有任何承接路径，被早退整体越过 ⇒ 用户
+     * 看不到问题（卡没发出、兜底也没发出）。
+     *
+     * 标志语义：
+     * - **函数内局部**（每次 deliver 调用新建）⇒ 天然无跨调用泄漏；
+     * - **只在题卡发送失败时置位** ⇒ 题卡成功的路径早退行为一字不变
+     *   （守卫不能被永久旁路）；
+     * - 置位后流式早退**放行**到默认路径 ⇒ 兜底正文经 `deliverReply` 发出
+     *   （保留分块 / 防抖 / 媒体失败提示，不另开发送通道）。
+     */
+    let questionFallbackPending = false;
     try {
       const kind = (info as any)?.kind as string | undefined;
       // **本次实际投递的正文**（issue #208）：ask_user 题卡发送失败后的纯文本
@@ -949,6 +965,11 @@ export async function dispatchToOpenClaw(
           );
         }
         // 卡片没送达 ⇒ 撤掉单问题 pending（否则该会话后续消息一直不被合并）
+        //
+        // ⚠️ 置位「兜底待发」标志（issue #208 残余面）：上面 try/catch 汇聚了
+        // **全部单题失败路径**（`cardResult.error` 与 throw 两条）⇒ 此处置位
+        // 即覆盖两者。卡成功时上方已 `return`，标志保持 false ⇒ 早退行为不变。
+        questionFallbackPending = true;
         if (envelope.chatScope !== 'group') {
           markSingleQuestionResolved(questionId);
         }
@@ -1080,6 +1101,11 @@ export async function dispatchToOpenClaw(
           } catch (err) {
             outboundSendFail++;
             dlog?.error(`[question] multi-question send failed: ${err instanceof Error ? err.message : String(err)}`);
+            // ⚠️ 置位「兜底待发」标志（issue #208 残余面）：多题只有**这一个**
+            // catch ⇒ 它同时覆盖 c2c 顺序发题的 throw（约 sendSequentialQuestionCard）
+            // 与群聊旧路径的 throw（循环内 sendQuestionMessage）两条失败路径，
+            // 不在多处重复置位。
+            questionFallbackPending = true;
             // 首卡没送达 ⇒ 用户看不到任何题目 ⇒ 退役 pending（避免他后续的
             // 普通消息被当成「没见过的那个问题」的答案）。
             // 注意：**部分送达**（首卡成功、后续卡失败）时 pending 仍保留——
@@ -1133,7 +1159,24 @@ export async function dispatchToOpenClaw(
       // 失败文案从未进入流式通道（模型死在半路），「final 已由流式发过」的
       // 去重假设不成立——早退 return 会把通知吞掉，用户只见首分片后静默
       // （issue #8：静态流式首分片 1062 字符已发，模型超时后无任何提示）。
-      if (streamingController?.hasStarted && !streamingController?.shouldFallbackToStatic) {
+      //
+      // ⚠️ 例外二：ask_user 题卡失败后的**纯文本兜底**（issue #208 残余面）。
+      // 题卡走 block reply（`kind='block'`），而本块内承接文本的分支**只认
+      // 'final'** ⇒ 兜底正文没有任何承接路径，被早退整体越过 ⇒ 用户看不到
+      // 问题。`questionFallbackPending` 置位时**放行**到默认路径，由
+      // `deliverReply` 把兜底正文发出去（不另开发送通道：分块 / 防抖 /
+      // 媒体失败提示全部保留）。
+      //
+      // ⚠️ 这里**不清** `delivery.unobserved`：它在题卡发送**之前**（单题约
+      // `:895/:898`、多题约 `:1029/:1032`）就已置位，本行的置位只是重复；
+      // 结算语义保持「成功走规则 1（visibleReplySent:true）/ 失败仍走规则 4
+      // （undefined）」——为了走到规则 5 而清 `unobserved` 会误伤前置流式文本
+      // 的「结果未知」语义。
+      if (
+        streamingController?.hasStarted
+        && !streamingController?.shouldFallbackToStatic
+        && !questionFallbackPending
+      ) {
         // 本次调用把文本发送委托给了流式控制器（absorbFinalText / flushSegment /
         // finalize / closeSegment / sendFinalTailRemainder 都在本块内）——那些
         // 发送不在收集器视野，结算时刻不能断言「不可见」（resolveDeliveryResult 规则 4）
