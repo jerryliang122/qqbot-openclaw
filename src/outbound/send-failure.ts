@@ -248,6 +248,58 @@ export function permanentLocalRejection(message: string, cause?: unknown): SendF
 }
 
 /**
+ * SSRF 拦截（网关收口）：远程媒体地址被判定为内网/保留网段 ⇒
+ * **永久性本地预检拒绝**。
+ *
+ * 为什么不是裸 `Error`：框架契约（`sdk-channel-outbound.md`
+ * §Delivery failure semantics）要求「永久性本地预检拒绝」抛
+ * `PlatformMessageNotDispatchedError` 且带 `{ retryable: false }` ⇒
+ * core 侧 `isPlatformMessageRejectedError`（instanceof && !retryable）命中
+ * ⇒ 终态、**不重试**（裸 `Error` 会被 core 记成「结果不明」，语义不准）。
+ *
+ * 为什么额外带鸭子类型标记 `ssrfBlocked`：插件可能被二次加载（jiti）
+ * ⇒ 模块级 `instanceof` 不可靠 ⇒ 跨模块实例也能识别，从而**不触发**
+ * 「语音失败 → 降级成文件」这类既有 fallback 对同一个被拦地址的二次尝试。
+ */
+export class SsrfBlockedError extends PlatformMessageNotDispatchedError {
+  /** 鸭子类型标记（跨模块实例可识别，见 `isSsrfBlockedError`） */
+  readonly ssrfBlocked = true;
+  /** 被拦的远程地址（仅用于日志定位） */
+  readonly url: string;
+
+  constructor(message: string, options: { cause?: unknown; url?: string } = {}) {
+    super(message, { cause: options.cause ?? new Error(message), retryable: false });
+    this.name = 'SsrfBlockedError';
+    this.url = options.url ?? '';
+  }
+}
+
+/**
+ * 是否为 SSRF 拦截（鸭子类型判定——插件可能被二次加载，`instanceof` 不可靠）。
+ */
+export function isSsrfBlockedError(err: unknown): boolean {
+  return (
+    typeof err === 'object'
+    && err !== null
+    && (err as { ssrfBlocked?: unknown }).ssrfBlocked === true
+  );
+}
+
+/**
+ * 出站失败分类入口：**SSRF 拦截优先**，其余走 `classifySendFailure`。
+ *
+ * SSRF 拦截不是「平台发送失败」，而是**发送前的本地预检拒绝**：消息
+ * 根本没到平台 ⇒ 确定未派发（`not_dispatched`）；同一个地址重试仍解析到
+ * 内网 ⇒ 永久（`permanent: true`）⇒ 框架不重试。
+ */
+export function resolveSendFailure(err: unknown): SendFailure {
+  if (isSsrfBlockedError(err)) {
+    return { failure: 'not_dispatched', permanent: true, cause: err };
+  }
+  return classifySendFailure(err);
+}
+
+/**
  * 把出站失败翻译成框架能判定的错误类型（issue #194）。
  *
  * 框架契约（openclaw `sdk-channel-outbound.md` §Delivery failure semantics）：

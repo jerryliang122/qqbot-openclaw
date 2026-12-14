@@ -22,11 +22,18 @@
  * 运行方式: npx tsx tests/message-reference-quote.test.ts
  */
 import assert from 'node:assert/strict';
+import dnsPromises from 'node:dns/promises';
 import {
   clearQuotaCache,
   invalidateMsgIdQuota,
   registerMsgIdWindow,
 } from '../src/features/quota-manager.js';
+
+// ── DNS 桩 ──
+// 网关的 SSRF 收口会在上传前校验远程媒体地址（`validateRemoteUrl` ⇒ DNS 解析）。
+// 本组用例的媒体 URL 是任意外网地址 ⇒ 固定解析到公网 IP，让用例不依赖真实
+// DNS（离线 / 慢 DNS 环境会让媒体超时，把用例变成测超时而非测行为）。
+(dnsPromises as any).resolve = async () => ['1.1.1.1'];
 
 let passed = 0;
 let failed = 0;

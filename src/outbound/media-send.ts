@@ -22,8 +22,9 @@ import type { PluginLogger } from '../utils/plugin-logger.js';
 import { validateRemoteUrl, isRemoteHttpUrl } from '../utils/ssrf-guard.js';
 import { resolveGatewayForSend, notRunningError } from './outbound-service.js';
 import {
-  classifySendFailure,
+  isSsrfBlockedError,
   permanentLocalRejection,
+  resolveSendFailure,
   type SendFailureKind,
 } from './send-failure.js';
 import { parseTarget } from './target.js';
@@ -424,6 +425,12 @@ async function sendVoiceMedia(
     });
     return { messageId: result.id };
   } catch (err) {
+    // SSRF 拦截 = 本地预检拒绝（永久）：**绝不**降级成文件再发一次——
+    // 同一个被拦地址换个媒体类型仍解析到内网，二次尝试只会重复失败
+    // （还会多烧一次主动预算）。
+    if (isSsrfBlockedError(err)) {
+      return localRejection(formatErr(err), err);
+    }
     // 语音失败 → fallback 到文件发送
     params.log?.child('media')?.warn(`sendVoice failed (${formatErr(err)}), falling back to sendFile`);
     try {
@@ -507,8 +514,8 @@ function formatErr(err: unknown): string {
 /**
  * 本地预检拒绝的失败结果（issue #194）：确定没发出去 + 永久（不重试）。
  */
-function localRejection(message: string): SendMediaResult {
-  const failure = permanentLocalRejection(message);
+function localRejection(message: string, cause?: unknown): SendMediaResult {
+  const failure = permanentLocalRejection(message, cause);
   return {
     error: message,
     failure: failure.failure,
@@ -520,9 +527,13 @@ function localRejection(message: string): SendMediaResult {
 /**
  * 平台侧发送失败的失败结果（issue #194）：按错误形态判定「确定没发出去」
  * 还是「结果不明」。
+ *
+ * ⚠️ SSRF 拦截不是平台失败——它是**发送前的本地预检拒绝**（消息根本没
+ * 到平台）⇒ 由 `resolveSendFailure` 判为 `not_dispatched` + 永久，
+ * 框架不重试；其余错误仍走 `classifySendFailure` 的三态口径。
  */
 function platformFailure(err: unknown): SendMediaResult {
-  const failure = classifySendFailure(err);
+  const failure = resolveSendFailure(err);
   return {
     error: formatErr(err),
     failure: failure.failure,
