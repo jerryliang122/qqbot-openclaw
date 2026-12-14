@@ -28,7 +28,7 @@ import type { PluginRuntime } from 'openclaw/plugin-sdk';
 import type { InlineKeyboard, ResolvedQQBotAccount } from '../types.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
 import { createPluginLogger } from '../utils/plugin-logger.js';
-import { isRemoteHttpUrl } from '../utils/ssrf-guard.js';
+import { isRemoteHttpUrl, validateRemoteUrl } from '../utils/ssrf-guard.js';
 import { setupMiddlewares } from './middleware-setup.js';
 import { handleMessage, handleInteraction } from './event-handlers.js';
 import { getQQBotDataDir } from '../utils/platform.js';
@@ -47,7 +47,7 @@ import {
 import { recordProactiveSend } from '../features/proactive-budget.js';
 import { evictMsgId } from '../features/msgid-cache.js';
 import { reservePassiveReplyQuota } from '../features/passive-reserve.js';
-import { classifySendFailure } from '../outbound/send-failure.js';
+import { classifySendFailure, SsrfBlockedError } from '../outbound/send-failure.js';
 import { notifyOutboundMessageSent } from '../features/typing-refresh.js';
 import { installWebhookDispatchTracking, makeTrackedListener } from '../features/webhook-dispatch-tracker.js';
 
@@ -424,6 +424,9 @@ export class QQBotGateway {
   /**
    * 富媒体发送（image / voice / video / file）——文本之外的统一出口。
    *
+   * 也是**富媒体 SSRF 校验的唯一收口点**：远程地址在任何上传/发送尝试
+   * 之前先过 `validateRemoteUrl`（见下方「SSRF 收口」段）。
+   *
    * 默认走 SDK 的 `bot.sendMedia`（上传 + 媒体消息 API，请求体只有
    * msg_type / media / msg_seq / content / msg_id）。
    *
@@ -465,6 +468,39 @@ export class QQBotGateway {
     messageReference?: { message_id: string };
   }): Promise<{ message?: MessageResponse }> {
     const { target, fileType, source, content, fileName, messageReference } = params;
+
+    // ── SSRF 收口（富媒体发送的唯一收口点）──────────────────────────
+    // 四个公开发送方法（sendMedia / sendVoice / sendVideo / sendFile）
+    // 全部汇进这里 ⇒ 在这里校验即覆盖全部媒体类型与全部调用方
+    // （含 outbound-service 的公开 API 导出面）。
+    //
+    // ⚠️ 必须早于下面**任何**上传/发送尝试，且早于 `messageReference`
+    // 分支的 try —— 那个 catch 会在上传失败时「去掉引用重发」，
+    // 被拦的地址绝不能被换个姿势再发一次。
+    //
+    // 判定用 `isRemoteHttpUrl`（「是否远程」的唯一事实源）；QQ 官方域名
+    // 免 DNS 直接放行、DNS 解析失败不阻塞（见 utils/ssrf-guard.ts）。
+    // ⚠️ 插件**不本地下载**远程媒体：地址最终随 `body.url` 交给平台抓取
+    // ⇒ 本校验是「交给平台之前确认地址不是内网」，**降低**风险但不是根治
+    // （校验与平台抓取之间存在 DNS rebinding 时间窗）。
+    if (source.url && isRemoteHttpUrl(source.url)) {
+      const url = source.url.trim();
+      try {
+        await validateRemoteUrl(url);
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        this.log.error?.(
+          `[qqbot] SSRF blocked — remote media URL rejected before upload: ` +
+          `file_type=${fileType} url=${url} reason=${reason}`,
+        );
+        // 拒绝即失败：不降级、不重试、绝不「告警后照发」。
+        throw new SsrfBlockedError(
+          `SSRF 防护拦截远程媒体地址（file_type=${fileType}）: ${reason}`,
+          { cause: err, url },
+        );
+      }
+    }
+
     const sendPlain = (dst: ReplyTarget) =>
       this.bot.sendMedia({
         target: dst,

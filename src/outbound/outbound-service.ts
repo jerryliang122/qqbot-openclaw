@@ -20,6 +20,7 @@ import { reservePassiveReplyQuota } from '../features/passive-reserve.js';
 import {
   classifySendFailure,
   permanentLocalRejection,
+  resolveSendFailure,
   type SendFailure,
   type SendFailureKind,
 } from './send-failure.js';
@@ -361,7 +362,9 @@ export async function sendMedia(params: {
     reservation.rollback();
     // 保留原始 cause + 失败分类（issue #194）：「确定没发出去」与「结果不明」
     // 在框架侧是两种完全不同的处置（可重试 vs 终态）。
-    return formatError(err, classifySendFailure(err));
+    // ⚠️ SSRF 拦截（网关收口）是**发送前的本地预检拒绝**——消息根本没到
+    // 平台 ⇒ `resolveSendFailure` 判为 `not_dispatched` + 永久 ⇒ 不重试。
+    return formatError(err, resolveSendFailure(err));
   }
 }
 
