@@ -1,17 +1,17 @@
 /**
  * deliver 结算规则表基线（PR-3 阶段 0）
  *
- * 背景：`src/dispatch/dispatch.ts` 的 `resolveDeliveryResult` 是**纯函数**，
- * 但它不是导出符号——阶段 0 禁止改任何生产代码，因此本文件用
- * 「**从生产源码里抽出该函数体 → 用 typescript 转译 → 在沙箱里执行**」的
- * 方式拿到**真实实现**（不是复刻），逐条钉住六条结算规则。
+ * 背景：`resolveDeliveryResult` 是**纯函数**，现居
+ * `src/dispatch/delivery-settlement.ts`（自 dispatch.ts 纯搬移而出，函数体
+ * 零改动）。本文件直接 import 该导出符号，拿到**真实实现**（不是复刻），
+ * 逐条钉住六条结算规则。
  *
- * 为什么要这么绕：结算规则是框架侧账本的输入（deliver 返回值决定 core
+ * 为什么逐条钉死：结算规则是框架侧账本的输入（deliver 返回值决定 core
  * 记 delivered / not_visible / intentional suppression），规则一改就可能
  * 悄悄把「已送达」记成「未送达」或反之。阶段 2 会动结算语义，届时本文件
  * 应当变红——这正是它存在的意义。
  *
- * 规则表（dispatch.ts 的 `resolveDeliveryResult`，按序判定、先命中先返回）：
+ * 规则表（delivery-settlement.ts 的 `resolveDeliveryResult`，按序判定、先命中先返回）：
  *   1. 有观测到的同步发送成功 ⇒ { messageIds, receipt, content?, visibleReplySent: true }
  *   2. 同文本去重跳过（dedupSkipped）⇒ undefined（内容已可见，维持 delivered）
  *   3. 只有并入防抖窗口的后续文本（enqueued 且无任何观测结果）⇒ undefined
@@ -22,13 +22,6 @@
  * 运行方式: npx tsx tests/delivery-settlement-rules.test.ts
  */
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import ts from 'typescript';
-import { createMessageReceiptFromOutboundResults } from 'openclaw/plugin-sdk/channel-outbound';
-
-const ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 
 let passed = 0;
 let failed = 0;
@@ -51,79 +44,9 @@ function group(title: string): void {
   console.log(`\n=== ${title} ===`);
 }
 
-// ── 从生产源码抽出 resolveDeliveryResult 并在沙箱里执行 ──
+// ── 真实实现（resolveDeliveryResult 已自 dispatch.ts 纯搬移导出，直接 import）──
 
-/**
- * 从 dispatch.ts 源码里抽出 `resolveDeliveryResult` 的函数体文本。
- *
- * 用花括号配平找函数结尾（不是靠正则猜）——函数体里有嵌套对象字面量与
- * 模板串，正则切不准。
- */
-function extractFunction(src: string, name: string): string {
-  const marker = `function ${name}(`;
-  const start = src.indexOf(marker);
-  assert.ok(start >= 0, `dispatch.ts 里找不到 ${name}`);
-  const braceStart = src.indexOf('{', start);
-  assert.ok(braceStart > 0, `找不到 ${name} 的函数体起点`);
-  let depth = 0;
-  let inString: string | null = null;
-  let inTemplate = false;
-  for (let i = braceStart; i < src.length; i++) {
-    const ch = src[i]!;
-    if (inString) {
-      if (ch === '\\') { i++; continue; }
-      if (ch === inString) inString = null;
-      continue;
-    }
-    if (inTemplate) {
-      if (ch === '\\') { i++; continue; }
-      if (ch === '`') inTemplate = false;
-      continue;
-    }
-    if (ch === '"' || ch === "'") { inString = ch; continue; }
-    if (ch === '`') { inTemplate = true; continue; }
-    if (ch === '/' && src[i + 1] === '/') {
-      while (i < src.length && src[i] !== '\n') i++;
-      continue;
-    }
-    if (ch === '{') depth++;
-    else if (ch === '}') {
-      depth--;
-      if (depth === 0) return src.slice(start, i + 1);
-    }
-  }
-  throw new Error(`${name} 的函数体括号未配平`);
-}
-
-type ResolveDeliveryResult = (
-  results: readonly any[],
-  deliveredBodyTexts: readonly string[],
-  cardSends: number,
-  mediaSends: number,
-  enqueued: boolean,
-  unobserved: boolean,
-  dedupSkipped: boolean,
-) => any;
-
-/** 编译并执行生产源码里的真实实现（依赖注入：receipt 构造器用真 SDK 实现） */
-function loadResolveDeliveryResult(): ResolveDeliveryResult {
-  const src = readFileSync(join(ROOT, 'src/dispatch/dispatch.ts'), 'utf8');
-  const code = extractFunction(src, 'resolveDeliveryResult');
-  const js = ts.transpileModule(code, {
-    compilerOptions: {
-      target: ts.ScriptTarget.ES2022,
-      module: ts.ModuleKind.None,
-      removeComments: false,
-    },
-  }).outputText;
-  const factory = new Function(
-    'createMessageReceiptFromOutboundResults',
-    `${js}\nreturn resolveDeliveryResult;`,
-  ) as (receipt: unknown) => ResolveDeliveryResult;
-  return factory(createMessageReceiptFromOutboundResults);
-}
-
-const resolveDeliveryResult = loadResolveDeliveryResult();
+const { resolveDeliveryResult } = await import('../src/dispatch/delivery-settlement.ts');
 
 // ── 便捷构造 ──
 
