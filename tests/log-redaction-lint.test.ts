@@ -310,6 +310,7 @@ const OWNED_FILES = [
   'src/gateway/event-handlers.ts',
   'src/gateway/middleware-setup.ts',
   'src/outbound/debounce.ts',
+  'src/outbound/media-forward.ts',
 ];
 
 await test('INFO+ 日志插值不得裸传 openid / sessionKey 语境标识符', () => {

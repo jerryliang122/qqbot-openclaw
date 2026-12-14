@@ -19,7 +19,8 @@ import { assembleBody, type AssembledBody } from './body-assembler.js';
 import { sendText, getGateway } from '../outbound/outbound-service.js';
 import { sendQuestionMessage } from '../outbound/question-send.js';
 import { sendMedia } from '../outbound/media-send.js';
-import { deliverReply, resolveMediaUrls, formatMediaFailureNotice, type DeliverPayload, type DeliverInfo, type DeliverContext } from '../outbound/deliver-pipeline.js';
+import { deliverReply, type DeliverPayload, type DeliverInfo, type DeliverContext } from '../outbound/deliver-pipeline.js';
+import { filterDeliveredMedia, forwardMediaUrls } from '../outbound/media-forward.js';
 import { buildCtxPayload } from './ctx-builder.js';
 import { resolveIngressEvidence, resolveAccessPolicyInput } from './ingress-evidence.js';
 import { createSyncDeliveryScope, type DeliveryResult, type SyncDeliveryScope } from './delivery-settlement.js';
@@ -1794,102 +1795,4 @@ function renderMultiQuestionFallback(
       }),
     )
     .join('\n\n');
-}
-
-/**
- * 提取 payload 中的媒体 URL 并逐个发送（去重），返回发送失败数。
- *
- * 媒体集合口径与默认路径（deliver-pipeline 的 resolveMediaUrls）**完全一致**：
- * mediaUrls → mediaUrl → attachments[].url/path，列表内去重——流式早退路径
- * 与默认路径必须对同一 payload 解析出同一组媒体，否则会出现「一边发一边丢」
- * 或「重复发送」（PR #81 评审 N4：attachments 被丢弃 / N7：重复 URL 重复发送）。
- *
- * 发送失败时给用户一条可见提示（与默认路径 sendMediaUrls 同口径，评审 N5）：
- * 流式早退路径绕过了 deliverReply，失败若只记日志，附件静默丢失、用户毫无察觉。
- */
-async function forwardMediaUrls(
-  payload: DeliverPayload,
-  ctx: DeliverContext,
-  delivered: Set<string>,
-  log?: PluginLogger,
-  signal?: AbortSignal,
-): Promise<number> {
-  const urls = resolveMediaUrls(payload);
-  const newUrls = urls.filter((u) => !delivered.has(u));
-  let failures = 0;
-  for (const url of newUrls) {
-    // 逐条复查取消信号：媒体转发是逐个 await 的长过程，取消后不应继续发
-    // （PR #81 复审 R1：取消后仍收到媒体）
-    if (signal?.aborted) {
-      log?.info('media forward skipped: turn cancelled');
-      break;
-    }
-    try {
-      const result = await sendMedia({
-        to: ctx.qualifiedTarget,
-        source: url,
-        text: '',
-        replyToId: ctx.replyToId,
-        accountId: ctx.accountId,
-        log: ctx.log,
-        agentId: ctx.agentId,
-      });
-      // 直接调模块级 sendMedia 的发送不经 ctx.sendMedia，收集器看不到——
-      // 经钩子登记（成功与失败都报），供 deliver 回传结算（不改任何计数）
-      ctx.onSendResult?.(result);
-      if (result.error) {
-        // 发送失败【不】标记已投递：sendMedia 失败时返回 {error} 而非抛错
-        // （media-send 各失败路径均不 throw），无条件 add 会让
-        // filterDeliveredMedia 把该 URL 从默认路径剥掉——重试与 deliverReply
-        // 的「媒体发送失败」提示双双失效，媒体静默丢失（PR #81 评审 M1）
-        failures++;
-        log?.error(`media forward failed: ${result.error}`);
-        continue;
-      }
-      delivered.add(url);
-    } catch (err) {
-      failures++;
-      // sendMedia 抛错（拒绝而非 {error}）：同样登记为失败结果，供 deliver 回传结算
-      ctx.onSendResult?.({ error: err instanceof Error ? err.message : String(err) });
-      log?.error(`media forward failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-  if (failures > 0) {
-    const notice = formatMediaFailureNotice(failures, urls.length);
-    try {
-      // auxiliary：辅助提示参与发送结算，但不冒充正文 content
-      // （审查复核 K/L/S2：tool / block / 流式早退三条路径的回告此前漏标）
-      const result = await ctx.sendText(ctx.qualifiedTarget, notice, { auxiliary: true });
-      if (result.error) {
-        log?.error(`media failure notice send failed: ${result.error}`);
-      }
-    } catch (err) {
-      log?.error(`media failure notice failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-  return failures;
-}
-
-/** 过滤已发送的媒体 URL */
-function filterDeliveredMedia(
-  payload: DeliverPayload,
-  delivered: Set<string>,
-): DeliverPayload {
-  if (delivered.size === 0) return payload;
-  const attachments = (payload as any).attachments as Array<{ path?: string; url?: string }> | undefined;
-  return {
-    ...payload,
-    mediaUrl: payload.mediaUrl && !delivered.has(payload.mediaUrl) ? payload.mediaUrl : undefined,
-    mediaUrls: payload.mediaUrls?.filter((u) => !delivered.has(u)),
-    // attachments 同样可能被流式早退路径转发过（resolveMediaUrls 的第三档来源）
-    // ——不过滤会在补发路径重复发送同一附件（PR #81 评审 N4）
-    ...(attachments
-      ? {
-          attachments: attachments.filter((a) => {
-            const key = a?.url ?? a?.path;
-            return !(typeof key === 'string' && delivered.has(key));
-          }),
-        }
-      : {}),
-  };
 }
