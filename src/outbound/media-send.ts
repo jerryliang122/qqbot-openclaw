@@ -63,6 +63,11 @@ export interface SendMediaParams {
   agentId?: string;
   /** 上层已原子预留配额；防止同一发送重复计数。 */
   quotaReserved?: boolean;
+  /**
+   * 引用回复（与 `replyToId` 正交）：只影响客户端是否渲染「引用回复」UI。
+   * 锚点不可用（配额闸门拒绝 / 过期 / 死锚点）⇒ 不带引用。
+   */
+  messageReference?: { message_id: string };
 }
 
 export interface SendMediaResult {
@@ -255,6 +260,8 @@ export async function sendMedia(params: SendMediaParams): Promise<SendMediaResul
   const sendParams: SendMediaParams = {
     ...params,
     replyToId: reservation.canReply ? params.replyToId : undefined,
+    // 锚点不可用 ⇒ 降级主动 ⇒ 不带引用（不能引用一条不存在的消息）。
+    messageReference: reservation.canReply ? params.messageReference : undefined,
   };
 
   // 4. 路由分发
@@ -393,6 +400,7 @@ async function sendImageMedia(
     const result = await gw.sendMedia(target, source, {
       text: params.text,
       msgId: params.replyToId,
+      messageReference: params.messageReference,
     });
     return { messageId: result.id };
   } catch (err) {
@@ -412,6 +420,7 @@ async function sendVoiceMedia(
   try {
     const result = await gw.sendVoice(target, voiceSource, {
       msgId: params.replyToId,
+      messageReference: params.messageReference,
     });
     return { messageId: result.id };
   } catch (err) {
@@ -423,6 +432,7 @@ async function sendVoiceMedia(
         text: params.text,
         msgId: params.replyToId,
         fileName,
+        messageReference: params.messageReference,
       });
       return { messageId: fallback.id, fallback: true };
     } catch (fallbackErr) {
@@ -447,6 +457,7 @@ async function sendVideoMedia(
     const result = await gw.sendVideo(target, source, {
       text: params.text,
       msgId: params.replyToId,
+      messageReference: params.messageReference,
     });
     return { messageId: result.id };
   } catch (err) {
@@ -466,6 +477,7 @@ async function sendFileMedia(
       text: params.text,
       msgId: params.replyToId,
       fileName,
+      messageReference: params.messageReference,
     });
     return { messageId: result.id };
   } catch (err) {

@@ -7,6 +7,7 @@ import {
   FileKVStore,
   kvSessionPersistence,
   MediaFileType,
+  MsgType,
   type ReplyTarget,
   type QQBotInboundMessage,
   type MiddlewareContext,
@@ -15,6 +16,13 @@ import {
   type StreamSession,
   type GatewayDisconnect,
 } from '@tencent-connect/qqbot-nodejs';
+// `getNextMsgSeq` 是 SDK 的 **无状态伪随机** msg_seq 生成器
+// （`(Date.now()%1e8 ^ random) % 65536`，`_msgId` 形参未被使用）——不是
+// 「共享计数器」。取它只是为了与 SDK 内部媒体/文本路径用**同一份实现**，
+// 避免自己另写一套序号算法与 SDK 的取值口径分叉。
+// 构建侧无需额外配置：父包 `@tencent-connect/qqbot-nodejs` 已在 tsup 的
+// `noExternal` 里，子路径随父包一起内联进产物。
+import { getNextMsgSeq } from '@tencent-connect/qqbot-nodejs/protocol';
 import os from 'node:os';
 import type { PluginRuntime } from 'openclaw/plugin-sdk';
 import type { InlineKeyboard, ResolvedQQBotAccount } from '../types.js';
@@ -413,6 +421,119 @@ export class QQBotGateway {
     }
   }
 
+  /**
+   * 富媒体发送（image / voice / video / file）——文本之外的统一出口。
+   *
+   * 默认走 SDK 的 `bot.sendMedia`（上传 + 媒体消息 API，请求体只有
+   * msg_type / media / msg_seq / content / msg_id）。
+   *
+   * 带**引用回复**（`message_reference`）时改走「上传拿 file_info →
+   * `bot.send` 下发 msg_type=7 + message_reference」——SDK 的媒体 API 不
+   * 接受引用字段，只有 `bot.send` 的 body 支持。
+   *
+   * ⚠️ msg_seq 取 SDK 的 `getNextMsgSeq`（**无状态伪随机**函数：
+   * `(Date.now()%1e8 ^ random) % 65536`，`_msgId` 形参未被使用——**不是**
+   * 「共享计数器」）。取它只为与 SDK 内部路径用同一份实现，不另写序号算法。
+   *
+   * ## 降级语义（三态，按「消息是否确定未创建」分档）
+   *
+   * 判定沿用 `outbound/send-failure.ts` 的 `classifySendFailure`：
+   * - `not_dispatched` —— 平台明确拒绝、**消息未创建** ⇒ 去掉引用重发一次
+   *   （已验证的 `bot.sendMedia`）——媒体本体绝不因引用丢失；
+   * - `dispatched` —— 平台已创建/已受理（201/202、受理为异步操作、msg_seq
+   *   去重）⇒ **绝不重发**（重发 = 用户收到两条），但必须留下可定位日志；
+   * - `unknown` —— 结果不明（网络中断/超时/5xx/未登记业务码）⇒ **保守不
+   *   重发**（消息可能已在平台侧创建），但同样必须留下可定位日志——
+   *   **绝不静默丢媒体**（原实现的缺口：只在 `not_dispatched` 兜底，
+   *   `unknown` / `dispatched` 直接抛 ⇒ 媒体可能静默丢失）。
+   *
+   * ## 真机探针（2026-12-14，群）
+   *
+   * 上传 `uploadMedia({ srvSendMsg: false })` → `file_info`（200）；
+   * `msg_id` + `msg_seq`（1、2）+ `msg_type=7` + `media` + `message_reference`
+   * → 200 + id，客户端渲染为「引用回复 + 图片」；同请求体去掉
+   * `message_reference`（即现状 `bot.sendMedia`）→ 200 + id、只有图片无引用块。
+   * 另：`bot.sendMedia` 的 msg_seq 来自伪随机 `getNextMsgSeq`（探针值 37825），
+   * 引用路径显式传（1、2），两条路径共存未触发 40054005 去重冲突。
+   */
+  private async sendRichMedia(params: {
+    target: ReplyTarget;
+    fileType: MediaFileType;
+    source: { url?: string; localPath?: string; fileData?: string };
+    content?: string;
+    fileName?: string;
+    messageReference?: { message_id: string };
+  }): Promise<{ message?: MessageResponse }> {
+    const { target, fileType, source, content, fileName, messageReference } = params;
+    const sendPlain = (dst: ReplyTarget) =>
+      this.bot.sendMedia({
+        target: dst,
+        fileType,
+        ...source,
+        ...(fileName ? { fileName } : {}),
+        content,
+      });
+    if (!messageReference) {
+      return sendPlain(target);
+    }
+
+    // 上传失败 ⇒ 消息**根本没创建**（连 file_info 都没有）⇒ 去掉引用重发
+    // 是安全的（sendMedia 会自行重新上传）。
+    let upload: { file_info: string };
+    try {
+      upload = await this.bot.uploadMedia({
+        target,
+        fileType,
+        ...source,
+        ...(fileName ? { fileName } : {}),
+        srvSendMsg: false,
+      });
+    } catch (err) {
+      this.log.warn?.(
+        `[qqbot] media upload failed — falling back to plain sendMedia: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      return sendPlain(target);
+    }
+
+    try {
+      const message = await this.bot.send({
+        target,
+        msgType: MsgType.MEDIA,
+        media: { file_info: upload.file_info },
+        ...(content !== undefined ? { content } : {}),
+        messageReference,
+        extra: { msg_seq: target.msgId ? getNextMsgSeq(target.msgId) : 1 },
+      });
+      return { message };
+    } catch (err) {
+      const failure = classifySendFailure(err).failure;
+      if (failure === 'not_dispatched') {
+        this.log.warn?.(
+          '[qqbot] media with message_reference rejected by platform — resending without reference',
+        );
+        return sendPlain(target);
+      }
+      if (failure === 'dispatched') {
+        // 消息可能已经发出 ⇒ 绝不重发；留下可定位日志（否则媒体「消失」无迹可循）。
+        this.log.error?.(
+          `[qqbot] media with message_reference failed but the message may have been dispatched ` +
+          `— not resending (duplicate risk): ${err instanceof Error ? err.message : String(err)}`,
+        );
+        throw err;
+      }
+      // unknown：结果不明 ⇒ 保守不重发（可能已发出），但必须留下可定位日志。
+      this.log.error?.(
+        `[qqbot] media with message_reference failed with unknown outcome — not resending ` +
+        `(may already be delivered); media may be lost: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+      );
+      throw err;
+    }
+  }
+
   async sendMedia(
     target: ReplyTarget,
     source: string,
@@ -424,7 +545,13 @@ export class QQBotGateway {
     const sourceOpts = resolveMediaSource(source);
     const send = (dst: ReplyTarget) =>
       withTimeout(
-        this.bot.sendMedia({ target: dst, fileType, ...sourceOpts, content: opts?.text }),
+        this.sendRichMedia({
+          target: dst,
+          fileType,
+          source: sourceOpts,
+          content: opts?.text,
+          messageReference: opts?.messageReference,
+        }),
         this.mediaTimeout, 'sendMedia',
       );
     try {
@@ -467,15 +594,16 @@ export class QQBotGateway {
 
     const send = (dst: ReplyTarget, label: string) =>
       withTimeout(
-        this.bot.sendMedia({
+        this.sendRichMedia({
           target: dst,
           fileType: MediaFileType.VOICE,
-          ...(source.base64
+          source: (source.base64
             ? { fileData: source.base64 }
             : source.localPath
               ? { localPath: source.localPath }
               : { url: source.url! }),
           content: opts?.text,
+          messageReference: opts?.messageReference,
         } as any),
         this.mediaTimeout, label,
       );
@@ -511,7 +639,13 @@ export class QQBotGateway {
     const sourceOpts = resolveMediaSource(source);
     const send = (dst: ReplyTarget, label: string) =>
       withTimeout(
-        this.bot.sendMedia({ target: dst, fileType: MediaFileType.VIDEO, ...sourceOpts, content: opts?.text }),
+        this.sendRichMedia({
+          target: dst,
+          fileType: MediaFileType.VIDEO,
+          source: sourceOpts,
+          content: opts?.text,
+          messageReference: opts?.messageReference,
+        }),
         this.mediaTimeout, label,
       );
     try {
@@ -546,7 +680,14 @@ export class QQBotGateway {
     const sourceOpts = resolveMediaSource(source);
     const send = (dst: ReplyTarget, label: string) =>
       withTimeout(
-        this.bot.sendMedia({ target: dst, fileType: MediaFileType.FILE, ...sourceOpts, fileName: opts?.fileName, content: opts?.text }),
+        this.sendRichMedia({
+          target: dst,
+          fileType: MediaFileType.FILE,
+          source: sourceOpts,
+          fileName: opts?.fileName,
+          content: opts?.text,
+          messageReference: opts?.messageReference,
+        }),
         this.mediaTimeout, label,
       );
     try {
@@ -689,10 +830,19 @@ export class QQBotGateway {
 
     // send（显式 msg_seq 的被动文本路径）→ 与 sendText 同等对待：
     // 不包装会丢失 [tx] 日志、回声登记与 ref-index 记录。
-    // 仅处理文本形态（content/markdown）；其他形态（media 等）直接透传。
+    // 文本形态（content/markdown）与富媒体形态（media，msg_type=7）分别处理；
+    // 其他形态直接透传。
     const origSend = this.bot.send.bind(this.bot);
     this.bot.send = async (opts) => {
       const result = await origSend(opts);
+      if (opts.media) {
+        // 富媒体（带引用回复的媒体走这条路径）：回声登记与 ref-index 记录
+        // 与 sendMedia 路径同等对待——漏登记会让 bot 自己的媒体消息被
+        // inboundGuard 当成用户来信。
+        logTx('media', opts.target, result);
+        storeEntry(result, '', opts.target);
+        return result;
+      }
       if (opts.content !== undefined || opts.markdown) {
         const textContent = opts.content ?? opts.markdown?.content ?? '';
         logTx('text', opts.target, result, textContent.length);
