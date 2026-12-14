@@ -41,7 +41,8 @@ function group(title: string): void {
 
 // ── 真实模块 ──
 
-const { dispatchToOpenClaw, resolveDeliveryResult } = await import('../src/dispatch/dispatch.ts');
+const { dispatchToOpenClaw } = await import('../src/dispatch/dispatch.ts');
+const { resolveDeliveryResult } = await import('../src/dispatch/delivery-settlement.ts');
 const { registerGateway, unregisterGateway } = await import('../src/outbound/outbound-service.ts');
 const { _resetAdaptersCache } = await import('../src/adapter/resolve.ts');
 const { clearQuotaCache } = await import('../src/features/quota-manager.ts');
