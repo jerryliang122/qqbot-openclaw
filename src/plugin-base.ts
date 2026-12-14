@@ -48,13 +48,19 @@ export function createQQBotPluginBase(params: QQBotPluginBaseParams = {}) {
       // 两者原因不同，勿混为一谈。
       unsend: false,
       edit: false,
-      // 引用回复：支持。
+      // 引用回复：支持。框架的 `reply` 语义是「能回复」，故为 true。
       //
-      // 实际表现分两条路径：被动回复用 `msg_id` 锚定（客户端显示为
-      // 「回复」）；SDK 在**非 markdown 模式**（`msg_type=0` 纯文本）下
-      // 额外下发 `message_reference` 字段，客户端渲染为带引用原文的
-      // 引用块。markdown 模式（`msg_type=2`，插件默认）下不下发该字段，
-      // 只有锚定回复。框架的 `reply` 语义是「能回复」，故为 true。
+      // 实际表现是两条相互独立的路径：被动回复用 `msg_id` 锚定（客户端
+      // 显示为「回复」）；引用块由插件**显式下发** `message_reference`
+      // 字段（不再依赖 SDK 在非 markdown 模式下的自动行为，markdown 模式
+      // 即 `msg_type=2`、插件默认下同样下发）。
+      //
+      // 引用字段的放行条件：框架自动挂的隐式锚点（message 工具路径）+
+      // 群聊目标 + 锚点可用。显式 `replyTo` 不带引用；文本与媒体同口径。
+      //
+      // 真机实测（2026-12-13/14，群）：`msg_id` 决定「算不算被动回复」，
+      // `message_reference` 只决定「渲不渲染引用 UI」，两者正交；单聊
+      // 不带引用。
       reply: true,
       // 平台无消息特效
       effects: false,
