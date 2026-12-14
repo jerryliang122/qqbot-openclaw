@@ -20,6 +20,8 @@ import {
 // （`(Date.now()%1e8 ^ random) % 65536`，`_msgId` 形参未被使用）——不是
 // 「共享计数器」。取它只是为了与 SDK 内部媒体/文本路径用**同一份实现**，
 // 避免自己另写一套序号算法与 SDK 的取值口径分叉。
+// 构建侧无需额外配置：父包 `@tencent-connect/qqbot-nodejs` 已在 tsup 的
+// `noExternal` 里，子路径随父包一起内联进产物。
 import { getNextMsgSeq } from '@tencent-connect/qqbot-nodejs/protocol';
 import os from 'node:os';
 import type { PluginRuntime } from 'openclaw/plugin-sdk';
@@ -445,7 +447,14 @@ export class QQBotGateway {
    *   **绝不静默丢媒体**（原实现的缺口：只在 `not_dispatched` 兜底，
    *   `unknown` / `dispatched` 直接抛 ⇒ 媒体可能静默丢失）。
    *
-   * ⚠️ 「媒体 + 引用」的组合**未做真机探针**（只探针过文本）。
+   * ## 真机探针（2026-12-14，群）
+   *
+   * 上传 `uploadMedia({ srvSendMsg: false })` → `file_info`（200）；
+   * `msg_id` + `msg_seq`（1、2）+ `msg_type=7` + `media` + `message_reference`
+   * → 200 + id，客户端渲染为「引用回复 + 图片」；同请求体去掉
+   * `message_reference`（即现状 `bot.sendMedia`）→ 200 + id、只有图片无引用块。
+   * 另：`bot.sendMedia` 的 msg_seq 来自伪随机 `getNextMsgSeq`（探针值 37825），
+   * 引用路径显式传（1、2），两条路径共存未触发 40054005 去重冲突。
    */
   private async sendRichMedia(params: {
     target: ReplyTarget;

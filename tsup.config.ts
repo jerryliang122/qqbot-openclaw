@@ -38,10 +38,6 @@ export default defineConfig({
   ],
   noExternal: [
     '@tencent-connect/qqbot-nodejs',
-    // 子路径显式列出：SDK 的 exports 只给 "./protocol" 配了 import 条件，
-    // CJS 产物里若残留 require('@tencent-connect/qqbot-nodejs/protocol')
-    // 会在运行期炸（该子路径没有 require 条件）——必须打进 bundle。
-    '@tencent-connect/qqbot-nodejs/protocol',
     '@tencent-connect/qqbot-connector',
     'ws',
   ],
