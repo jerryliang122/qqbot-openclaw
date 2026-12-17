@@ -15,6 +15,8 @@
  *
  * 运行方式: npx tsx tests/send-async-error-body.test.ts
  */
+import { registerGateway, unregisterGateway } from '../src/outbound/outbound-service.ts';
+import { sendMedia } from '../src/outbound/media-send.ts';
 import assert from 'node:assert/strict';
 import { ApiError } from '@tencent-connect/qqbot-nodejs';
 import { QQBotGateway } from '../src/gateway/qqbot-gateway.ts';
@@ -84,6 +86,65 @@ await test('body 带 code（无 err_code）同样识别为 error body', async ()
   assert.ok(thrown instanceof ApiError);
   assert.equal((thrown as ApiError).bizCode, 40034006);
 });
+
+group('死锚点回退仍须检查响应体');
+
+for (const method of ['sendText', 'sendMedia', 'sendVoice', 'sendVideo', 'sendFile']) {
+  await test(method + ' 主动重试返回异步错误时不能报成功或再次发送', async () => {
+    const gw = makeGateway(null);
+    const calls: string[] = [];
+    const attempt = (target: { msgId?: string }) => {
+      calls.push(target.msgId ?? 'active');
+      if (target.msgId) throw new ApiError('expired', 400, '/messages', 40034005);
+      return { err_code: 304024, message: 'pending' };
+    };
+    gw.bot.send = async ({ target }: any) => attempt(target);
+    gw.bot.sendText = async (target: any) => attempt(target);
+    gw.sendRichMedia = async ({ target }: any) => ({ message: attempt(target) });
+    gw.notifyTypingRefresh = () => calls.push('typing');
+    const source = method === 'sendVoice' ? { base64: 'YQ==' } : 'test';
+    await assert.rejects(gw[method]({ scope: 'c2c', targetId: 'u' }, source, { msgId: method }), (err) =>
+      err instanceof ApiError && err.httpStatus === 202 && err.bizCode === 304024 &&
+      classifySendFailure(err).failure === 'dispatched');
+    assert.deepEqual(calls, [method, 'active']);
+  });
+}
+
+for (const status of [202, 503]) {
+  await test('死锚点业务码不能覆盖 HTTP ' + status + ' 的不可重试语义', async () => {
+    const gw = makeGateway(null);
+    let calls = 0;
+    gw.sendRichMedia = async () => {
+      calls++;
+      if (status === 202) return { message: { code: 40034005 } };
+      throw new ApiError('unavailable', status, '/messages', 40034005);
+    };
+    await assert.rejects(gw.sendMedia({ scope: 'group', targetId: 'g' }, 'test', { msgId: 'm' }),
+      (err) => err instanceof ApiError && err.httpStatus === status);
+    assert.equal(calls, 1);
+  });
+}
+
+for (const [status, expected] of [[202, 'dispatched'], [503, 'unknown'], [400, 'not_dispatched']] as const) {
+  await test('语音仅在明确拒绝时降级文件 HTTP ' + status, async () => {
+    const gw = makeGateway(null);
+    let files = 0;
+    gw.sendVoice = async () => { throw new ApiError('voice', status, '/messages', 304080); };
+    gw.sendFile = async () => { files++; return { id: 'file' }; };
+    const accountId = 'voice-' + status;
+    registerGateway(accountId, gw);
+    try {
+      const result = await sendMedia({
+        accountId, to: 'qqbot:c2c:u', source: 'data:audio/wav;base64,UklGRg==', mediaKind: 'voice',
+      });
+      assert.equal(files, Number(expected === 'not_dispatched'));
+      if (expected === 'not_dispatched') assert.equal(result.messageId, 'file');
+      else assert.equal(result.failure, expected);
+    } finally {
+      unregisterGateway(accountId);
+    }
+  });
+}
 
 group('正常成功体不受影响');
 

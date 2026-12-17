@@ -5,7 +5,7 @@
  *   1. 路径安全校验（只允许白名单目录下的本地文件）
  *   2. 类型推断（扩展名 / MIME / 显式指定）
  *   3. 路由分发（image / voice / video / file）
- *   4. 语音发送失败 fallback 到文件
+ *   4. 语音明确未投递时才允许降级到文件
  *
  * 所有出站媒体发送（channel.outbound.sendMedia / deliver pipeline / Message 工具）
  * 统一经过此入口。
@@ -22,7 +22,6 @@ import type { PluginLogger } from '../utils/plugin-logger.js';
 import { validateRemoteUrl, isRemoteHttpUrl } from '../utils/ssrf-guard.js';
 import { resolveGatewayForSend, notRunningError } from './outbound-service.js';
 import {
-  isSsrfBlockedError,
   permanentLocalRejection,
   resolveSendFailure,
   type SendFailureKind,
@@ -425,13 +424,9 @@ async function sendVoiceMedia(
     });
     return { messageId: result.id };
   } catch (err) {
-    // SSRF 拦截 = 本地预检拒绝（永久）：**绝不**降级成文件再发一次——
-    // 同一个被拦地址换个媒体类型仍解析到内网，二次尝试只会重复失败
-    // （还会多烧一次主动预算）。
-    if (isSsrfBlockedError(err)) {
-      return localRejection(formatErr(err), err);
-    }
-    // 语音失败 → fallback 到文件发送
+    // 异步受理或结果未知时再发文件可能重复投递。SSRF 等永久拒绝也不能重发。
+    const failure = platformFailure(err);
+    if (failure.failure !== 'not_dispatched' || failure.permanent) return failure;
     params.log?.child('media')?.warn(`sendVoice failed (${formatErr(err)}), falling back to sendFile`);
     try {
       const fileName = path.basename(source);
