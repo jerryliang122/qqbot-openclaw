@@ -5,7 +5,7 @@ import type { ProgressCardPublisher } from '../outbound/progress-card-publisher.
 import { sendText } from '../outbound/outbound-service.js';
 import { isAskUserPayload, isNonSingleAskUserPayload } from '../features/question-helpers.js';
 import { sendMedia, type SendMediaResult } from '../outbound/media-send.js';
-import { deliverReply, type DeliverPayload, type DeliverInfo, type DeliverContext } from '../outbound/deliver-pipeline.js';
+import { deliverReply, resolveMediaUrls, type DeliverPayload, type DeliverInfo, type DeliverContext } from '../outbound/deliver-pipeline.js';
 import { filterDeliveredMedia, forwardMediaUrls } from '../outbound/media-forward.js';
 import { createSyncDeliveryScope, type DeliveryResult, type SyncDeliveryScope } from './delivery-settlement.js';
 import { DeliverDebouncer } from '../outbound/debounce.js';
@@ -172,8 +172,7 @@ export function createReplyDelivery(options: ReplyDeliveryOptions) {
     // 改写同步更新，否则下游（去重集合 / 结算 content / 流式吸收）拿到的
     // 仍是框架英文原文。
     let text = payload.text?.trim() ?? '';
-    const hasMedia = !!(payload.mediaUrl || payload.mediaUrls?.length);
-    dlog?.debug(`deliver kind=${kind ?? 'none'} textLen=${text.length} voice=${!!payload.audioAsVoice} media=${hasMedia}`);
+    dlog?.debug(`deliver kind=${kind ?? 'none'} textLen=${text.length} voice=${!!payload.audioAsVoice}`);
 
     // 即使后续附件失败，已经发出或排队的正文也要去重。语音以实际媒体发送为准。
     const sendBody = async (body: DeliverPayload) => {
@@ -272,23 +271,25 @@ export function createReplyDelivery(options: ReplyDeliveryOptions) {
       }
     }
 
-    // ── 3. 文本去重：同文本已发过 -> 跳过 ──
-    if (kind === 'final' && !hasMedia && text && deliveredTexts.has(text)) {
-      // 内容已在此前调用中发出并可见 ⇒ **不属「有意不发」**：置位 dedupSkipped
-      // 让结算回 undefined（框架维持 delivered 记法）。若判 suppression，框架
-      // 账本会把该 final 结算成 missing（issue #205 审查 major）
-      delivery.dedupSkipped = true;
-      return;
-    }
-
-    // ── 4. tool 媒体：立即转发（static 流式路径已在上方 flush 文本）──
+    // tool 媒体立即转发（static 流式路径已在上方 flush 文本）。
     if (kind === 'tool') {
       await forwardMedia();
       return;
     }
 
-    // ── 5. 默认路径：过滤已发媒体 + 发送 ──
-    await sendBody(filterDeliveredMedia(payload, deliveredMediaUrls));
+    const unsentPayload = filterDeliveredMedia(payload, deliveredMediaUrls);
+    if (kind === 'final' && text && deliveredTexts.has(text)) {
+      if (resolveMediaUrls(unsentPayload).length === 0) {
+        // 正文已可见，维持框架的 delivered 记法（不判有意不发）。
+        delivery.dedupSkipped = true;
+        return;
+      }
+      // 正文已发，剩余附件仍走普通投递，保留本次附件的回执与失败结算。
+      await sendBody({ ...unsentPayload, text: undefined });
+      return;
+    }
+
+    await sendBody(unsentPayload);
   };
 
   const finish = async () => {
