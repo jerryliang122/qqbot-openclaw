@@ -23,11 +23,29 @@ async function visibility(account: ResolvedQQBotAccount, peers: boolean) {
   return (id: string) => allowed.has('*') || allowed.has(normalizeAllowFromEntry(id));
 }
 
+function targetEntry(account: ResolvedQQBotAccount, row: { kind: 'group' | 'c2c'; id: string; name?: string }) {
+  const name = row.kind === 'group'
+    ? resolveGroupConfigFromAccount(account, row.id).name.trim() || row.name
+    : row.name;
+  return { kind: row.kind === 'group' ? 'group' as const : 'user' as const, id: 'qqbot:' + row.kind + ':' + row.id, name };
+}
+
+// 同批解析共享一份快照，跨类型检查重名时不受显示列表的 limit 影响。
+export async function visibleTargets(account: ResolvedQQBotAccount) {
+  const [peers, groups, rows] = await Promise.all([
+    visibility(account, true), visibility(account, false), readDirectory(account),
+  ]);
+  return rows.flatMap(row => {
+    if (row.kind === 'member' || !(row.kind === 'group' ? groups : peers)(row.id)) return [];
+    return [targetEntry(account, row)];
+  });
+}
+
 async function list(params: Params, kind: 'c2c' | 'group' | 'member', groupId?: string) {
   const { cfg, accountId, limit } = params;
   // OpenClaw 2026.12.10 的 target-resolver 也调用目录，并把唯一的子串命中直接
   // 当成发送目标。它传 limit: undefined；directory CLI 则传 null 或正整数。
-  // 尚未启用名称寻址，带搜索词的无界隐式查询必须关闭。
+  // 隐式寻址交给 messaging.targetResolver 做精确匹配，不能复用子串搜索。
   if (params.query != null && limit === undefined) return [];
   if (limit != null && (!Number.isSafeInteger(limit) || limit <= 0)) return [];
   const account = resolveQQBotAccount(cfg, accountId);
@@ -46,12 +64,9 @@ async function list(params: Params, kind: 'c2c' | 'group' | 'member', groupId?: 
         name: row.card || row.name, handle: row.name });
     } else {
       if (!visible(row.id)) continue;
-      const id = 'qqbot:' + row.kind + ':' + row.id;
-      const name = row.kind === 'group'
-        ? resolveGroupConfigFromAccount(account, row.id).name.trim() || row.name
-        : row.name;
-      if (query && ![id, name].some(value => value?.toLowerCase().includes(query))) continue;
-      result.push({ kind: row.kind === 'group' ? 'group' : 'user', id, name });
+      const entry = targetEntry(account, row);
+      if (query && ![entry.id, entry.name].some(value => value?.toLowerCase().includes(query))) continue;
+      result.push(entry);
     }
     if (limit != null && result.length >= limit) break;
   }

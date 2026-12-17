@@ -393,7 +393,19 @@ openclaw directory groups members --channel qqbot --group-id "qqbot:group:<group
 
 - `self` 显示配置的 AppID 与账号名称，不请求线上资料。
 - 私聊和群列表可用 `--query` 按显示名或 ID 搜索，忽略大小写。结果按最近交互时间倒序排列，重名对象分别列出。群名优先使用手动配置。群成员列表只包含该群已记录的发言人，优先显示群名片。
-- 查询会按当前准入策略过滤。独立 CLI 读取已落盘的数据，刚收到的消息可能要等几秒才可见。仅私聊和群列表中的 `qqbot:c2c:…`、`qqbot:group:…` 是发送地址。请使用完整地址发送，勿将群成员 ID 当作私聊地址。
+- 查询会按当前准入策略过滤。独立 CLI 读取已落盘的数据，刚收到的消息可能要等几秒才可见。仅私聊和群列表中的 `qqbot:c2c:…`、`qqbot:group:…` 是发送地址。勿将群成员 ID 当作私聊地址。
+
+### 按名称解析目标
+
+```bash
+openclaw channels resolve --channel qqbot --account default "研发群" "@Alice" --json
+openclaw channels resolve --channel qqbot --kind user "Alice"
+openclaw message send --channel qqbot --target "#研发群" --message "测试" --dry-run
+```
+
+`channels resolve` 默认把普通名称当作群名。私聊请用 `@昵称` 或 `--kind user`。消息工具支持唯一的完整名称。群名与昵称相同时，用 `#群名` 或 `@昵称` 区分。名称只在当前账号可见的本地通讯录中匹配，忽略大小写和首尾空白。解析结果仍须通过出站策略。
+
+同类重名、部分匹配、以 `...` 或 `…` 结尾的疑似截断名称都不会自动选中。群名片不能用来定位私聊联系人。昵称和群名可更改，缓存也可能过期，发送敏感信息前请核对并使用完整地址。
 
 ### 群聊配置
 

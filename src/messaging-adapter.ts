@@ -4,6 +4,7 @@
  * 处理目标解析、会话路由
  */
 
+import { resolveMessageTarget } from './resolver-adapter.js';
 import { normalizeTarget, isQQBotTarget, tryParseTarget, inferQQBotChatType } from './outbound/target.js';
 
 /**
@@ -73,7 +74,8 @@ export const qqbotMessagingAdapter = {
   resolveDeliveryTarget: resolveQQBotDeliveryTarget,
   targetResolver: {
     looksLikeId: isQQBotTarget,
-    hint: 'QQ Bot 目标格式: qqbot:c2c:openid (私聊) 或 qqbot:group:groupid (群聊)',
+    resolveTarget: resolveMessageTarget,
+    hint: '请使用唯一的 @昵称、#群名 或完整地址 qqbot:c2c:openid / qqbot:group:groupid。重名时请用 openclaw directory 核对地址。',
   },
   /**
    * 直接给出目标对应的会话类型分类。
