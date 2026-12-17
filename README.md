@@ -401,7 +401,19 @@ openclaw directory groups members --channel qqbot --group-id "qqbot:group:<group
 
 - `self` shows the configured AppID and account name without fetching a live profile.
 - Peer and group lists support case-insensitive `--query` searches by display name or ID. Results show recent interactions first and keep duplicate names separate. Configured group names take precedence. Member lists include only observed speakers in that group and prefer their group cards.
-- Current access policies filter results. A separate CLI process reads the last saved snapshot, so recent messages may take a few seconds to appear. Use the full `qqbot:c2c:…` or `qqbot:group:…` address to send. Member IDs are scoped to their group and cannot be used as direct chat addresses.
+- Current access policies filter results. A separate CLI process reads the last saved snapshot, so recent messages may take a few seconds to appear. The full delivery addresses are `qqbot:c2c:…` and `qqbot:group:…`. Member IDs are scoped to their group and cannot be used as direct chat addresses.
+
+### Resolve a destination by name
+
+```bash
+openclaw channels resolve --channel qqbot --account default "Design" "@Alice" --json
+openclaw channels resolve --channel qqbot --kind user "Alice"
+openclaw message send --channel qqbot --target "#Design" --message "test" --dry-run
+```
+
+By default, `channels resolve` treats plain names as groups. Use `@name` or `--kind user` for a direct contact. The message tool accepts a unique full name. If a group and a contact share a name, use `#group` or `@name`. Matching ignores case and surrounding whitespace, searches the selected account’s visible local directory and checks outbound policy.
+
+Duplicate names within a type, partial matches and potentially truncated names ending in `...` or `…` require a full address. Member cards do not identify direct contacts. Names can change and cached entries may be stale. Verify the full address before sending sensitive information.
 
 ### Group Chat Configuration
 

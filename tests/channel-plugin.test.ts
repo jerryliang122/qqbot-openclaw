@@ -57,6 +57,11 @@ test('qqbotPlugin has messaging adapter', () => {
   assert.ok(qqbotPlugin.messaging, 'qqbotPlugin should have messaging adapter');
 });
 
+test('qqbotPlugin registers both resolution paths', () => {
+  assert.equal(typeof qqbotPlugin.resolver?.resolveTargets, 'function');
+  assert.equal(typeof qqbotPlugin.messaging?.targetResolver?.resolveTarget, 'function');
+});
+
 test('qqbotPlugin exposes the local directory', () => {
   for (const method of ['self', 'listPeers', 'listGroups', 'listGroupMembers'] as const) {
     assert.equal(typeof qqbotPlugin.directory?.[method], 'function');
