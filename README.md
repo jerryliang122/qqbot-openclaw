@@ -444,6 +444,8 @@ groups.{groupOpenid}.requireMention
 
 #### Additional Group Config Fields
 
+Group context uses `groups.<groupOpenid>.name` (including the `*` fallback) when configured. Otherwise, admitted messages trigger a background lookup. Names are cached in memory per account and AppID for 24 hours and refreshed on the next message after expiry. The group OpenID is shown until the first successful lookup. Failed refreshes keep the previous name and retry with backoff. Routing always uses the OpenID.
+
 Besides `requireMention`, each group supports these settings:
 
 | Field | Type | Default | Description |

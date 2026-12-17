@@ -693,6 +693,7 @@ const REQUIRED_SHARED_KEYS: Array<[string, string]> = [
   ['src/features/access-notice.ts', 'accessNotice.tokenSeq'],
   ['src/features/group-mode-store.ts', 'groupModeStore.store'],
   ['src/features/history-store.ts', 'historyStore'],
+  ['src/features/group-name-cache.ts', 'groupNames.entries'],
   ['src/gateway/group-mode-migration.ts', 'groupModeMigration'],
   ['src/features/inbound-debounce.ts', 'inboundDebounce.debouncers'],
   ['src/features/inbound-debounce.ts', 'inboundDebounce.announced'],

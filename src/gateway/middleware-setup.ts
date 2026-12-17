@@ -25,6 +25,7 @@ import { assembleBody } from '../dispatch/body-assembler.js';
 import { getPersistedRefIndexStore, isQuoteOfBotMessage } from '../features/ref-index-store.js';
 import { createPolicyInjector } from '../middleware/policy-injector.js';
 import { historyBuffer } from '../features/history-store.js';
+import { groupNameLookup } from '../features/group-name-cache.js';
 import { dynamicAccessControl } from '../middleware/access-control.js';
 import { inboundGuard } from '../middleware/inbound-guard.js';
 import { c2cTypingIndicator } from '../middleware/typing.js';
@@ -101,6 +102,9 @@ export function setupMiddlewares(bot: QQBot, account: ResolvedQQBotAccount, opts
     accountId: account.accountId,
     getRuntime: opts.getRuntime,
   }));
+
+  // 在 @ 门控前预热，未触发回复的已准入群消息也可更新群名。
+  bot.use(groupNameLookup(account, path => bot.api.get(path)));
 
   // 6. 群聊 @bot 门控（从 ctx.state.policy.group 读取动态配置）
   //    isImplicitMention：引用 bot 出站消息 = 隐式被点名（对齐 telegram

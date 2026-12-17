@@ -131,6 +131,7 @@ const EXPECTED_ORDER = [
   'createPolicyInjector',
   'historyBuffer',
   'dynamicAccessControl',
+  'groupNameLookup',
   'mentionGate',
   'contentSanitizer',
   'rateLimiter',
