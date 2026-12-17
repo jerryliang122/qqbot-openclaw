@@ -1,6 +1,6 @@
 import type { ChannelPlugin } from 'openclaw/plugin-sdk/channel-core';
 import { resolveQQBotAccount } from './config.js';
-import { visibleTargets } from './directory-adapter.js';
+import { directoryScope, visibleTargets } from './directory-adapter.js';
 import { resolveQQBotOutboundTarget } from './outbound/resolve-target.js';
 import { isQQBotTarget, tryParseTarget } from './outbound/target.js';
 
@@ -28,9 +28,14 @@ function createLookup({ cfg, accountId }: Context) {
   return async (input: string, kind?: 'user' | 'group' | 'channel'): Promise<Match> => {
     const raw = input.trim();
     if (!account.enabled || !account.appId) return { note: '账号不可用' };
+    const scope = directoryScope(account);
+    if (!scope.allowed) return { note: '目标不可用' };
     const explicit = tryParseTarget(raw);
     let target: Target;
     if (explicit && /^[a-zA-Z0-9_-]{1,256}$/.test(explicit.targetId)) {
+      if (scope.groupId && (explicit.scope !== 'group' || explicit.targetId !== scope.groupId)) {
+        return { note: '目标不可用' };
+      }
       const group = explicit.scope === 'group';
       target = { id: 'qqbot:' + explicit.scope + ':' + explicit.targetId, kind: group ? 'group' : 'user', name: undefined };
     } else {

@@ -7,6 +7,7 @@
  *   平台扩展互动类型观测（消息反馈、清空会话、主动推送授权等，2026-07 扩容）
  */
 
+import { cleanDisplayName } from '../utils/display-name.js';
 import type { MiddlewareContext, QQBotInboundMessage, InteractionEvent } from '@tencent-connect/qqbot-nodejs';
 import type { PluginRuntime } from 'openclaw/plugin-sdk';
 import type { ResolvedQQBotAccount, InteractionAuthorizeData } from '../types.js';
@@ -68,8 +69,7 @@ export function applyGroupMemberNickname(msg: QQBotInboundMessage): void {
   if (msg.kind !== 'group') return;
   const raw = msg.raw as { author?: { member_nickname?: unknown } } | undefined;
   const nick = raw?.author?.member_nickname;
-  if (typeof nick !== 'string') return;
-  const trimmed = nick.trim();
+  const trimmed = cleanDisplayName(nick);
   if (!trimmed) return;
   msg.senderName = trimmed;
   if (msg.author) msg.author.name = trimmed;
@@ -146,6 +146,7 @@ export async function handleMessage(
       runWithRequestContext(
         {
           accountId: account.accountId,
+          appId: account.appId,
           messageId: msg.messageId,
           openId: msg.senderId,
           target: targetId,

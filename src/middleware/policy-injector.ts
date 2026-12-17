@@ -18,6 +18,7 @@
  * 因此这里算出的完整策略挂在 `ctx.state.roomEventPolicy` 上，dispatch 与
  * body 组装直接复用（见 features/room-event.ts）。
  */
+import { cleanDisplayName } from '../utils/display-name.js';
 import type { Middleware } from '@tencent-connect/qqbot-nodejs';
 import type { ResolvedQQBotAccount } from '../types.js';
 import { resolveGroupConfigFromAccount } from '../config.js';
@@ -58,6 +59,8 @@ export function createPolicyInjector(
 ): Middleware {
   return async (ctx, next) => {
     const msg = ctx.message as any;
+    // 在历史缓冲和正文组装之前校验 SDK 显示名。
+    if (msg.senderName !== undefined) msg.senderName = cleanDisplayName(msg.senderName);
     const scope = msg.kind as 'c2c' | 'group' | 'dm' | 'channel';
 
     // 准入策略结论统一来自 resolveQqbotAccessPolicy（issue #135 单一事实源）：
