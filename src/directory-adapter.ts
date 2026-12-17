@@ -1,0 +1,71 @@
+import type { ChannelDirectoryAdapter, ChannelDirectoryEntry } from 'openclaw/plugin-sdk/channel-contract';
+import { resolveGroupConfigFromAccount, resolveQQBotAccount } from './config.js';
+import { readDirectory } from './features/directory-store.js';
+import { getPairingApi } from './adapter/pairing.js';
+import { resolveQqbotAccessPolicy } from './middleware/access-policy.js';
+import { normalizeAllowFromEntry, normalizeAllowFromList } from './utils/allow-from.js';
+import type { ResolvedQQBotAccount } from './types.js';
+
+type Params = Parameters<NonNullable<ChannelDirectoryAdapter['listPeers']>>[0];
+
+// 记录可能早于当前策略。按入站语义重新过滤，避免展示已经撤销准入的对象。
+async function visibility(account: ResolvedQQBotAccount, peers: boolean) {
+  const policy = resolveQqbotAccessPolicy(account);
+  const mode = peers ? policy.dmMode : policy.groupMode;
+  const entries = peers ? policy.dmAllowFrom : policy.groupAllowFrom;
+  if (mode === 'disabled') return () => false;
+  if (mode === 'open' || !entries.length) return () => true;
+  const allowed = new Set(normalizeAllowFromList(entries));
+  if (mode === 'pairing' && !allowed.has('*')) {
+    const ids = await getPairingApi().readAllowFromStore({ channel: 'qqbot', accountId: account.accountId });
+    for (const id of normalizeAllowFromList(ids)) allowed.add(id);
+  }
+  return (id: string) => allowed.has('*') || allowed.has(normalizeAllowFromEntry(id));
+}
+
+async function list(params: Params, kind: 'c2c' | 'group' | 'member', groupId?: string) {
+  const { cfg, accountId, limit } = params;
+  // OpenClaw 2026.12.10 的 target-resolver 也调用目录，并把唯一的子串命中直接
+  // 当成发送目标。它传 limit: undefined；directory CLI 则传 null 或正整数。
+  // 尚未启用名称寻址，带搜索词的无界隐式查询必须关闭。
+  if (params.query != null && limit === undefined) return [];
+  if (limit != null && (!Number.isSafeInteger(limit) || limit <= 0)) return [];
+  const account = resolveQQBotAccount(cfg, accountId);
+  if (!account.appId || !account.enabled) return [];
+  const visible = await visibility(account, kind === 'c2c');
+  if (kind === 'member' && (!groupId || !visible(groupId))) return [];
+  const query = params.query?.trim().toLowerCase();
+  const rows = await readDirectory(account);
+  const result: ChannelDirectoryEntry[] = [];
+  for (const row of rows.sort((a, b) => b.lastSeen - a.lastSeen)) {
+    if (row.kind !== kind) continue;
+    if (row.kind === 'member') {
+      if (row.groupId !== groupId) continue;
+      // 成员身份仅在本群有效，裸 OpenID 会被出站路径当作私聊地址。
+      result.push({ kind: 'user', id: 'qqbot:member:' + groupId + ':' + row.id,
+        name: row.card || row.name, handle: row.name });
+    } else {
+      if (!visible(row.id)) continue;
+      const id = 'qqbot:' + row.kind + ':' + row.id;
+      const name = row.kind === 'group'
+        ? resolveGroupConfigFromAccount(account, row.id).name.trim() || row.name
+        : row.name;
+      if (query && ![id, name].some(value => value?.toLowerCase().includes(query))) continue;
+      result.push({ kind: row.kind === 'group' ? 'group' : 'user', id, name });
+    }
+    if (limit != null && result.length >= limit) break;
+  }
+  return result;
+}
+
+export const qqbotDirectoryAdapter = {
+  async self({ cfg, accountId }) {
+    const account = resolveQQBotAccount(cfg, accountId);
+    if (!account.appId || !account.enabled) return null;
+    return { kind: 'user', id: 'qqbot:app:' + account.appId, name: account.name || account.accountId };
+  },
+  listPeers: params => list(params, 'c2c'),
+  listGroups: params => list(params, 'group'),
+  listGroupMembers: params => list(params, 'member',
+    params.groupId.trim().replace(/^(?:qqbot:)?group:/i, '')),
+} satisfies ChannelDirectoryAdapter;

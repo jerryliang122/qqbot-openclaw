@@ -27,6 +27,7 @@ import { qqbotSetupWizard } from './setup/surface.js';
 import { qqbotLogin } from './setup/login.js';
 import { createQQBotPluginBase } from './plugin-base.js';
 import { qqbotMessageAdapter } from './message-adapter.js';
+import { qqbotDirectoryAdapter } from './directory-adapter.js';
 import { qqbotMessagingAdapter } from './messaging-adapter.js';
 import { qqbotStatusAdapter } from './status-adapter.js';
 import { qqbotGatewayAdapter } from './gateway-adapter.js';
@@ -363,6 +364,7 @@ export const qqbotPlugin = createChatChannelPlugin({
 
     message: qqbotMessageAdapter,
     messaging: qqbotMessagingAdapter,
+    directory: qqbotDirectoryAdapter,
     status: qqbotStatusAdapter,
     gateway: qqbotGatewayAdapter,
     outbound: qqbotChannelOutbound,

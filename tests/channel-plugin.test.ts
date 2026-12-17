@@ -57,6 +57,12 @@ test('qqbotPlugin has messaging adapter', () => {
   assert.ok(qqbotPlugin.messaging, 'qqbotPlugin should have messaging adapter');
 });
 
+test('qqbotPlugin exposes the local directory', () => {
+  for (const method of ['self', 'listPeers', 'listGroups', 'listGroupMembers'] as const) {
+    assert.equal(typeof qqbotPlugin.directory?.[method], 'function');
+  }
+});
+
 test('qqbotPlugin has status adapter', () => {
   assert.ok(qqbotPlugin.status, 'qqbotPlugin should have status adapter');
 });

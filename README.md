@@ -388,7 +388,20 @@ By default, the plugin connects to QQ via **WebSocket** (outbound connection, no
 
 After access checks and before mention filtering, the plugin records direct contacts, groups and participating members. Each account and AppID pair has a separate file under `~/.openclaw/qqbot/data/directory/`. Records contain OpenIDs, last interaction times and available nicknames, member cards and API group names. Manual group names stay in configuration. The directory excludes message bodies and avatars and keeps group members separate from direct contacts.
 
-Each file holds up to 5,000 recent records. Reads and writes prune entries inactive for 30 days. Writes are normally batched over five seconds. Abrupt shutdown may lose pending updates. To clear the directory, stop the gateway and delete the JSON files in that folder. Directory search and sending by name are not yet available.
+Each file holds up to 5,000 recent records. Reads and writes prune entries inactive for 30 days. Writes are normally batched over five seconds. Abrupt shutdown may lose pending updates. To clear the directory, stop the gateway and delete the JSON files in that folder.
+
+Query local records with OpenClaw. Add `--account <id>` to select a bot or `--json` for structured output.
+
+```bash
+openclaw directory self --channel qqbot
+openclaw directory peers list --channel qqbot --query "Alice" --limit 10
+openclaw directory groups list --channel qqbot --account default
+openclaw directory groups members --channel qqbot --group-id "qqbot:group:<groupOpenid>"
+```
+
+- `self` shows the configured AppID and account name without fetching a live profile.
+- Peer and group lists support case-insensitive `--query` searches by display name or ID. Results show recent interactions first and keep duplicate names separate. Configured group names take precedence. Member lists include only observed speakers in that group and prefer their group cards.
+- Current access policies filter results. A separate CLI process reads the last saved snapshot, so recent messages may take a few seconds to appear. Use the full `qqbot:c2c:…` or `qqbot:group:…` address to send. Member IDs are scoped to their group and cannot be used as direct chat addresses.
 
 ### Group Chat Configuration
 

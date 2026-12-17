@@ -380,7 +380,20 @@ openclaw message send --channel "qqbot" \
 
 插件在准入检查通过后、判断是否需要 @ 之前记录私聊联系人、群和发言成员。每个账号与 AppID 组合使用独立文件，位置为 `~/.openclaw/qqbot/data/directory/`。记录包含 OpenID、最后交互时间、可用的昵称、群名片和 API 返回的群名。手动群名仍由配置管理。通讯录不保存消息正文或头像，不将群成员关联为私聊联系人。
 
-每个账号与 AppID 组合最多保留最近 5,000 条记录。读取或写入时清理 30 天未交互的记录。通常每 5 秒合并写入一次，异常退出可能丢失尚未写入的更新。清空通讯录可在停止网关后删除该目录内的 JSON 文件。此功能只做本地记录，尚未开放目录查询或按名称发送。
+每个账号与 AppID 组合最多保留最近 5,000 条记录。读取或写入时清理 30 天未交互的记录。通常每 5 秒合并写入一次，异常退出可能丢失尚未写入的更新。清空通讯录可在停止网关后删除该目录内的 JSON 文件。
+
+使用 OpenClaw 原生目录查询本地记录。加 `--account <账号>` 选择机器人，加 `--json` 查看结构化结果。
+
+```bash
+openclaw directory self --channel qqbot
+openclaw directory peers list --channel qqbot --query "Alice" --limit 10
+openclaw directory groups list --channel qqbot --account default
+openclaw directory groups members --channel qqbot --group-id "qqbot:group:<groupOpenid>"
+```
+
+- `self` 显示配置的 AppID 与账号名称，不请求线上资料。
+- 私聊和群列表可用 `--query` 按显示名或 ID 搜索，忽略大小写。结果按最近交互时间倒序排列，重名对象分别列出。群名优先使用手动配置。群成员列表只包含该群已记录的发言人，优先显示群名片。
+- 查询会按当前准入策略过滤。独立 CLI 读取已落盘的数据，刚收到的消息可能要等几秒才可见。仅私聊和群列表中的 `qqbot:c2c:…`、`qqbot:group:…` 是发送地址。请使用完整地址发送，勿将群成员 ID 当作私聊地址。
 
 ### 群聊配置
 
