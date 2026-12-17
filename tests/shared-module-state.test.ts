@@ -695,6 +695,7 @@ const REQUIRED_SHARED_KEYS: Array<[string, string]> = [
   ['src/features/history-store.ts', 'historyStore'],
   ['src/features/group-name-cache.ts', 'groupNames.entries'],
   ['src/features/directory-store.ts', 'directory.stores'],
+  ['src/request-context.ts', 'requestContext.storage'],
   ['src/gateway/group-mode-migration.ts', 'groupModeMigration'],
   ['src/features/inbound-debounce.ts', 'inboundDebounce.debouncers'],
   ['src/features/inbound-debounce.ts', 'inboundDebounce.announced'],

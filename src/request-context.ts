@@ -6,6 +6,7 @@
  * 作用域内的所有异步代码（包括 AI agent 调用、tool execute）
  * 都能通过 getRequestContext() 安全地拿到当前请求的上下文。
  */
+import { sharedState } from './utils/shared-state.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
 export interface RequestContext {
@@ -13,13 +14,15 @@ export interface RequestContext {
   target: string;
   /** 当前请求的 QQBot 账户 ID（多账户场景） */
   accountId?: string;
+  appId?: string;
   /** 当前消息 ID */
   messageId?: string;
   /** 发送者 open_id */
   openId?: string;
 }
 
-const asyncLocalStorage = new AsyncLocalStorage<RequestContext>();
+// 入站与工具调用可能来自两份插件实例，必须共享同一个异步作用域。
+const asyncLocalStorage = sharedState('requestContext.storage', () => new AsyncLocalStorage<RequestContext>());
 
 /**
  * 在请求级作用域中执行回调

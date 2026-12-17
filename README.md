@@ -403,6 +403,12 @@ openclaw directory groups members --channel qqbot --group-id "qqbot:group:<group
 - Peer and group lists support case-insensitive `--query` searches by display name or ID. Results show recent interactions first and keep duplicate names separate. Configured group names take precedence. Member lists include only observed speakers in that group and prefer their group cards.
 - Current access policies filter results. A separate CLI process reads the last saved snapshot, so recent messages may take a few seconds to appear. The full delivery addresses are `qqbot:c2c:…` and `qqbot:group:…`. Member IDs are scoped to their group and cannot be used as direct chat addresses.
 
+#### Directory access in group chats
+
+During a group request, directory queries and name resolution only expose the current group and its observed speakers for the same account and AppID. Other groups and direct contacts are hidden. External names are display data. Names containing control characters, bidirectional controls or forged role tags are ignored.
+
+This restriction depends on the inbound request context. Standalone CLI commands, scheduled jobs and calls outside that context use account policy. Explicit delivery addresses still follow outbound policy. Keep shell access and directory files out of reach of untrusted groups.
+
 ### Resolve a destination by name
 
 ```bash

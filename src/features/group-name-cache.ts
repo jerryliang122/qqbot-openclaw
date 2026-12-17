@@ -1,3 +1,4 @@
+import { cleanDisplayName } from '../utils/display-name.js';
 import type { Middleware } from '@tencent-connect/qqbot-nodejs';
 import { sharedState } from '../utils/shared-state.js';
 import type { ResolvedQQBotAccount } from '../types.js';
@@ -36,8 +37,8 @@ export async function refreshGroupName(
   try {
     const info = await get('/v2/groups/' + groupId + '/info');
     const raw = (info as { group_name?: unknown } | null)?.group_name;
-    const name = typeof raw === 'string' ? raw.trim() : '';
-    if (!name || name.length > 256 || /[\x00-\x1f\x7f\u2028\u2029]/.test(name)) {
+    const name = cleanDisplayName(raw);
+    if (!name) {
       throw new Error('Invalid group name');
     }
     entry.name = name;

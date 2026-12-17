@@ -5,22 +5,35 @@ import { getPairingApi } from './adapter/pairing.js';
 import { resolveQqbotAccessPolicy } from './middleware/access-policy.js';
 import { normalizeAllowFromEntry, normalizeAllowFromList } from './utils/allow-from.js';
 import type { ResolvedQQBotAccount } from './types.js';
+import { getRequestContext } from './request-context.js';
+
+// 只使用入站作用域，不允许工具参数指定来源。独立 CLI 沿用账号级视图。
+export function directoryScope(account: ResolvedQQBotAccount) {
+  const ctx = getRequestContext();
+  if (!ctx?.target.startsWith('qqbot:group:')) return { allowed: true };
+  const groupId = ctx.target.slice('qqbot:group:'.length);
+  const allowed = !!groupId && ctx.accountId === account.accountId && ctx.appId === account.appId;
+  return { allowed, groupId };
+}
 
 type Params = Parameters<NonNullable<ChannelDirectoryAdapter['listPeers']>>[0];
 
 // 记录可能早于当前策略。按入站语义重新过滤，避免展示已经撤销准入的对象。
 async function visibility(account: ResolvedQQBotAccount, peers: boolean) {
+  const scope = directoryScope(account);
+  if (!scope.allowed || (scope.groupId && peers)) return () => false;
+  const inScope = (id: string) => !scope.groupId || id === scope.groupId;
   const policy = resolveQqbotAccessPolicy(account);
   const mode = peers ? policy.dmMode : policy.groupMode;
   const entries = peers ? policy.dmAllowFrom : policy.groupAllowFrom;
   if (mode === 'disabled') return () => false;
-  if (mode === 'open' || !entries.length) return () => true;
+  if (mode === 'open' || !entries.length) return inScope;
   const allowed = new Set(normalizeAllowFromList(entries));
   if (mode === 'pairing' && !allowed.has('*')) {
     const ids = await getPairingApi().readAllowFromStore({ channel: 'qqbot', accountId: account.accountId });
     for (const id of normalizeAllowFromList(ids)) allowed.add(id);
   }
-  return (id: string) => allowed.has('*') || allowed.has(normalizeAllowFromEntry(id));
+  return (id: string) => inScope(id) && (allowed.has('*') || allowed.has(normalizeAllowFromEntry(id)));
 }
 
 function targetEntry(account: ResolvedQQBotAccount, row: { kind: 'group' | 'c2c'; id: string; name?: string }) {
@@ -32,6 +45,7 @@ function targetEntry(account: ResolvedQQBotAccount, row: { kind: 'group' | 'c2c'
 
 // 同批解析共享一份快照，跨类型检查重名时不受显示列表的 limit 影响。
 export async function visibleTargets(account: ResolvedQQBotAccount) {
+  if (!directoryScope(account).allowed) return [];
   const [peers, groups, rows] = await Promise.all([
     visibility(account, true), visibility(account, false), readDirectory(account),
   ]);
@@ -50,6 +64,8 @@ async function list(params: Params, kind: 'c2c' | 'group' | 'member', groupId?: 
   if (limit != null && (!Number.isSafeInteger(limit) || limit <= 0)) return [];
   const account = resolveQQBotAccount(cfg, accountId);
   if (!account.appId || !account.enabled) return [];
+  const scope = directoryScope(account);
+  if (!scope.allowed || (scope.groupId && kind === 'c2c')) return [];
   const visible = await visibility(account, kind === 'c2c');
   if (kind === 'member' && (!groupId || !visible(groupId))) return [];
   const query = params.query?.trim().toLowerCase();
@@ -76,7 +92,7 @@ async function list(params: Params, kind: 'c2c' | 'group' | 'member', groupId?: 
 export const qqbotDirectoryAdapter = {
   async self({ cfg, accountId }) {
     const account = resolveQQBotAccount(cfg, accountId);
-    if (!account.appId || !account.enabled) return null;
+    if (!account.appId || !account.enabled || !directoryScope(account).allowed) return null;
     return { kind: 'user', id: 'qqbot:app:' + account.appId, name: account.name || account.accountId };
   },
   listPeers: params => list(params, 'c2c'),

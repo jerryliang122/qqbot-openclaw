@@ -1,3 +1,4 @@
+import { cleanDisplayName } from '../utils/display-name.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -22,12 +23,6 @@ function validId(value: unknown): value is string {
   return typeof value === 'string' && /^[a-zA-Z0-9_-]{1,256}$/.test(value);
 }
 
-function clean(value: unknown): string | undefined {
-  if (typeof value !== 'string') return;
-  const text = value.trim();
-  return text && text.length <= 256 && !/[\x00-\x1f\x7f\u2028\u2029]/.test(text) ? text : undefined;
-}
-
 function key(row: Contact): string {
   return JSON.stringify([row.kind, row.kind === 'member' ? row.groupId : null, row.id]);
 }
@@ -39,8 +34,8 @@ function parse(value: unknown, now: number): Contact | undefined {
   const { kind, id, groupId, lastSeen } = v;
   if (!validId(id) || typeof lastSeen !== 'number' || !Number.isSafeInteger(lastSeen)
     || lastSeen > now || now - lastSeen >= TTL) return;
-  const name = clean(v.name);
-  if (kind === 'member' && validId(groupId)) return { kind, id, groupId, name, card: clean(v.card), lastSeen };
+  const name = cleanDisplayName(v.name);
+  if (kind === 'member' && validId(groupId)) return { kind, id, groupId, name, card: cleanDisplayName(v.card), lastSeen };
   if (kind === 'group' || kind === 'c2c') return { kind, id, name, lastSeen };
 }
 
@@ -59,7 +54,7 @@ export class DirectoryStore {
     const id = key(row);
     const previous = this.rows.get(id);
     if (previous && previous.lastSeen > row.lastSeen) return;
-    if (!row.name && previous && row.lastSeen - previous.lastSeen < TTL) row.name = previous.name;
+    if (row.kind === 'group' && !row.name && previous && row.lastSeen - previous.lastSeen < TTL) row.name = previous.name;
     this.rows.delete(id);
     this.rows.set(id, row);
     if (this.rows.size > LIMIT) this.rows.delete(this.rows.keys().next().value!);
@@ -192,13 +187,13 @@ export function observeContacts(store: DirectoryStore): Middleware {
   return async (ctx, next) => {
     const msg = ctx.message;
     const author = (msg.raw as { author?: { username?: unknown; member_nickname?: unknown } } | undefined)?.author;
-    const name = clean(author?.username) ?? clean(msg.senderName);
+    const name = cleanDisplayName(author?.username) ?? cleanDisplayName(msg.senderName);
     const lastSeen = Date.now();
     if (msg.kind === 'c2c') {
       store.record({ kind: 'c2c', id: msg.senderId, name, lastSeen });
     } else if (msg.kind === 'group' && validId(msg.groupOpenid)) {
       const groupId = msg.groupOpenid;
-      store.record({ kind: 'member', id: msg.senderId, groupId, name, card: clean(author?.member_nickname), lastSeen });
+      store.record({ kind: 'member', id: msg.senderId, groupId, name, card: cleanDisplayName(author?.member_nickname), lastSeen });
       store.record({ kind: 'group', id: groupId, lastSeen });
     }
     await next();

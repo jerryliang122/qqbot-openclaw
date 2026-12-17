@@ -357,6 +357,7 @@ async function dispatchBatch(params: {
   await runWithRequestContext(
     {
       accountId: handle.accountId,
+      appId: account.appId,
       messageId: carrierMsg.messageId,
       openId: carrierMsg.senderId,
       target: targetId,

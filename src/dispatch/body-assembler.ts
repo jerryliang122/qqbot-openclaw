@@ -16,6 +16,7 @@
  *   - rawBody    → ctxPayload.RawBody / CommandBody（命令解析、审计）
  *   - systemPrompt → ctxPayload.GroupSystemPrompt
  */
+import { cleanDisplayName } from '../utils/display-name.js';
 import type {
   MiddlewareContext,
   QQBotInboundMessage,
@@ -406,8 +407,9 @@ function buildAgentBody(input: {
 
 /** "Nick (openid)" 标签；当 name 已含 id 时避免双重包裹 */
 function formatSenderLabel(name: string | undefined, id: string): string {
-  if (!name) return id;
-  return name.includes(id) ? name : `${name} (${id})`;
+  const label = cleanDisplayName(name)?.replaceAll('[', '［').replaceAll(']', '］');
+  if (!label) return id;
+  return label.includes(id) ? label : `${label} (${id})`;
 }
 
 /** webBody 外层 envelope 渲染 */
