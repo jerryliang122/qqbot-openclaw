@@ -16,15 +16,10 @@ import type { ResolvedQQBotAccount } from '../types.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
 import { buildEnvelope } from './envelope-builder.js';
 import { assembleBody, type AssembledBody } from './body-assembler.js';
+import { createReplyDelivery } from './reply-delivery.js';
 import { sendText, getGateway } from '../outbound/outbound-service.js';
-import { sendMedia } from '../outbound/media-send.js';
-import { deliverReply, type DeliverPayload, type DeliverInfo, type DeliverContext } from '../outbound/deliver-pipeline.js';
-import { filterDeliveredMedia, forwardMediaUrls } from '../outbound/media-forward.js';
 import { buildCtxPayload } from './ctx-builder.js';
 import { resolveIngressEvidence, resolveAccessPolicyInput } from './ingress-evidence.js';
-import { createSyncDeliveryScope, type DeliveryResult, type SyncDeliveryScope } from './delivery-settlement.js';
-
-import { DeliverDebouncer } from '../outbound/debounce.js';
 import { StreamingController, shouldUseStreaming } from '../outbound/streaming-controller.js';
 import { ProgressCardPublisher } from '../outbound/progress-card-publisher.js';
 import { getAdapters, type RuntimeAdapters } from '../adapter/resolve.js';
@@ -32,12 +27,9 @@ import { clearGroupHistory, trimGroupHistoryAfterLastBot } from '../features/his
 import { shortId, sessionKeyDigest, shortTarget } from '../utils/redaction.js';
 import { sharedState } from '../utils/shared-state.js';
 import {
-  isAskUserPayload,
-  isNonSingleAskUserPayload,
   markSingleQuestionResolved,
   findPendingSingleQuestionByConversation,
 } from '../features/question-helpers.js';
-import { deliverAskUser } from '../features/question-flow.js';
 import { resolveGroupConfigFromAccount, resolveMentionPatterns, resolveProgressCardConfig } from '../config.js';
 import { detectEventMention, matchesNamePattern } from '../utils/mention.js';
 import {
@@ -149,7 +141,6 @@ function combineAbortSignals(
   return controller.signal;
 }
 
-
 /**
  * 把持久化入站的 claim lifecycle 映射到回复车道的 turnAdoptionLifecycle。
  *
@@ -219,7 +210,6 @@ export function buildIngressBoundAdoptionLifecycle(params: {
     },
   };
 }
-
 
 /** dispatchToOpenClaw 可选行为开关（c2c 防抖 admission 信号等） */
 export interface DispatchToOpenClawOptions {
@@ -625,45 +615,6 @@ export async function dispatchToOpenClaw(
   // TTS 扩展点探测（runtime.tts / runtimeContexts），非核心 channel API
   const ttsRuntime = (runtime as any)?.tts ?? (runtime as any)?.channel?.runtimeContexts?.get?.('tts'); // @adapter-bypass: TTS extension point probe
 
-  const debounceConfig = account.config?.deliverDebounce;
-  const debouncer = debounceConfig?.enabled !== false
-    ? new DeliverDebouncer(debounceConfig, async (targetId, mergedText) => {
-        const result = await sendText({ to: targetId, text: mergedText, accountId: account.accountId, replyToId: envelope.messageId, account });
-        trackOutbound(result, 'debounce');
-        // 结果回传给首条入队方（enqueue 在 flush 后 resolve），计数口径不变
-        return result;
-      }, dlog)
-    : undefined;
-
-  const deliverCtx: DeliverContext = {
-    qualifiedTarget,
-    accountId: account.accountId,
-    replyToId: envelope.messageId,
-    chatScope: envelope.chatScope === 'group' ? 'group' : 'direct',
-    cfg,
-    debouncer: debouncer?.enabled ? debouncer : undefined,
-    // opts.auxiliary 由收集器包装消费（辅助提示不进正文 content）；base 层只透传
-    sendText: (to, text, _opts) => sendText({ to, text, accountId: account.accountId, replyToId: envelope.messageId, account })
-      .then((result) => trackOutbound(result, 'deliverCtx.sendText')),
-    sendMedia: (to, source, opts) => sendMedia({
-      to,
-      source,
-      text: opts?.text ?? '',
-      replyToId: envelope.messageId,
-      accountId: account.accountId,
-      agentId: route.agentId,
-      log: deliverCtx.log,
-    }).then((result) => trackOutbound(result, 'deliverCtx.sendMedia')),
-    textToSpeech: ttsRuntime?.textToSpeech
-      ? (params) => ttsRuntime.textToSpeech(params)
-      : undefined,
-    audioFileToSilkBase64: ttsRuntime?.audioFileToSilkBase64
-      ? (audioPath: string) => ttsRuntime.audioFileToSilkBase64(audioPath)
-      : undefined,
-    log: log?.child('deliver'),
-    agentId: route.agentId ?? 'default',
-  };
-
   const streamingEnabled = shouldUseStreaming(
     account,
     envelope.chatScope === 'group' ? 'group' : 'c2c',
@@ -676,412 +627,6 @@ export async function dispatchToOpenClaw(
   if (streamingController) {
     dlog?.debug(`streaming enabled for ${envelope.senderId}`);
   }
-
-  /**
-   * 已认领的尾巴文本（同一 dispatch 生命周期内）。
-   *
-   * 两个重叠的 final 投递会在任一排队的 finalize() 执行前各自读到 parked；
-   * 最后一个 stream 段此前已封口时 absorbFinalText 无法在没有 session 的
-   * 情况下推进差量基准 → 两个回调算出**同一份** remainder 并各发一次
-   * （usage footer 发两遍，PR #81 评审 N8）。认领制：发送前先登记，同一
-   * remainder 只发一次。
-   */
-  const claimedFinalTails = new Set<string>();
-
-  /**
-   * 流式 final 尾巴差量补发（usage footer 等，PR #81 评审 L3 抽取）。
-   * 两处消费——park 场景 deliver 回调内 / dispatch 末尾兜底——共用同一实现，
-   * 防止两份四条件逻辑各自演化分叉。调用方负责各自的门控条件
-   * （!aborted / !shouldSuppressFinalTailFallback 等）。返回是否实际发送。
-   *
-   * sendText 失败返回 {error} 而**不抛错**：不检查就是把失败当成功——parked
-   * 场景 dispatch 已收尾，末尾兜底不会再跑，footer 就此静默丢失
-   * （PR #81 评审 N5）。失败重试一次，仍失败记 ERROR 并返回 false。
-   */
-  const sendFinalTailRemainder = async (finalText: string, via: string): Promise<boolean> => {
-    if (!streamingController) return false;
-    const remainder = streamingController.computeUnsentRemainder(finalText).trim();
-    if (!remainder) return false;
-    if (claimedFinalTails.has(remainder)) {
-      dlog?.info(`[stream-final] ${via} skipped: tail already claimed chars=${remainder.length}`);
-      return false;
-    }
-    claimedFinalTails.add(remainder);
-    dlog?.info(`[stream-final] ${via} chars=${remainder.length}`);
-    for (let attempt = 1; attempt <= 2; attempt++) {
-      try {
-        const result = await deliverCtx.sendText(qualifiedTarget, remainder);
-        if (!result.error) return true;
-        dlog?.warn(`[stream-final] ${via} send failed (attempt ${attempt}/2): ${String(result.error)}`);
-      } catch (err) {
-        dlog?.warn(
-          `[stream-final] ${via} send threw (attempt ${attempt}/2): ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
-    dlog?.error(`[stream-final] ${via} tail dropped after retries chars=${remainder.length}`);
-    return false;
-  };
-
-  const deliveredMediaUrls = new Set<string>();
-  const deliveredTexts = new Set<string>();
-  // 流式 turn 的 final payload 文本暂存：框架把 usage footer（/usage tokens|full）
-  // 等追加在 final 文本尾部（框架 appendUsageLine），流式增量永不包含——
-  // 收尾后按前缀差量补发未流出部分（见 dispatch 末尾 [stream-final] 段）
-  let pendingStreamFinalText: string | undefined;
-  let deliverErrorCount = 0;
-  // 流式收尾时因 turn 被取消而主动 abort（PR #81 复审 R2）：此状态下用户
-  // 主动放弃了本轮，不应再发「失败兜底」消息（那是对一次被取消的回复的噪声）
-  let streamingCancelled = false;
-  // 出站发送成功/失败计数：deliver-pipeline 对 sendText {error} 只记日志不抛错，
-  // 这里在 dispatch 拥有的发送闭包边界上统计，作为"用户是否收到可见回复"的判据。
-  let outboundSendOk = 0;
-  let outboundSendFail = 0;
-  const trackOutbound = <T extends { error?: string }>(result: T, via: string): T => {
-    if (result.error) {
-      outboundSendFail++;
-      dlog?.error(`outbound send failed via ${via}: ${String(result.error)}`);
-    } else {
-      outboundSendOk++;
-    }
-    return result;
-  };
-
-  /**
-   * deliver 回调（两个分支共用）。
-   *
-   * 失败语义（对齐 telegram）：捕获后计数并记录日志，不中断后续 payload；
-   * dispatch 结束后若 (deliver 失败 || dispatch 抛错) 且用户未收到任何可见回复，
-   * 发送兜底消息，避免静默失败。
-   *
-   * 投递结果回传（v1.2）：同步发送路径按「本次调用内实际发生的事」回传结算
-   * 对象（结算规则见 resolveDeliveryResult）；防抖窗口首条文本在 deliver 返回
-   * 前已实际发出（enqueue 在 flush 后 resolve），其结果如实回传；并入窗口的
-   * 后续文本、流式承接等结算时刻结果未知的路径维持 undefined；ask_user 问题卡
-   * 成功经 recordCard 登记走规则 1（审查 blocker 修复——直发不经收集器，此前
-   * 被规则 6 误判「有意不发」）。（框架记 delivered，与改动前一致）。v1 不使用
-   * 框架 finalization：本通道没有「返回时发送尚未发生、之后能拿到结果」的场景
-   * ——是否用 finalization 承接并入窗口的后续文本属后续设计，须单测验证时序
-   * 后再定。
-   */
-  const deliverHandler = async (payload: DeliverPayload, info?: DeliverInfo): Promise<DeliveryResult | undefined> => {
-    // 按调用作用域收集：多次 deliver 调用可能交错，禁止用模块级「当前调用」变量
-    const delivery = createSyncDeliveryScope(deliverCtx);
-    // deliver 抛错 ⇒ 异常直接上抛给框架（结算语义由抛出的错误类型决定，见
-    // outbound/send-failure.ts 的三态分类）⇒ **不会**走到下面的 resolve()。
-    // （此前这里有一处 `if (delivery.threw) return undefined;`——不可达的死代码：
-    // 置位 threw 的 catch 块末尾必定 rethrow。）
-    await deliverPayloadOnce(payload, info, delivery);
-    return delivery.resolve();
-  };
-
-  /** deliver 主体：与拆分前逐行等价，只有 deliverCtx 引用改走 delivery.ctx */
-  const deliverPayloadOnce = async (
-    payload: DeliverPayload,
-    info: DeliverInfo | undefined,
-    delivery: SyncDeliveryScope,
-  ): Promise<void> => {
-    /**
-     * 「ask_user 题卡发送失败 ⇒ 纯文本兜底需要真的发出去」标志（issue #208 残余面）。
-     *
-     * ask_user 的问题卡走框架的 **block reply**（队列 key 'block' ⇒ deliver 的
-     * `info.kind === 'block'`），而流式早退块里承接文本的分支**只认 'final'**
-     * ⇒ `kind='block'` 的兜底正文没有任何承接路径，被早退整体越过 ⇒ 用户
-     * 看不到问题（卡没发出、兜底也没发出）。
-     *
-     * 标志语义：
-     * - **函数内局部**（每次 deliver 调用新建）⇒ 天然无跨调用泄漏；
-     * - **只在题卡发送失败时置位** ⇒ 题卡成功的路径早退行为一字不变
-     *   （守卫不能被永久旁路）；
-     * - 置位后流式早退**放行**到默认路径 ⇒ 兜底正文经 `deliverReply` 发出
-     *   （保留分块 / 防抖 / 媒体失败提示，不另开发送通道）。
-     */
-    let questionFallbackPending = false;
-    try {
-      const kind = (info as any)?.kind as string | undefined;
-      // **本次实际投递的正文**（issue #208）：ask_user 题卡发送失败后的纯文本
-      // 兜底会把它重渲成中文卡文（payload.text 随之改写）⇒ 此变量必须跟着
-      // 改写同步更新，否则下游（去重集合 / 结算 content / 流式吸收）拿到的
-      // 仍是框架英文原文。
-      let text = payload.text?.trim() ?? '';
-      const hasMedia = !!(payload.mediaUrl || payload.mediaUrls?.length);
-      dlog?.debug(`deliver kind=${kind ?? 'none'} textLen=${text.length} voice=${!!payload.audioAsVoice} media=${hasMedia}`);
-
-      /**
-       * 登记「已送达（或已排期）」的正文到去重集合（issue #207）。
-       *
-       * 只有**确实会送达**的文本才登记：失败/没发出去的文本进了集合，后续同
-       * 文本的 final 会命中去重跳过（「同文本已发过」）——但「已可见」这个前提
-       * 并不成立，用户永远收不到那条回复（框架还会把它记成 delivered）。
-       *
-       * 证据取自本次调用的收集器：
-       * - `deliveredBodyTexts`：**成功发出**的正文（辅助提示如「媒体发送失败」
-       *   不在此列）；
-       * - `queuedBodyTexts`：**已排期**的正文（并入防抖窗口，窗口到期才真发送）——
-       *   还没发出去，但它已经在队列里，按「会送达」处理（否则同一段文字会在
-       *   窗口里出现两次）；
-       * - `voiceDelivered`：正文以**语音条**形态送达（不经 ctx.sendText，不进
-       *   `deliveredBodyTexts`）。
-       */
-      const markDeliveredText = (value: string, voiceDelivered = false): void => {
-        if (!value) return;
-        if (delivery.deliveredBodyTexts.includes(value)) {
-          deliveredTexts.add(value);
-          return;
-        }
-        if (delivery.queuedBodyTexts.includes(value)) {
-          deliveredTexts.add(value);
-          return;
-        }
-        if (voiceDelivered) deliveredTexts.add(value);
-      };
-
-      // Progress card：正文级投递开始（final/媒体/ask_user/审批等；kind 'tool'
-      // 是 verbose 工具进度通知，不算）后停止卡片发布，并等待 in-flight 的
-      // 卡片发送落地再放行正文——保证卡片永不晚于答案
-      if (progressPublisher && kind !== 'tool') {
-        progressPublisher.stop(`deliver kind=${kind ?? 'none'}`);
-        await progressPublisher.drain();
-      }
-
-      // 题卡失败时必须让 block 正文穿过流式早退，保留原有去重和结算路径。
-      const candidate = payload as Parameters<typeof isAskUserPayload>[0];
-      if (text && (isAskUserPayload(candidate) || isNonSingleAskUserPayload(candidate))) {
-        const outcome = await deliverAskUser({
-          ask: candidate.channelData.askUser, text, account, peerId,
-          scope: envelope.chatScope === 'group' ? 'group' : 'c2c',
-          to: qualifiedTarget, anchorMsgId: envelope.messageId, sessionKey: route.sessionKey,
-          signal: combinedAbortSignal, stream: streamingController, log: dlog,
-          onStreamSend: () => { delivery.unobserved = true; },
-          onCard: (result) => {
-            delivery.recordCard(result);
-            outboundSendOk++;
-          },
-          hasSent: () => outboundSendOk > 0,
-        });
-        if (outcome.kind === 'handled') return;
-        if (outcome.kind === 'fallback') {
-          outboundSendFail++;
-          questionFallbackPending = true;
-          text = outcome.text;
-          payload = { ...payload, text };
-        }
-      }
-
-      // ── 1. block: 媒体/语音立即发送，文本留给流式 ──
-      // 注：static 模式已显式 disableBlockStreaming:true，kind:'block' 不会再触发；
-      // 此分支保留以兼容 stream 模式与未来变化。
-      if (kind === 'block') {
-        if (payload.audioAsVoice) {
-          // 已取消的 turn 不发语音（TTS 合成 + 投递都是耗时操作，取消后仍发
-          // 等于把用户已经放弃的回复推过去——PR #81 复审 R1）
-          if (!combinedAbortSignal.aborted) {
-            const voiceSendsBefore = delivery.mediaSends;
-            try {
-              await deliverReply(payload, info, delivery.ctx);
-            } finally {
-              // 语音条已送达 ⇒ 这段正文已以语音形态可见 ⇒ 登记去重集合
-              // （issue #207 的「确实送达」口径：语音不经 ctx.sendText，不进
-              //  deliveredBodyTexts，这里按媒体发送计数判定）
-              const voiceDelivered = delivery.mediaSends > voiceSendsBefore;
-              markDeliveredText(text, voiceDelivered);
-            }
-          }
-        } else if (!combinedAbortSignal.aborted) {
-          // 已取消的 turn 不发附件（PR #81 评审 N3：取消后仍收到媒体）
-          outboundSendFail += await forwardMediaUrls(payload, delivery.ctx, deliveredMediaUrls, dlog, combinedAbortSignal);
-        }
-      }
-
-      // ── 2. 流式路径：流式已启动且未降级 -> 跳过静态发送 ──
-      // 例外：isError payload（agent run 失败通知）必须落到默认路径发出。
-      // 失败文案从未进入流式通道（模型死在半路），「final 已由流式发过」的
-      // 去重假设不成立——早退 return 会把通知吞掉，用户只见首分片后静默
-      // （issue #8：静态流式首分片 1062 字符已发，模型超时后无任何提示）。
-      //
-      // ⚠️ 例外二：ask_user 题卡失败后的**纯文本兜底**（issue #208 残余面）。
-      // 题卡走 block reply（`kind='block'`），而本块内承接文本的分支**只认
-      // 'final'** ⇒ 兜底正文没有任何承接路径，被早退整体越过 ⇒ 用户看不到
-      // 问题。`questionFallbackPending` 置位时**放行**到默认路径，由
-      // `deliverReply` 把兜底正文发出去（不另开发送通道：分块 / 防抖 /
-      // 媒体失败提示全部保留）。
-      //
-      // ⚠️ 这里**不清** `delivery.unobserved`：它在题卡发送**之前**（单题约
-      // `:895/:898`、多题约 `:1029/:1032`）就已置位，本行的置位只是重复；
-      // 结算语义保持「成功走规则 1（visibleReplySent:true）/ 失败仍走规则 4
-      // （undefined）」——为了走到规则 5 而清 `unobserved` 会误伤前置流式文本
-      // 的「结果未知」语义。
-      if (
-        streamingController?.hasStarted
-        && !streamingController?.shouldFallbackToStatic
-        && !questionFallbackPending
-      ) {
-        // 本次调用把文本发送委托给了流式控制器（absorbFinalText / flushSegment /
-        // finalize / closeSegment / sendFinalTailRemainder 都在本块内）——那些
-        // 发送不在收集器视野，结算时刻不能断言「不可见」（resolveDeliveryResult 规则 4）
-        delivery.unobserved = true;
-        // final 的未流出尾巴（usage footer 等）先**并入流式通道**，与正文合成
-        // 同一条消息（QQ 无消息编辑 API，正文发出后不可追加；telegram 靠编辑
-        // 最终消息实现同样效果）：stream → 前缀增长推入当前流式会话，随
-        // complete 收尾；static → 并入待发缓冲，随 sendStatic 一条发出。
-        // isError payload 走默认路径整段重发，不吸收（会与正文重复）。
-        // 吸收不了的残余场景（终态 / stream 无会话 / static 缓冲已 flush）
-        // 由 dispatch 末尾 [stream-final] 段兜底单独补发。已取消的 turn
-        // （合并 signal 中止）不吸收——取消的回复不应继续增长（finalize
-        // 仍会关闭会话，只是不再追加内容）。
-        if (kind === 'final' && text && payload.isError !== true && !combinedAbortSignal.aborted) {
-          // 观测：framework 确实投递了带文本的 final payload（issue #44 排障的
-          // 决定性事实——没有这条说明问题不在差量对账，而在框架未投递 final）
-          dlog?.info(`[stream-final] payload received chars=${text.length}`);
-          // signal 同时传入：回调入队后、执行前的中止窗口（TOCTOU）在
-          // controller 内重查
-          await streamingController.absorbFinalText(text, { signal: combinedAbortSignal });
-        }
-        if (streamingController.isStaticSendMode) {
-          // static 模式：flush 主路径由 onToolStart 驱动（工具开始前，绕开 SDK
-          // block streaming 的 coalescer，避免 minChars=800/idleMs=1000 buffer 延迟）。
-          // 这里仅兜底：deliver(kind:'tool') 时再 flush 一次（controller 内部去重，
-          // buffer 已空时 flushSegment 无副作用）。
-          if (kind === 'tool') {
-            await streamingController.flushSegment({ signal: combinedAbortSignal });
-          }
-          // park 补位（issue #80）：dispatch 已收尾（inboundRun 因 follow-up 注入
-          // 提前 resolve，controller 被 park 而非终态化），不会再有「dispatch 末尾
-          // 的 finalize」——final 是这个 delivery context 的最后一个事件，上方
-          // absorb 已把终稿并入缓冲，此处补位收尾把最后一段发出。
-          // 已取消的 turn 不补位（评审意见 3）：取消的回复不应再发出内容。
-          if (kind === 'final' && streamingController.parked && !combinedAbortSignal.aborted) {
-            await streamingController.finalize();
-            // 补位收尾发送失败（sendStatic 抛错 → failed）：终稿未送达，且
-            // dispatch 已 return、末尾差量/失败兜底都不会再跑——落回默认路径
-            // 整段补发（评审意见 1；isError 本就自然走默认路径，不在此重复）
-            if (streamingController.currentPhase === 'failed' && text && payload.isError !== true) {
-              dlog?.warn(`parked finalize send failed — delivering final via default path chars=${text.length}`);
-              const rescuePayload = filterDeliveredMedia(payload, deliveredMediaUrls);
-              const rescueMediaBefore = delivery.mediaSends;
-              try {
-                await deliverReply(rescuePayload, info, delivery.ctx);
-              } finally {
-                const voiceDelivered = payload.audioAsVoice === true && delivery.mediaSends > rescueMediaBefore;
-                markDeliveredText(text, voiceDelivered);
-              }
-              return;
-            }
-          }
-          // 其余情况 static 模式不 finalize（finalize 会进入终态并造成后续丢失）
-        } else if (kind === 'tool') {
-          // stream 模式：工具调用 = **段边界**（工具执行前模型的文本已经说完）
-          // → 封口当前段（收尾这条消息），**不终止整轮**：工具返回后的正文
-          // 另起一条消息完整送达。旧实现在这里直接 finalize（进入终态），
-          // 工具后的整段正文既不进缓冲又算不出差量 → 静默丢失
-          // （issue #67 的丢内容面）。
-          await streamingController.closeSegment('tool_call', { signal: combinedAbortSignal });
-        } else if (kind === 'final') {
-          // stream 模式：**仅**在终稿时收尾整轮。段边界由框架
-          // onAssistantMessageStart（+ 工具调用）驱动。
-          // 快照 park 状态：finalize 的终态转移会清掉 _parked（评审 L1），
-          // 下方补发门控须用进入分支前的值
-          const wasParked = streamingController.parked;
-          await streamingController.finalize();
-          // park 场景（issue #80）：dispatch 已 return，末尾 [stream-final] 差量
-          // 兜底不会再跑——final 的未流出尾巴（usage footer 等）在此直接补发。
-          // 覆盖「上一段已封口、无活动会话，absorb 接不住 extension」的残余
-          // 路径（评审意见 5）；非 park 时 dispatch 末尾兜底仍兜得住（absorb
-          // 已把尾巴推入会话时 remainder 为空串，不会重复发送）。
-          // isError payload 不补尾巴：它随后由默认路径整段发出（正文 + 错误
-          // 提示），先发尾巴再发整段 = 用户看到两份内容（PR #81 评审 N6）。
-          if (
-            wasParked && text
-            && payload.isError !== true
-            && !combinedAbortSignal.aborted
-            && !streamingController.shouldSuppressFinalTailFallback
-          ) {
-            await sendFinalTailRemainder(text, 'parked late tail');
-          }
-        }
-        // 流式早退前转发 final/tool 携带的媒体（评审意见 4）：早退 return 后
-        // 默认路径（含媒体发送）不可达，不在此转发即丢失。block 媒体已在上方
-        // kind==='block' 分支转发；deliveredMediaUrls 去重防双重发送，失败
-        // 不标记（forwardMediaUrls 内处理）并计入失败统计（评审 M1）。
-        if ((kind === 'final' || kind === 'tool') && !combinedAbortSignal.aborted) {
-          // 已取消的 turn 不发附件（PR #81 评审 N3：取消后仍收到媒体）
-          outboundSendFail += await forwardMediaUrls(payload, delivery.ctx, deliveredMediaUrls, dlog, combinedAbortSignal);
-        }
-        if (payload.isError === true) {
-          dlog?.info(`run-failure notice bypasses streaming dedup (kind=${kind ?? 'none'} textLen=${text.length})`);
-        } else if (!streamingController.shouldFallbackToStatic) {
-          // final 文本暂存：absorbFinalText 未能并入（终态 / stream 无会话 /
-          // static 缓冲已 flush 后重算仍有增量等）的残余场景，由 dispatch
-          // 末尾 [stream-final] 段按前缀差量兜底单独补发。
-          // ⚠️ parked 场景（dispatch 已 return）此暂存无人消费——消费者在
-          // dispatch 尾部、早已跑完；尾巴已由上方 parked 分支就地补发。这里
-          // 是为非 parked 路径维持既有契约，读起来别误当「已被覆盖」
-          // （PR #81 评审 L2）
-          if (kind === 'final' && text) {
-            pendingStreamFinalText = text;
-          }
-          return;
-        } else {
-          dlog?.warn(`streaming fallback to static`);
-        }
-      }
-
-      // ── 3. 文本去重：同文本已发过 -> 跳过 ──
-      if (kind === 'final' && !hasMedia && text && deliveredTexts.has(text)) {
-        // 内容已在此前调用中发出并可见 ⇒ **不属「有意不发」**：置位 dedupSkipped
-        // 让结算回 undefined（框架维持 delivered 记法）。若判 suppression，框架
-        // 账本会把该 final 结算成 missing（issue #205 审查 major）
-        delivery.dedupSkipped = true;
-        return;
-      }
-
-      // ── 4. tool 媒体：立即转发（static 流式路径已在上方 flush 文本）──
-      if (kind === 'tool') {
-        if (!combinedAbortSignal.aborted) {
-          outboundSendFail += await forwardMediaUrls(payload, delivery.ctx, deliveredMediaUrls, dlog, combinedAbortSignal);
-        }
-        return;
-      }
-
-      // ── 5. 默认路径：过滤已发媒体 + 发送 ──
-      const filteredPayload = filterDeliveredMedia(payload, deliveredMediaUrls);
-      const mediaSendsBefore = delivery.mediaSends;
-      try {
-        await deliverReply(filteredPayload, info, delivery.ctx);
-      } finally {
-        // ⚠️ 只在**确实会送达**时登记（issue #207）：失败文本进集合 ⇒ 后续同
-        // 文本 final 被判「已可见」静默跳过 ⇒ 用户永远收不到那条回复。
-        // 用 finally：部分投递（正文已送达、后续失败）也要登记已送达的那部分。
-        const voiceDelivered = payload.audioAsVoice === true && delivery.mediaSends > mediaSendsBefore;
-        markDeliveredText(text, voiceDelivered);
-      }
-    } catch (err) {
-      deliverErrorCount++;
-      dlog?.error(`deliver error: ${err instanceof Error ? err.message : String(err)}`);
-      // 交给**框架**判定失败语义（issue #194）。
-      //
-      // 抛出的错误类型决定 core 怎么处置本次投递：
-      // - `PlatformMessageNotDispatchedError`（retryable）⇒ 确定没发出去，
-      //   core 保留 pending final delivery（可重试）；
-      // - `PlatformMessageNotDispatchedError`（retryable:false）⇒ 平台/本地
-      //   明确拒绝，终态，core 不再重试注定失败的发送；
-      // - partial-delivery error ⇒ 已发出部分内容，core 记 `partial_failed`
-      //   并保留已接受的消息 id；
-      // - 其它错误 ⇒ 结果不明，core 记 `unknown`（不重试，避免重复投递）。
-      //
-      // 吞掉它 = core 只能看到「不可见」，重试与否全靠猜——这正是 durable
-      // 队列会反复重试注定失败的发送（或丢掉本该重试的发送）的根因。
-      //
-      // 逐 payload 抛出不影响后续 payload：框架的 reply dispatcher 在
-      // **每次 deliver 调用**外层都有 catch（openclaw
-      // `dist/reply-dispatcher-*.mjs` 的 `deliverOnce`），失败只结算本次。
-      //
-      // ⚠️ 这里**不回传结算对象**（不是「undefined」）：异常直接上抛给框架，
-      // 由框架按上面的错误类型结算（此前注释写的「回传 undefined、框架维持
-      // delivered 记法」是过期描述——`delivery.threw` 那条分支本就不可达）。
-      throw err;
-    }
-  };
 
   // Turn adoption lifecycle（群聊/私聊差异化）：
   // - 私聊：exclusive + abortSignal，新消息取消旧消息（用户可"插嘴"）
@@ -1181,6 +726,13 @@ export async function dispatchToOpenClaw(
       })
     : null;
 
+  const replies = createReplyDelivery({
+    account, qualifiedTarget, replyToId: envelope.messageId, isGroup, peerId,
+    agentId: route.agentId, sessionKey: route.sessionKey, cfg, ttsRuntime,
+    streamingController, combinedAbortSignal, progressPublisher,
+    dlog, mediaLog: log?.child('deliver'),
+  });
+
   let dispatchError: unknown;
   const hadDispatchError = () => dispatchError !== undefined;
 
@@ -1240,7 +792,7 @@ export async function dispatchToOpenClaw(
             // core 在每次 deliver 调用前跑 message_sending hook；命中取消时
             // 整条 payload 被抑制（`suppression: cancelled_by_message_sending_hook`），
             // 插件的 deliver 不会被调用——插件**不要**自己再实现一遍该 hook。
-            deliver: deliverHandler,
+            deliver: replies.deliver,
             onError: (err: unknown) => {
               dlog?.error(`delivery error: ${err instanceof Error ? err.message : String(err)}`);
             },
@@ -1358,51 +910,7 @@ export async function dispatchToOpenClaw(
   // Progress card：dispatch 收尾，停止发布（无定时器，纯状态关闭）
   progressPublisher?.dispose();
 
-  // 流式收尾：**取消感知的 finalize**（PR #81 复审 R2）
-  // 已取消 / 被插嘴取代的 turn 不发取消前累积的内容（static 模式的 finalize
-  // 会把缓冲整段发出）——改为 abort：只收尾流式会话（DONE 帧，防草稿气泡
-  // 永久悬挂），缓冲内容丢弃并留 WARN。
-  //
-  // 依据：combinedAbortSignal 在**正常完成的 c2c turn 收尾时不会中止**
-  // ——同一处的 [stream-final] 尾巴兜底同样以 `!combinedAbortSignal.aborted`
-  // 为前提，/usage footer 能正常送达即证明这一点（该信号只在取消 / 被取代
-  // 时置位）。
-  if (streamingController) {
-    if (combinedAbortSignal.aborted) {
-      streamingCancelled = true;
-      await streamingController.abort('cancelled');
-    } else if (!streamingController.isTerminal) {
-      await streamingController.finalize();
-    }
-  }
-
-  // ── 流式 final 差量补发（/usage tokens|full footer 等）──
-  // 框架在模型输出完成后才把 usage 行追加到 final payload 文本尾部（框架
-  // appendUsageLine）；telegram 用 final 文本整体收尾天然带上，QQ 流式已发
-  // 前缀不可回改 → 按前缀差量把未流出尾巴作为独立消息补发。放在 finalize
-  // 之后保证顺序（static 模式最后一段先落地，footer 随后）。
-  // 两类不补发：请求已取消（合并信号 = ctx.signal + turnAbort，任一中止
-  // 都不发已取消 turn 的 footer）；正文确定未送达（shouldSuppressFinalTail-
-  // Fallback：static 模式 sendStatic 失败、或 stream 无任何已接受分片——
-  // stream 在正文已可见后 failed 的情形【如 absorb 的 footer update 被拒】
-  // 不抑制，footer 仍走兜底）。
-  if (
-    streamingController
-    && pendingStreamFinalText !== undefined
-    && !combinedAbortSignal.aborted
-    && !streamingController.shouldSuppressFinalTailFallback
-  ) {
-    const tailSent = await sendFinalTailRemainder(pendingStreamFinalText, 'appending unsent final tail');
-    if (!tailSent) {
-      // 三种「没发」：无尾巴（已由流式承接）/ 已被其他投递认领 / 发送失败
-      // （失败路径内部已记 ERROR）——文案别把失败说成「已被覆盖」
-      dlog?.debug?.(`[stream-final] no unsent final tail to send (covered / claimed / failed) chars=${pendingStreamFinalText.length}`);
-    }
-  }
-
-  if (debouncer) {
-    await debouncer.flushAll();
-  }
+  const { deliverErrorCount, outboundSendFail, deliveredVisible, streamingCancelled } = await replies.finish();
 
   // 失败兜底（对齐 telegram）：dispatch 抛错、deliver 抛错或底层发送失败，
   // 且用户未收到任何可见回复时，发送兜底消息而非静默失败。
@@ -1417,11 +925,6 @@ export async function dispatchToOpenClaw(
     && !streamingCancelled
     && inboundEventKind !== 'room_event'
   ) {
-    const streamedVisible = !!streamingController
-      && streamingController.currentPhase !== 'failed'
-      && (streamingController.currentPhase === 'done' || streamingController.hasSentChunks);
-    const deliveredVisible =
-      streamedVisible || outboundSendOk > 0 || deliveredMediaUrls.size > 0;
     if (!deliveredVisible) {
       dlog?.warn(
         `sending failure fallback (deliverErrors=${deliverErrorCount} sendFails=${outboundSendFail} dispatchError=${hadDispatchError()}) to ${shortTarget(qualifiedTarget)}`,
