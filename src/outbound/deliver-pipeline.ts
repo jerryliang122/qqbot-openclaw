@@ -12,7 +12,7 @@
  *   2. 媒体发送 — mediaUrl / mediaUrls（图片/文件/视频）
  *   3. 纯文本回复 — 走 debounce 合并
  */
-import { sendMedia } from './media-send.js';
+import { sendMedia, type SendMediaResult } from './media-send.js';
 import { createChannelDeliveryAccumulator } from 'openclaw/plugin-sdk/channel-outbound';
 import { throwSendFailure } from './send-failure.js';
 import type { MediaKind, SendResult } from './outbound-service.js';
@@ -41,6 +41,11 @@ export interface DeliverInfo {
 }
 
 export interface DeliverContext {
+  /** 同一轮的普通投递和流式转发共享，TTS 不参与附件去重。 */
+  mediaState?: {
+    delivered: Set<string>;
+    pending: Map<string, Promise<SendMediaResult>>;
+  };
   qualifiedTarget: string;
   accountId: string;
   replyToId: string;
@@ -238,6 +243,28 @@ export function formatMediaFailureNotice(failed: number, total: number): string 
 
 // ── 媒体批量发送 ──
 
+/** 已成功的附件跳过，在途请求共享回执，失败后允许下一次投递重试。 */
+export function requestAttachment(ctx: DeliverContext, url: string): Promise<SendMediaResult> | undefined {
+  const state = ctx.mediaState;
+  if (state?.delivered.has(url)) return;
+  const existing = state?.pending.get(url);
+  if (existing) return existing;
+
+  const request = sendMedia({
+    to: ctx.qualifiedTarget,
+    source: url,
+    replyToId: ctx.replyToId,
+    accountId: ctx.accountId,
+    log: ctx.log,
+    agentId: ctx.agentId,
+  }).then((result) => {
+    if (!result.error) state?.delivered.add(url);
+    return result;
+  }).finally(() => state?.pending.delete(url));
+  state?.pending.set(url, request);
+  return request;
+}
+
 async function sendMediaUrls(ctx: DeliverContext, urls: string[]): Promise<MediaSendOutcome> {
   const failedUrls: string[] = [];
   // 累积「平台已接受」的媒体发送（issue #194）：部分可见后失败时，框架据此
@@ -245,14 +272,9 @@ async function sendMediaUrls(ctx: DeliverContext, urls: string[]): Promise<Media
   const accumulator = createChannelDeliveryAccumulator({ kind: 'media' });
   const outcome: MediaSendOutcome = { accepted: 0, failed: 0, accumulator };
   for (const url of urls) {
-    const result = await sendMedia({
-      to: ctx.qualifiedTarget,
-      source: url,
-      replyToId: ctx.replyToId,
-      accountId: ctx.accountId,
-      log: ctx.log,
-      agentId: ctx.agentId,
-    });
+    const request = requestAttachment(ctx, url);
+    if (!request) continue;
+    const result = await request;
     // 直接调模块级 sendMedia 的发送不经 ctx.sendMedia，收集器看不到——
     // 经钩子登记（成功与失败都报），供 deliver 回传结算（不改任何计数）
     ctx.onSendResult?.(result);

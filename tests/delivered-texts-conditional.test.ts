@@ -105,7 +105,7 @@ function makeAccount(): any {
  * 假网关：前 `failures` 次发送失败（模拟平台/网关拒绝），之后成功。
  * 返回每次尝试的文本，便于断言「实际发了几次、发了什么」。
  */
-function installFakeGateway(failures: number) {
+function installFakeGateway(failures: number, failFirstMedia = false) {
   const attempts: string[] = [];
   const mediaAttempts: string[] = [];
   let remaining = failures;
@@ -120,6 +120,7 @@ function installFakeGateway(failures: number) {
     },
     sendMedia: async (_target: unknown, source: string) => {
       mediaAttempts.push(source);
+      if (failFirstMedia && mediaAttempts.length === 1) throw new Error('media rejected');
       return { id: 'media-out' };
     },
   };
@@ -127,10 +128,13 @@ function installFakeGateway(failures: number) {
   return { attempts, mediaAttempts, gw };
 }
 
+type MediaPayload = { attachments?: readonly { url: string }[]; mediaUrl?: string; mediaUrls?: string[] };
+
 async function deliverTwice(
   text: string,
   failures: number,
-  secondPayload: { attachments?: readonly { url: string }[]; mediaUrl?: string } = {},
+  secondPayload: MediaPayload = {},
+  options: { first?: MediaPayload; concurrent?: boolean; failFirstMedia?: boolean; tool?: boolean } = {},
 ) {
   let finalResult: { messageIds?: string[]; content?: string } | undefined;
   _resetAdaptersCache();
@@ -152,16 +156,19 @@ async function deliverTwice(
   } as any;
   const runtime = makeFakeRuntime(async (params: any) => {
     const deliver = params.delivery.deliver;
-    for (let i = 0; i < 2; i++) {
-      try {
-        finalResult = await deliver?.({ text, ...(i === 1 ? secondPayload : {}) }, { kind: 'final' });
-      } catch (err) {
-        // 首次发送失败会抛（失败语义交给框架判定）——测试继续跑第二次
-        void err;
-      }
+    const first = deliver({ text, ...options.first }, { kind: options.tool ? 'tool' : options.first ? 'block' : 'final' });
+    const final = () => deliver({ text, ...secondPayload }, { kind: 'final' });
+    if (options.concurrent) {
+      [, finalResult] = await Promise.all([first, final()]);
+    } else {
+      // 首次发送失败交给框架结算，第二次仍应重试。
+      await first.catch((err: unknown) => {
+        if (!failures && !options.failFirstMedia) throw err;
+      });
+      finalResult = await final();
     }
   });
-  const { attempts, mediaAttempts, gw } = installFakeGateway(failures);
+  const { attempts, mediaAttempts, gw } = installFakeGateway(failures, options.failFirstMedia);
   try {
     await dispatchToOpenClaw(ctx, msg, makeAccount(), runtime);
   } finally {
@@ -196,6 +203,37 @@ for (const [field, payload] of [
     assert.deepEqual(mediaAttempts, [attachment]);
     assert.deepEqual(finalResult?.messageIds, ['media-out']);
     assert.equal(finalResult?.content, undefined);
+  });
+}
+
+const other = 'https://93.184.216.34/other.png';
+for (const first of [{ mediaUrl: attachment }, { attachments: [{ url: attachment }] }]) {
+  await test(`block 和 final 重复附件只发送一次 (${Object.keys(first)[0]})`, async () => {
+    const { attempts, mediaAttempts } = await deliverTwice('正文', 0, first, { first });
+    assert.deepEqual(attempts, ['正文']);
+    assert.deepEqual(mediaAttempts, [attachment]);
+  });
+}
+
+await test('混合新旧附件仅补发新增项', async () => {
+  const { mediaAttempts } = await deliverTwice('正文', 0, { mediaUrls: [attachment, other] }, {
+    first: { mediaUrl: attachment },
+  });
+  assert.deepEqual(mediaAttempts, [attachment, other]);
+});
+
+await test('部分失败只重试失败附件', async () => {
+  const first = { mediaUrls: [attachment, other] };
+  const { mediaAttempts } = await deliverTwice('正文', 0, first, { first, failFirstMedia: true });
+  assert.deepEqual(mediaAttempts, [attachment, other, attachment]);
+});
+
+for (const tool of [false, true]) {
+  await test(`并发 ${tool ? 'tool' : 'block'} 和 final 共享在途附件`, async () => {
+    const first = { mediaUrl: attachment };
+    const { mediaAttempts, finalResult } = await deliverTwice('', 0, first, { first, concurrent: true, tool });
+    assert.deepEqual(mediaAttempts, [attachment]);
+    assert.deepEqual(finalResult?.messageIds, ['media-out']);
   });
 }
 
