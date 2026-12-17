@@ -1,17 +1,16 @@
 /**
  * 媒体转发 —— payload 媒体 URL 的逐条转发与已投递过滤。
  *
- * 自 dispatch.ts 整体搬出（纯搬移，函数体零改动）。与 deliver-pipeline.ts 的
+ * 与普通路径共享附件请求。与 deliver-pipeline.ts 的
  * sendMediaUrls 是**两套不同结算语义**，不得合并：
  * - sendMediaUrls 走 createChannelDeliveryAccumulator + throwDeliveryOutcome
  *   （#194 partial 错误通道）；
  * - forwardMediaUrls 走「返回失败数 + onSendResult 登记」——流式早退路径绕过
  *   deliverReply 的错误上抛，失败必须给用户可见回告并登记结果。
- * 归拢只等于同目录共置 + 共用 resolveMediaUrls / formatMediaFailureNotice。
+ * 两条路径各自负责回执和错误处理。
  */
 import type { PluginLogger } from '../utils/plugin-logger.js';
-import { resolveMediaUrls, formatMediaFailureNotice, type DeliverPayload, type DeliverContext } from './deliver-pipeline.js';
-import { sendMedia, type SendMediaResult } from './media-send.js';
+import { requestAttachment, resolveMediaUrls, formatMediaFailureNotice, type DeliverPayload, type DeliverContext } from './deliver-pipeline.js';
 
 /**
  * 提取 payload 中的媒体 URL 并逐个发送（去重），返回发送失败数。
@@ -27,15 +26,12 @@ import { sendMedia, type SendMediaResult } from './media-send.js';
 export async function forwardMediaUrls(
   payload: DeliverPayload,
   ctx: DeliverContext,
-  delivered: Set<string>,
-  pending: Map<string, Promise<SendMediaResult>>,
   log?: PluginLogger,
   signal?: AbortSignal,
 ): Promise<number> {
   const urls = resolveMediaUrls(payload);
   let failures = 0;
   for (const url of urls) {
-    if (delivered.has(url)) continue;
     // 逐条复查取消信号：媒体转发是逐个 await 的长过程，取消后不应继续发
     // （PR #81 复审 R1：取消后仍收到媒体）
     if (signal?.aborted) {
@@ -43,18 +39,10 @@ export async function forwardMediaUrls(
       break;
     }
     // 同一轮的并发投递共享在途请求。各自登记回执，仅发起方计失败和回告。
-    const existing = pending.get(url);
+    const existing = ctx.mediaState?.pending.has(url);
     try {
-      const request = existing ?? sendMedia({
-        to: ctx.qualifiedTarget,
-        source: url,
-        text: '',
-        replyToId: ctx.replyToId,
-        accountId: ctx.accountId,
-        log: ctx.log,
-        agentId: ctx.agentId,
-      });
-      if (!existing) pending.set(url, request);
+      const request = requestAttachment(ctx, url);
+      if (!request) continue;
       const result = await request;
       // 直接调模块级 sendMedia 的发送不经 ctx.sendMedia，收集器看不到——
       // 经钩子登记（成功与失败都报），供 deliver 回传结算（不改任何计数）
@@ -69,14 +57,11 @@ export async function forwardMediaUrls(
         log?.error(`media forward failed: ${result.error}`);
         continue;
       }
-      delivered.add(url);
     } catch (err) {
       if (!existing) failures++;
       // sendMedia 抛错（拒绝而非 {error}）：同样登记为失败结果，供 deliver 回传结算
       ctx.onSendResult?.({ error: err instanceof Error ? err.message : String(err) });
       log?.error(`media forward failed: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      if (!existing) pending.delete(url);
     }
   }
   if (failures > 0 && !signal?.aborted) {

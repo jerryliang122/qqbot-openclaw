@@ -4,7 +4,7 @@ import { handleStreamBoundary, type StreamingController } from '../outbound/stre
 import type { ProgressCardPublisher } from '../outbound/progress-card-publisher.js';
 import { sendText } from '../outbound/outbound-service.js';
 import { isAskUserPayload, isNonSingleAskUserPayload } from '../features/question-helpers.js';
-import { sendMedia, type SendMediaResult } from '../outbound/media-send.js';
+import { sendMedia } from '../outbound/media-send.js';
 import { deliverReply, resolveMediaUrls, type DeliverPayload, type DeliverInfo, type DeliverContext } from '../outbound/deliver-pipeline.js';
 import { filterDeliveredMedia, forwardMediaUrls } from '../outbound/media-forward.js';
 import { createSyncDeliveryScope, type DeliveryResult, type SyncDeliveryScope } from './delivery-settlement.js';
@@ -45,7 +45,9 @@ export function createReplyDelivery(options: ReplyDeliveryOptions) {
       }, dlog)
     : undefined;
 
+  const deliveredMediaUrls = new Set<string>();
   const deliverCtx: DeliverContext = {
+    mediaState: { delivered: deliveredMediaUrls, pending: new Map() },
     qualifiedTarget,
     accountId: account.accountId,
     replyToId,
@@ -122,8 +124,6 @@ export function createReplyDelivery(options: ReplyDeliveryOptions) {
     return false;
   };
 
-  const deliveredMediaUrls = new Set<string>();
-  const pendingMedia = new Map<string, Promise<SendMediaResult>>();
   const deliveredTexts = new Set<string>();
   // 流式 turn 的 final payload 文本暂存：框架把 usage footer（/usage tokens|full）
   // 等追加在 final 文本尾部（框架 appendUsageLine），流式增量永不包含——
@@ -222,7 +222,7 @@ export function createReplyDelivery(options: ReplyDeliveryOptions) {
 
     const forwardMedia = async () => {
       if (combinedAbortSignal.aborted) return;
-      const failures = await forwardMediaUrls(payload, delivery.ctx, deliveredMediaUrls, pendingMedia, dlog, combinedAbortSignal);
+      const failures = await forwardMediaUrls(payload, delivery.ctx, dlog, combinedAbortSignal);
       outboundSendFail += failures;
     };
 
