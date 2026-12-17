@@ -16,7 +16,7 @@ function sanitizeDist() {
 }
 
 export default defineConfig({
-  entry: ['index.ts'],
+  entry: ['index.ts', 'src/setup-entry.ts'],
   format: ['cjs'],
   outDir: 'dist',
   dts: true,
