@@ -73,7 +73,7 @@ const {
   markMultiQuestionResolved,
   markMultiQuestionSubmitting,
 } = await import('../src/features/question-helpers.ts');
-const { submitSequentialAnswers } = await import('../src/features/question-flow.ts');
+const { sendSequentialQuestionCard, submitSequentialAnswers } = await import('../src/features/question-flow.ts');
 const { setMultiQuestionSubmitterForTest, setClaimTimeoutForTest } = await import('../src/features/question-submit.ts');
 const { enqueueC2CInboundMessage } = await import('../src/features/inbound-debounce.ts');
 
@@ -409,6 +409,33 @@ await test('点第 1 题选项 → 续发第 2 题卡（仍是收集态，挂同
   }
 });
 
+await test('末题缺前序答案时仍用收集态，保留选项权限和回调', async () => {
+  clearQuotaCache();
+  const { sent, gw, account, runtime } = await deliverAskUserKeepingGateway(
+    THREE_QUESTION_PAYLOAD, { messageId: 'M_SEQ_GAP' },
+  );
+  try {
+    await tap(`qqbot:qm:${QID}:0:0`, account, runtime);
+    await sendSequentialQuestionCard({
+      state: getPendingMultiQuestionState(QID)!, index: 2, account, to: 'qqbot:c2c:USER_123',
+    });
+    const last = sent[2]!;
+    assert.match(last.text, /第 3\/3 题/);
+    assert.doesNotMatch(last.text, /选完即提交/);
+    const buttons = buttonsOf(last);
+    assert.equal(buttons.length, 2);
+    for (const [i, button] of buttons.entries()) {
+      assert.equal(button.group_id, 'question-2');
+      assert.equal(button.action.type, 1);
+      assert.equal(button.action.permission.type, 2);
+      assert.equal(button.action.click_limit, 1);
+      assert.equal(button.action.data, `qqbot:qm:${QID}:2:${i}`);
+    }
+  } finally {
+    unregisterGateway(ACCOUNT_ID, gw);
+  }
+});
+
 await test('续卡发送失败 ⇒ 回执含全量手打草稿，不静默（评审 F1）', async () => {
   clearQuotaCache();
   const { sent, gw, account, runtime } = await deliverAskUserKeepingGateway(THREE_QUESTION_PAYLOAD, { messageId: 'M_SEQ_F1' });
@@ -451,6 +478,8 @@ await test('点第 2 题选项 → 续发最后一题卡（提交态：type=1 �
     assert.equal(options[0].action.type, 1, '最后一题选项必须是回调型（type=1）');
     assert.equal(options[0].action.data, `qqbot:qm:${QID}:2:0`, '选项回调 data 沿用旧契约');
     assert.equal(options[1].action.data, `qqbot:qm:${QID}:2:1`);
+    assert.equal(options[0].action.permission.type, 2);
+    assert.equal(options[0].group_id, 'question-2');
     assert.equal(options[0].action.enter, undefined, '回调型按钮不得带 enter');
     assert.equal(options[0].action.click_limit, undefined, '回调型按钮不设 click_limit（没有客户端代发）');
     assert.equal(submitCalls.length, 0, '还没答完不得提交');

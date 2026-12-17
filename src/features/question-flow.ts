@@ -76,28 +76,9 @@ function renderSequentialCard(
   if (!question) return null;
 
   const total = state.questions.length;
-  const isLast = index === total - 1;
-
-  if (!isLast) {
-    return {
-      text: formatSequentialQuestionCard(question, {
-        index,
-        total,
-        mode: 'collect',
-      }),
-      keyboard: buildSequentialCollectKeyboard(state.questionId, index, question),
-    };
-  }
-
-  // 最后一题：前 N-1 题的答案必须齐全，否则不能走提交态
-  let prefixComplete = true;
-  for (let i = 0; i < total - 1; i++) {
-    if (!state.answers.has(i)) {
-      prefixComplete = false;
-      break;
-    }
-  }
-  if (!prefixComplete) {
+  // 只有末题且前面每题均已作答时才显示提交模板。
+  const previous = index === total - 1 ? state.questions.slice(0, index) : undefined;
+  if (!previous || !previous.every((_, i) => state.answers.has(i))) {
     return {
       text: formatSequentialQuestionCard(question, {
         index,
@@ -109,7 +90,7 @@ function renderSequentialCard(
   }
 
   const prefix = buildSequentialAnswerPrefix(state.answers, total);
-  const collected = state.questions.slice(0, total - 1).map((q, i) => {
+  const collected = previous.map((q, i) => {
     const answer = state.answers.get(i);
     return {
       header: q.header,
@@ -136,7 +117,7 @@ function renderSequentialCard(
       collected,
       submitTemplate,
     }),
-    keyboard: buildSequentialSubmitKeyboard(state.questionId, index, question, prefix),
+    keyboard: buildSequentialSubmitKeyboard(state.questionId, index, question, submitTemplate),
   };
 }
 
