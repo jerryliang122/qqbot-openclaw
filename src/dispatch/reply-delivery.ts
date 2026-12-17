@@ -227,11 +227,6 @@ export function createReplyDelivery(options: ReplyDeliveryOptions) {
       outboundSendFail += failures;
     };
 
-    if (kind === 'block' && !combinedAbortSignal.aborted) {
-      if (payload.audioAsVoice) await sendBody(payload);
-      else await forwardMedia();
-    }
-
     // 题卡失败的 block 文本必须走默认路径；流式控制器只吸收 final 正文。
     if (streamingController?.hasStarted && !streamingController.shouldFallbackToStatic && !questionFallbackPending) {
       delivery.unobserved = true;
@@ -256,6 +251,11 @@ export function createReplyDelivery(options: ReplyDeliveryOptions) {
       if (payload.isError === true) {
         dlog?.info(`run-failure notice bypasses streaming dedup (kind=${kind ?? 'none'} textLen=${text.length})`);
       } else if (!streamingController.shouldFallbackToStatic) {
+        // 只有绕过普通投递时才提前发 block 媒体，否则同一附件会进入两条路径。
+        if (kind === 'block' && !combinedAbortSignal.aborted) {
+          if (payload.audioAsVoice) await sendBody(payload);
+          else await forwardMedia();
+        }
         // final 文本暂存：absorbFinalText 未能并入（终态 / stream 无会话 /
         // static 缓冲已 flush 后重算仍有增量等）的残余场景，由 dispatch
         // 末尾 [stream-final] 段按前缀差量兜底单独补发。
