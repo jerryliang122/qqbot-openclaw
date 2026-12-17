@@ -329,7 +329,7 @@ export class QQBotGateway {
             : this.bot.sendText(resolved, text),
         this.textTimeout, 'sendText',
       );
-      assertNotAsyncErrorBody(result, `/v2/${resolved.scope === 'group' ? 'groups' : 'users'}/${resolved.targetId}/messages`);
+      assertNotAsyncErrorBody(result, target);
       this.notifyTypingRefresh(target);
       return result;
     } catch (err) {
@@ -380,6 +380,7 @@ export class QQBotGateway {
           ),
       });
       if (retried) {
+        assertNotAsyncErrorBody(retried, target);
         this.notifyTypingRefresh(target);
         return retried;
       }
@@ -575,24 +576,87 @@ export class QQBotGateway {
     source: string,
     opts?: SendOptions & { fileType?: MediaFileType },
   ): Promise<MessageResponse> {
-    const { target: resolvedTarget, rollback } = this.resolveOutboundAnchor(target, opts);
-    if (!resolvedTarget.msgId) recordProactiveSend(this.account.accountId);
     const fileType = opts?.fileType ?? MediaFileType.IMAGE;
     const sourceOpts = resolveMediaSource(source);
-    const send = (dst: ReplyTarget) =>
-      withTimeout(
-        this.sendRichMedia({
-          target: dst,
-          fileType,
-          source: sourceOpts,
-          content: opts?.text,
-          messageReference: opts?.messageReference,
-        }),
-        this.mediaTimeout, 'sendMedia',
-      );
+    return this.sendMediaWithAnchor(target, opts, 'sendMedia', (dst) =>
+      this.sendRichMedia({
+        target: dst,
+        fileType,
+        source: sourceOpts,
+        content: opts?.text,
+        messageReference: opts?.messageReference,
+      }),
+    );
+  }
+
+  async sendVoice(
+    target: ReplyTarget,
+    source: { url?: string; base64?: string; localPath?: string },
+    opts?: SendOptions,
+  ): Promise<MessageResponse> {
+    return this.sendMediaWithAnchor(target, opts, 'sendVoice', (dst) =>
+      this.sendRichMedia({
+        target: dst,
+        fileType: MediaFileType.VOICE,
+        source: source.base64
+          ? { fileData: source.base64 }
+          : source.localPath
+            ? { localPath: source.localPath }
+            : { url: source.url },
+        content: opts?.text,
+        messageReference: opts?.messageReference,
+      }),
+    );
+  }
+
+  async sendVideo(
+    target: ReplyTarget,
+    source: string,
+    opts?: SendOptions,
+  ): Promise<MessageResponse> {
+    const sourceOpts = resolveMediaSource(source);
+    return this.sendMediaWithAnchor(target, opts, 'sendVideo', (dst) =>
+      this.sendRichMedia({
+        target: dst,
+        fileType: MediaFileType.VIDEO,
+        source: sourceOpts,
+        content: opts?.text,
+        messageReference: opts?.messageReference,
+      }),
+    );
+  }
+
+  async sendFile(
+    target: ReplyTarget,
+    source: string,
+    opts?: SendOptions & { fileName?: string },
+  ): Promise<MessageResponse> {
+    const sourceOpts = resolveMediaSource(source);
+    return this.sendMediaWithAnchor(target, opts, 'sendFile', (dst) =>
+      this.sendRichMedia({
+        target: dst,
+        fileType: MediaFileType.FILE,
+        source: sourceOpts,
+        fileName: opts?.fileName,
+        content: opts?.text,
+        messageReference: opts?.messageReference,
+      }),
+    );
+  }
+
+  private async sendMediaWithAnchor(
+    target: ReplyTarget,
+    opts: SendOptions | undefined,
+    label: string,
+    send: (dst: ReplyTarget) => Promise<{ message?: MessageResponse }>,
+  ): Promise<MessageResponse> {
+    const { target: resolvedTarget, rollback } = this.resolveOutboundAnchor(target, opts);
+    if (!resolvedTarget.msgId) recordProactiveSend(this.account.accountId);
+    // sendMedia 原有的超时标签不区分首发与重试。
+    const retryLabel = label === 'sendMedia' ? label : `${label}(proactive-retry)`;
     try {
-      const result = await send(resolvedTarget);
-      assertNotAsyncErrorBody(result.message, `/v2/${resolvedTarget.scope === 'group' ? 'groups' : 'users'}/${resolvedTarget.targetId}/messages`);
+      const result = await withTimeout(send(resolvedTarget), this.mediaTimeout, label);
+      assertNotAsyncErrorBody(result.message, target);
       this.notifyTypingRefresh(target);
       // `?? { id: '' }` 兜底（PR-3 阶段 2 遗留项）评估结论（2026-12，不改行为）：
       // 钉版 SDK 1.1.0 的 sendMediaMessage 经 api-client.request 返回——2xx 响应
@@ -609,137 +673,13 @@ export class QQBotGateway {
         resolved: resolvedTarget,
         rollback,
         passiveOnly: opts?.passiveOnly,
-        retry: () => send({ scope: target.scope, targetId: target.targetId }),
+        retry: () => withTimeout(
+          send({ scope: target.scope, targetId: target.targetId }),
+          this.mediaTimeout, retryLabel,
+        ),
       });
       if (retried) {
-        this.notifyTypingRefresh(target);
-        return retried.message ?? { id: '', timestamp: Date.now() };
-      }
-      rollback();
-      throw err;
-    }
-  }
-
-  async sendVoice(
-    target: ReplyTarget,
-    source: { url?: string; base64?: string; localPath?: string },
-    opts?: SendOptions,
-  ): Promise<MessageResponse> {
-    const { target: resolvedTarget, rollback } = this.resolveOutboundAnchor(target, opts);
-    if (!resolvedTarget.msgId) recordProactiveSend(this.account.accountId);
-
-    const send = (dst: ReplyTarget, label: string) =>
-      withTimeout(
-        this.sendRichMedia({
-          target: dst,
-          fileType: MediaFileType.VOICE,
-          source: (source.base64
-            ? { fileData: source.base64 }
-            : source.localPath
-              ? { localPath: source.localPath }
-              : { url: source.url! }),
-          content: opts?.text,
-          messageReference: opts?.messageReference,
-        } as any),
-        this.mediaTimeout, label,
-      );
-    try {
-      const result = await send(resolvedTarget, 'sendVoice');
-      assertNotAsyncErrorBody(result.message, `/v2/${resolvedTarget.scope === 'group' ? 'groups' : 'users'}/${resolvedTarget.targetId}/messages`);
-      this.notifyTypingRefresh(target);
-      return result.message ?? { id: '', timestamp: Date.now() };
-    } catch (err) {
-      const retried = await this.retryOnDeadAnchor(err, {
-        target,
-        resolved: resolvedTarget,
-        rollback,
-        passiveOnly: opts?.passiveOnly,
-        retry: () => send({ scope: target.scope, targetId: target.targetId }, 'sendVoice(proactive-retry)'),
-      });
-      if (retried) {
-        this.notifyTypingRefresh(target);
-        return retried.message ?? { id: '', timestamp: Date.now() };
-      }
-      rollback();
-      throw err;
-    }
-  }
-
-  async sendVideo(
-    target: ReplyTarget,
-    source: string,
-    opts?: SendOptions,
-  ): Promise<MessageResponse> {
-    const { target: resolvedTarget, rollback } = this.resolveOutboundAnchor(target, opts);
-    if (!resolvedTarget.msgId) recordProactiveSend(this.account.accountId);
-    const sourceOpts = resolveMediaSource(source);
-    const send = (dst: ReplyTarget, label: string) =>
-      withTimeout(
-        this.sendRichMedia({
-          target: dst,
-          fileType: MediaFileType.VIDEO,
-          source: sourceOpts,
-          content: opts?.text,
-          messageReference: opts?.messageReference,
-        }),
-        this.mediaTimeout, label,
-      );
-    try {
-      const result = await send(resolvedTarget, 'sendVideo');
-      assertNotAsyncErrorBody(result.message, `/v2/${resolvedTarget.scope === 'group' ? 'groups' : 'users'}/${resolvedTarget.targetId}/messages`);
-      this.notifyTypingRefresh(target);
-      return result.message ?? { id: '', timestamp: Date.now() };
-    } catch (err) {
-      const retried = await this.retryOnDeadAnchor(err, {
-        target,
-        resolved: resolvedTarget,
-        rollback,
-        passiveOnly: opts?.passiveOnly,
-        retry: () => send({ scope: target.scope, targetId: target.targetId }, 'sendVideo(proactive-retry)'),
-      });
-      if (retried) {
-        this.notifyTypingRefresh(target);
-        return retried.message ?? { id: '', timestamp: Date.now() };
-      }
-      rollback();
-      throw err;
-    }
-  }
-
-  async sendFile(
-    target: ReplyTarget,
-    source: string,
-    opts?: SendOptions & { fileName?: string },
-  ): Promise<MessageResponse> {
-    const { target: resolvedTarget, rollback } = this.resolveOutboundAnchor(target, opts);
-    if (!resolvedTarget.msgId) recordProactiveSend(this.account.accountId);
-    const sourceOpts = resolveMediaSource(source);
-    const send = (dst: ReplyTarget, label: string) =>
-      withTimeout(
-        this.sendRichMedia({
-          target: dst,
-          fileType: MediaFileType.FILE,
-          source: sourceOpts,
-          fileName: opts?.fileName,
-          content: opts?.text,
-          messageReference: opts?.messageReference,
-        }),
-        this.mediaTimeout, label,
-      );
-    try {
-      const result = await send(resolvedTarget, 'sendFile');
-      assertNotAsyncErrorBody(result.message, `/v2/${resolvedTarget.scope === 'group' ? 'groups' : 'users'}/${resolvedTarget.targetId}/messages`);
-      this.notifyTypingRefresh(target);
-      return result.message ?? { id: '', timestamp: Date.now() };
-    } catch (err) {
-      const retried = await this.retryOnDeadAnchor(err, {
-        target,
-        resolved: resolvedTarget,
-        rollback,
-        passiveOnly: opts?.passiveOnly,
-        retry: () => send({ scope: target.scope, targetId: target.targetId }, 'sendFile(proactive-retry)'),
-      });
-      if (retried) {
+        assertNotAsyncErrorBody(retried.message, target);
         this.notifyTypingRefresh(target);
         return retried.message ?? { id: '', timestamp: Date.now() };
       }
@@ -990,6 +930,9 @@ export class QQBotGateway {
     const { target, resolved, rollback, passiveOnly, retry } = params;
     const anchorDead = isAnchorDeadError(err);
     if (!anchorDead || !resolved.msgId) return null;
+    // 跨 SDK 实例保留业务码判定，但异步受理和结果不明的响应不能重发。
+    const status = (err as { httpStatus?: number }).httpStatus;
+    if (status !== undefined && !(status >= 400 && status < 500)) return null;
     const deadCode = anchorDeadBizCode(err);
 
     rollback();
@@ -1026,7 +969,7 @@ export class QQBotGateway {
  * （202 ⇒ `dispatched` ⇒ 明确已受理、**不可重试**）：既不当普通成功，
  * 也不当可重试的失败。
  */
-function assertNotAsyncErrorBody(result: MessageResponse | undefined, path: string): void {
+function assertNotAsyncErrorBody(result: MessageResponse | undefined, target: ReplyTarget): void {
   if (!result) return;
   const body = result as unknown as {
     id?: unknown;
@@ -1042,6 +985,7 @@ function assertNotAsyncErrorBody(result: MessageResponse | undefined, path: stri
   if (bizCode === undefined || bizCode === 0) return; // 正常成功体（err_code 成功时为 0）
   if (typeof body.id === 'string' && body.id.length > 0) return; // 有消息 id ⇒ 不是 error body
   const message = typeof body.message === 'string' ? body.message : 'async error body';
+  const path = `/v2/${target.scope === 'group' ? 'groups' : 'users'}/${target.targetId}/messages`;
   throw new ApiError(`API Error [${path}]: ${message}`, 202, path, bizCode, message);
 }
 
