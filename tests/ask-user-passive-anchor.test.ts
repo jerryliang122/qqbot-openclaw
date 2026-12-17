@@ -576,8 +576,8 @@ await test('未登记锚点的 pending ⇒ 回执走主动（无 msg_id）', asy
 
 group('5. 回归守卫：ask_user 出站不得回到 SDK 直发（主动形态）');
 
-await test('dispatch.ts / event-handlers.ts 不再出现 sendTextWithKeyboard', () => {
-  for (const file of ['src/dispatch/dispatch.ts', 'src/gateway/event-handlers.ts']) {
+await test('问答投递路径不再出现 sendTextWithKeyboard', () => {
+  for (const file of ['src/dispatch/dispatch.ts', 'src/features/question-flow.ts', 'src/gateway/event-handlers.ts']) {
     const src = readFileSync(new URL(`../${file}`, import.meta.url), 'utf-8');
     assert.ok(
       !src.includes('sendTextWithKeyboard'),

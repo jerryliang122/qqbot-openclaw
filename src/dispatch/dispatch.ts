@@ -17,7 +17,6 @@ import type { PluginLogger } from '../utils/plugin-logger.js';
 import { buildEnvelope } from './envelope-builder.js';
 import { assembleBody, type AssembledBody } from './body-assembler.js';
 import { sendText, getGateway } from '../outbound/outbound-service.js';
-import { sendQuestionMessage } from '../outbound/question-send.js';
 import { sendMedia } from '../outbound/media-send.js';
 import { deliverReply, type DeliverPayload, type DeliverInfo, type DeliverContext } from '../outbound/deliver-pipeline.js';
 import { filterDeliveredMedia, forwardMediaUrls } from '../outbound/media-forward.js';
@@ -35,24 +34,10 @@ import { sharedState } from '../utils/shared-state.js';
 import {
   isAskUserPayload,
   isNonSingleAskUserPayload,
-  buildQuestionKeyboard,
-  buildMultiQuestionKeyboard,
-  formatMultiQuestionCard,
-  parseMultiQuestionPrompt,
-  registerPendingMultiQuestion,
-  registerPendingSingleQuestion,
   markSingleQuestionResolved,
-  retirePendingMultiQuestion,
   findPendingSingleQuestionByConversation,
-  getPendingMultiQuestionState,
 } from '../features/question-helpers.js';
-import {
-  parseSingleQuestionPrompt,
-  formatQuestionCard,
-  buildQuestionOptionKeyboard,
-  type QuestionDef,
-} from '../features/question-card.js';
-import { sendSequentialQuestionCard } from '../features/question-flow.js';
+import { deliverAskUser } from '../features/question-flow.js';
 import { resolveGroupConfigFromAccount, resolveMentionPatterns, resolveProgressCardConfig } from '../config.js';
 import { detectEventMention, matchesNamePattern } from '../utils/mention.js';
 import {
@@ -859,274 +844,27 @@ export async function dispatchToOpenClaw(
         await progressPublisher.drain();
       }
 
-      // ── 0. ask_user 按钮投递（优先于所有其他处理）──
-      // 单问题单选场景：用 inline keyboard 替代纯文本
-      const payloadWithChannelData = payload as DeliverPayload & { channelData?: unknown };
-      if (isAskUserPayload(payloadWithChannelData as any) && text) {
-        // 已取消的 turn 不发问题卡片，也不发送取消前累积的内容
-        // （PR #81 评审 N2：取消后仍发排队内容/卡片，用户看到过时输出）
-        if (combinedAbortSignal.aborted) {
-          dlog?.info('[question] skipped: turn cancelled');
-          return;
-        }
-        const { questionId, optionValues } = (payloadWithChannelData as any).channelData.askUser;
-        // 单题卡自渲染（PR1）：从框架文本反解题目结构，渲染成与多题卡同构的
-        // 中文卡片（去掉框架 3 行英文脚手架 + 按钮带 ① 序号前缀）。
-        // 反解失败 ⇒ 回退到改造前的形态（框架原文 + 旧键盘），零回归。
-        const singleDef = parseSingleQuestionPrompt(text, optionValues);
-        const cardText = singleDef ? formatQuestionCard(singleDef, { variant: 'single' }) : text;
-        const keyboard = singleDef
-          ? buildQuestionOptionKeyboard(singleDef, {
-              questionId,
-              buildActionData: (optionIndex) => `qqbot:q:${questionId}:${optionIndex}`,
-              groupId: 'question',
-              idPrefix: 'q',
-              visitedLabel: '已回答',
-            })
-          : buildQuestionKeyboard(questionId, optionValues);
-        // ask_user 前先固化已累积的流式内容（评审意见 6）：stream 模式封口
-        // 当前段（等待用户作答期间草稿气泡不该悬挂）；static 模式 flush 缓冲
-        // （问题卡片之前的前置文本先落地）。两者均不终态化——作答后 run
-        // 续跑，新一段照常另起。
-        // static 的 flush 走 tolerant：前置文本发送失败**不**终态化 controller
-        // ——终态化会让作答后的 partial/final 全被 isTerminal 守卫丢弃，
-        // 用户看到问题卡片却看不到答案（PR #81 评审 N1）。
-        if (streamingController?.isStaticSendMode) {
-          // flush 是收集器看不到的委托发送：结算时刻不能断言「不可见」
-          delivery.unobserved = true;
-          await streamingController.flushSegment({ signal: combinedAbortSignal, tolerant: true });
-        } else if (streamingController) {
-          delivery.unobserved = true;
-          await streamingController.closeSegment('ask_user', { signal: combinedAbortSignal });
-        }
-        // 前置文本发送失败 → 缓冲处于「未送达残留」状态。此时**不能**标记
-        // 「内容已外部投递」：那会关掉终稿的 rescue 补发路径，作答后的
-        // 答案正文将永久丢失（PR #81 复审 R1）。
-        const preambleFailed = streamingController?.hasStaleBuffer === true;
-        if (preambleFailed) {
-          dlog?.warn('[question] ask_user preamble not delivered — keeping final rescue path open');
-        }
-        // 卡片发送前二次复查取消信号：flush/close 是 await 期间可能已被取消
-        // （PR #81 复审 R1：取消后仍发卡片）。单问题 pending 尚未登记——
-        // 登记在下方、紧贴发送前，此处早退无需清理（2026-11-05 评审 F2：
-        // 此前这里有一个 no-op 的 markSingleQuestionResolved，删）
-        if (combinedAbortSignal.aborted) {
-          dlog?.info('[question] skipped: turn cancelled before card');
-          return;
-        }
-        // 问题卡走**被动回复**（锚点 = 本轮 inbound 的 msg_id）：不耗每日
-        // 主动预算，用户关闭「允许主动发送」时也能收到问题；锚点不可用
-        // （TTL 过期 / 平台判死）时自动降级为主动发送一次。
-        // 登记单问题 pending（**紧贴发送前**，避免用户秒点时查无此单；
-        // 放这里而不是更早，是为了让「取消 / flush 异常」两条早退路径
-        // 不留下幽灵 pending）：供 c2c 防抖旁路识别
-        // 「本条文本很可能是作答」，避免答案被防抖合并改写。仅 c2c 登记
-        // （群合批旁路本 PR 不动）。
-        if (envelope.chatScope !== 'group') {
-          registerPendingSingleQuestion(
-            account.accountId,
-            questionId,
-            'c2c',
-            peerId,
-            undefined,
-            envelope.messageId,
-          );
-        }
-        try {
-          const cardResult = await sendQuestionMessage({
-            account,
-            accountId: account.accountId,
-            to: qualifiedTarget,
-            text: cardText,
-            keyboard: keyboard as never,
-            anchorMsgId: envelope.messageId,
-            log: dlog,
-          });
-          if (!cardResult.error) {
+      // 题卡失败时必须让 block 正文穿过流式早退，保留原有去重和结算路径。
+      const candidate = payload as Parameters<typeof isAskUserPayload>[0];
+      if (text && (isAskUserPayload(candidate) || isNonSingleAskUserPayload(candidate))) {
+        const outcome = await deliverAskUser({
+          ask: candidate.channelData.askUser, text, account, peerId,
+          scope: envelope.chatScope === 'group' ? 'group' : 'c2c',
+          to: qualifiedTarget, anchorMsgId: envelope.messageId, sessionKey: route.sessionKey,
+          signal: combinedAbortSignal, stream: streamingController, log: dlog,
+          onStreamSend: () => { delivery.unobserved = true; },
+          onCard: (result) => {
+            delivery.recordCard(result);
             outboundSendOk++;
-            // 问题卡是**已成功发出的可见消息**：显式登记进收集器参与结算
-            // （issue #205 审查 blocker——此前直发不经收集器，规则 6 会把
-            // 「卡已发出」误判成「有意不发」，框架把 ask_user 投递结算成
-            // delivered-not-visible ⇒ 工具侧 prompt delivery failed）
-            delivery.recordCard(cardResult);
-            // 标记流式控制器：内容已通过外部通道投递，finalize 不走 fallback
-            // （前置文本没能送达时不标记——否则终稿救不回来）
-            if (!preambleFailed) streamingController?.markDeliveredExternally();
-            dlog?.debug(
-              `[question] sent ask_user with keyboard questionId=${questionId} options=${optionValues.length} rendered=${singleDef ? 'card' : 'fallback'}`,
-            );
-            return;
-          }
+          },
+          hasSent: () => outboundSendOk > 0,
+        });
+        if (outcome.kind === 'handled') return;
+        if (outcome.kind === 'fallback') {
           outboundSendFail++;
-          dlog?.error(`[question] question card send failed: ${cardResult.error}`);
-        } catch (err) {
-          outboundSendFail++;
-          dlog?.error(
-            `[question] question card send threw: ${err instanceof Error ? err.message : String(err)}`,
-          );
-        }
-        // 卡片没送达 ⇒ 撤掉单问题 pending（否则该会话后续消息一直不被合并）
-        //
-        // ⚠️ 置位「兜底待发」标志（issue #208 残余面）：上面 try/catch 汇聚了
-        // **全部单题失败路径**（`cardResult.error` 与 throw 两条）⇒ 此处置位
-        // 即覆盖两者。卡成功时上方已 `return`，标志保持 false ⇒ 早退行为不变。
-        questionFallbackPending = true;
-        if (envelope.chatScope !== 'group') {
-          markSingleQuestionResolved(questionId);
-        }
-        // 纯文本兜底改用**渲染后的卡片正文**（框架原文带 3 行英文脚手架），
-        // 但以 keyboardAttached:false 重渲——键盘没发出去，正文不得再指引
-        // 用户「点下方按钮」（2026-11-05 评审 F1）。用新对象而非原地改，
-        // 避免动到框架持有的 payload。
-        //
-        // ⚠️ `text` 必须同步更新（issue #208）：它下游还要用于「同文本去重」
-        // 与「去重集合登记」——不更新的话登记的是框架英文原文，与实际发出的
-        // 中文卡文对不上（去重集合会失配）。
-        if (singleDef) {
-          const rendered = formatQuestionCard(singleDef, { variant: 'single', keyboardAttached: false });
-          payload = { ...payload, text: rendered };
-          text = rendered;
-        }
-        // fallback 到纯文本发送（正文用渲染后的卡片文本）
-      }
-
-      // ── 0b. ask_user 多问题投递。
-      // c2c 单聊：**顺序发题**（PR2）——一次只发第 1 题，用户答完才发下一题，
-      // 最后一题卡直接提交全量答案（无确认卡）；
-      // 群聊：保持改造前形态（全部题卡一次发出 + 集齐后确认卡）——
-      // 群里默认拿不到 ask_user 工具，多题在群里基本不会发生（issue #93
-      // 第十节），不动群路径 = 零回归。
-      if (isNonSingleAskUserPayload(payloadWithChannelData as any) && text) {
-        if (combinedAbortSignal.aborted) {
-          dlog?.info('[question] skipped: turn cancelled (multi)');
-          return;
-        }
-        const { questionId } = (payloadWithChannelData as any).channelData.askUser;
-        const questions = parseMultiQuestionPrompt(text);
-        if (questions) {
-          const scope = envelope.chatScope === 'group' ? 'group' as const : 'c2c' as const;
-          const sequential = scope === 'c2c';
-          // 先登记再发送，避免用户先点按钮时查无此单；锚点（本轮 inbound
-          // 的 msg_id）一并登记——续卡 / 状态回执据此走被动回复。
-          registerPendingMultiQuestion(
-            account.accountId,
-            questionId,
-            scope,
-            peerId,
-            questions,
-            undefined,
-            envelope.messageId,
-            sequential ? 'sequential' : 'legacy',
-            // 框架挂起 ask_user 记录的 sessionKey——插件直提整单答案的查表键
-            // （`claimPendingAgentQuestionAnswer`）。框架的 turn 就跑在这个
-            // session（`routeSessionKey: route.sessionKey`）⇒ 命中同一条记录。
-            route.sessionKey,
-          );
-          // ask_user 前先固化已累积的流式内容（同单问题分支，评审意见 6）
-          // static 的 flush 走 tolerant：前置文本发送失败不终态化 controller
-          // （PR #81 评审 N1）
-          if (streamingController?.isStaticSendMode) {
-            // flush 是收集器看不到的委托发送：结算时刻不能断言「不可见」
-            delivery.unobserved = true;
-            await streamingController.flushSegment({ signal: combinedAbortSignal, tolerant: true });
-          } else if (streamingController) {
-            delivery.unobserved = true;
-            await streamingController.closeSegment('ask_user', { signal: combinedAbortSignal });
-          }
-          // 前置文本未送达 → 不标记「内容已外部投递」（保住终稿 rescue 路径）
-          const preambleFailed = streamingController?.hasStaleBuffer === true;
-          if (preambleFailed) {
-            dlog?.warn('[question] ask_user preamble not delivered (multi) — keeping final rescue path open');
-          }
-          // 卡片发送前二次复查取消信号（await 期间可能已取消）
-          if (combinedAbortSignal.aborted) {
-            dlog?.info('[question] skipped: turn cancelled before cards (multi)');
-            // 用户根本没看到卡片 ⇒ 退役 pending：否则他后续的普通消息会被
-            // 拦截层吞成「一个他没见过的问题」的答案（评审修复）。
-            retirePendingMultiQuestion(questionId);
-            return;
-          }
-          // 纯文本兜底要补的题目区间 [from, to)：顺序发题只补「本次尝试过的
-          // 那张卡」（第 1 题），群聊旧路径补「从失败那张起的后续题」。
-          let undeliveredFrom = 0;
-          let undeliveredTo = 0;
-          try {
-            if (sequential) {
-              // 只发第 1 题；后续题卡由用户点选后经 interaction 回调续发
-              const state = getPendingMultiQuestionState(questionId);
-              if (!state) throw new Error('multi-question pending missing');
-              const cardResult = await sendSequentialQuestionCard({
-                state,
-                index: 0,
-                account,
-                to: qualifiedTarget,
-                log: dlog,
-              });
-              undeliveredFrom = 0;
-              undeliveredTo = 1; // 顺序发题本轮只尝试第 1 题
-              if (cardResult.error) {
-                throw new Error(`question card send failed: ${cardResult.error}`);
-              }
-              // 已成功发出的第 1 题卡登记进收集器（同单问题卡，issue #205 审查 blocker）
-              delivery.recordCard(cardResult);
-              outboundSendOk++;
-            } else {
-              for (const [index, question] of questions.entries()) {
-                const cardText = formatMultiQuestionCard(question, index, questions.length);
-                const keyboard = buildMultiQuestionKeyboard(questionId, index, question);
-                // 每张卡都挂**同一个显式锚点**（本轮 inbound msg_id）走被动
-                // 回复；锚点不可用时逐张降级主动。
-                undeliveredFrom = index; // 这张卡没发出去 ⇒ 兜底从这里开始补
-                undeliveredTo = questions.length;
-                const cardResult = await sendQuestionMessage({
-                  account,
-                  accountId: account.accountId,
-                  to: qualifiedTarget,
-                  text: cardText,
-                  keyboard: keyboard as never,
-                  anchorMsgId: envelope.messageId,
-                  log: dlog,
-                });
-                if (cardResult.error) {
-                  throw new Error(`question card send failed: ${cardResult.error}`);
-                }
-                // 逐卡登记（同单问题卡，issue #205 审查 blocker）
-                delivery.recordCard(cardResult);
-                outboundSendOk++;
-              }
-            }
-            // 标记流式控制器：内容已通过外部通道投递，finalize 不走 fallback
-            if (!preambleFailed) streamingController?.markDeliveredExternally();
-            dlog?.debug(`[question] sent multi-question ask_user questionId=${questionId} questions=${questions.length} sequential=${sequential}`);
-            return;
-          } catch (err) {
-            outboundSendFail++;
-            dlog?.error(`[question] multi-question send failed: ${err instanceof Error ? err.message : String(err)}`);
-            // ⚠️ 置位「兜底待发」标志（issue #208 残余面）：多题只有**这一个**
-            // catch ⇒ 它同时覆盖 c2c 顺序发题的 throw（约 sendSequentialQuestionCard）
-            // 与群聊旧路径的 throw（循环内 sendQuestionMessage）两条失败路径，
-            // 不在多处重复置位。
-            questionFallbackPending = true;
-            // 首卡没送达 ⇒ 用户看不到任何题目 ⇒ 退役 pending（避免他后续的
-            // 普通消息被当成「没见过的那个问题」的答案）。
-            // 注意：**部分送达**（首卡成功、后续卡失败）时 pending 仍保留——
-            // 用户至少看得见第一题，可以作答。
-            if (outboundSendOk === 0) retirePendingMultiQuestion(questionId);
-            // 已发出的卡片仍可点选；此处走纯文本兜底补全未送达部分
-            //
-            // ⚠️ **兜底正文必须重渲**（issue #208）：此前直接落到默认路径，
-            // 发出去的是框架的**英文原文**（`Question for you:` / `Reply by
-            // number or question id.`）——用户看到的是一段机器生成的英文题目
-            // 列表。这里按「未送达的题目」重渲成中文卡文（无键盘引导，与
-            // 单题卡兜底同构），并同步更新 `text`（下游去重/结算都用它）。
-            const rendered = renderMultiQuestionFallback(questions, undeliveredFrom, undeliveredTo);
-            if (rendered) {
-              payload = { ...payload, text: rendered };
-              text = rendered;
-            }
-          }
-        } else {
-          dlog?.debug(`[question] multi-question prompt unparseable questionId=${questionId}; plain text`);
+          questionFallbackPending = true;
+          text = outcome.text;
+          payload = { ...payload, text };
         }
       }
 
@@ -1761,38 +1499,4 @@ function createStreamingController(
     sendMode,
     sendStatic,
   });
-}
-
-// ── 辅助函数 ──
-
-/**
- * 多题卡的**纯文本兜底正文**（issue #208）。
- *
- * 题卡发送失败后走纯文本兜底时，正文必须**重渲**成中文卡文：框架的 ask_user
- * 多题投递文本是英文原文（`Question for you:` / `Reply by number or question
- * id.`）——直接发出去，用户看到的是一段机器生成的英文题目列表。
- *
- * 与单题卡兜底同构：以 `keyboardAttached: false` 重渲（键盘没发出去，正文不得
- * 再指引用户「点下方按钮」）；只补**未送达**的题目（`from` 之后的），此前已经
- * 发出去的卡片仍可点选，不必重复。
- */
-function renderMultiQuestionFallback(
-  questions: readonly QuestionDef[],
-  from: number,
-  to: number,
-): string {
-  const start = Math.max(0, from);
-  const end = Math.min(questions.length, Math.max(start, to));
-  const remaining = questions.slice(start, end);
-  if (remaining.length === 0) return '';
-  return remaining
-    .map((question, i) =>
-      formatQuestionCard(question, {
-        variant: 'multi',
-        index: start + i,
-        total: questions.length,
-        keyboardAttached: false,
-      }),
-    )
-    .join('\n\n');
 }
