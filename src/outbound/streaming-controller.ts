@@ -886,3 +886,58 @@ export function shouldUseStreaming(
   const streaming = account.config?.streaming;
   return !!streaming && streaming.mode !== 'off';
 }
+
+/** 框架回调只负责分段。信号也传入队列，执行时重新检查取消状态。 */
+export function streamingReplyOptions(stream: StreamingController | null, signal: AbortSignal) {
+  if (!stream) return {};
+  const flush = async () => {
+    if (!signal.aborted) await stream.flushSegment({ signal });
+  };
+  return {
+    // static 模式自己聚合文本，工具启动前就要固化上一段，即使 verbose 关闭。
+    ...(stream.isStaticSendMode ? {
+      disableBlockStreaming: true,
+      allowToolLifecycleWhenProgressHidden: true,
+      onToolStart: flush,
+    } : {}),
+    onPartialReply: async ({ text }: { text?: string }) => {
+      if (text && !signal.aborted) await stream.onPartialReply(text, { signal });
+    },
+    onAssistantMessageStart: stream.isStaticSendMode ? flush : async () => {
+      if (!signal.aborted) await stream.beginSegment({ signal });
+    },
+  };
+}
+
+/**
+ * 工具调用只封当前段。若派发已先结束（parked），迟到的 final 是最后一次
+ * 送达机会：静态发送失败需补正文，流式消息只能补尚未送达的尾部。
+ */
+export async function handleStreamBoundary(
+  stream: StreamingController,
+  kind: 'tool' | 'final',
+  text: string,
+  isError: boolean,
+  signal: AbortSignal,
+): Promise<'continue' | 'resend-body' | 'check-tail'> {
+  if (kind === 'tool') {
+    if (stream.isStaticSendMode) await stream.flushSegment({ signal });
+    else await stream.closeSegment('tool_call', { signal });
+    return 'continue';
+  }
+
+  // 失败通知由普通文本路径处理，不能被流式去重吞掉。
+  if (text && !isError && !signal.aborted) await stream.absorbFinalText(text, { signal });
+  const wasParked = stream.parked;
+  if (stream.isStaticSendMode) {
+    if (wasParked && !signal.aborted) {
+      await stream.finalize();
+      if (stream.currentPhase === 'failed' && text && !isError) return 'resend-body';
+    }
+    return 'continue';
+  }
+
+  // finalize 会清除 parked，因此要用收尾前的快照。
+  await stream.finalize();
+  return wasParked && text && !isError ? 'check-tail' : 'continue';
+}

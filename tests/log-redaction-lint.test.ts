@@ -305,6 +305,7 @@ group('管辖文件扫描（本分支修复面）');
 
 const OWNED_FILES = [
   'src/dispatch/dispatch.ts',
+  'src/dispatch/reply-delivery.ts',
   'src/dispatch/ingress-evidence.ts',
   'src/middleware/access-control.ts',
   'src/gateway/event-handlers.ts',
