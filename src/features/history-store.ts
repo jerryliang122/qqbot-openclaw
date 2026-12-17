@@ -1,4 +1,4 @@
-import { MemoryHistoryStore } from '@tencent-connect/qqbot-nodejs';
+import { historyBuffer as sdkHistoryBuffer, MemoryHistoryStore, type Middleware } from '@tencent-connect/qqbot-nodejs';
 import type { HistoryStore, HistoryEntry } from '@tencent-connect/qqbot-nodejs';
 import { sharedState } from '../utils/shared-state.js';
 
@@ -20,6 +20,23 @@ export function getHistoryStore(): HistoryStore {
 /** 用 accountId 前缀隔离多账号，避免同群历史串用 */
 export function historyGroupKey(accountId: string, groupId: string): string {
   return `${accountId}:${groupId}`;
+}
+
+// SDK 默认填入静态 limit=50，会覆盖 ctx.state.policy 中的群配置。
+export function historyBuffer(accountId: string): Middleware {
+  const store = getHistoryStore();
+  return async (ctx, next) => {
+    const gid = ctx.message.groupOpenid;
+    const policy = (ctx.state.policy as { group?: { historyLimit: number } } | undefined)?.group;
+    const room = ctx.state.roomEventPolicy as { effectiveMode?: string } | undefined;
+    if (ctx.message.kind !== 'group' || !gid || !policy || room?.effectiveMode === 'room_event') return next();
+    const key = historyGroupKey(accountId, gid);
+    if (policy.historyLimit <= 0) {
+      store.clear?.(key);
+      return next();
+    }
+    return sdkHistoryBuffer({ store, limit: policy.historyLimit, groupKey: () => key })(ctx, next);
+  };
 }
 
 /** 清空群历史（dispatch 完成后调用，historyMode=clear 语义） */
@@ -62,6 +79,15 @@ export function recordOutboundToGroupHistory(
  * 无 bot 出站记录时不动（保守：等价于不清）。返回保留的条数（供日志）。
  */
 export function trimGroupHistoryAfterLastBot(accountId: string, groupId: string, limit: number): number {
+  return trimThrough(accountId, groupId, limit, entry => (entry as Partial<OutboundHistoryEntry>).isBot === true);
+}
+
+// 批次载体是最后一条消息。若已被淘汰或被较新的请求清理，剩余历史全部保留。
+export function consumeGroupHistory(accountId: string, groupId: string, messageId: string, limit: number): void {
+  trimThrough(accountId, groupId, limit, entry => entry.messageId === messageId);
+}
+
+function trimThrough(accountId: string, groupId: string, limit: number, matches: (entry: HistoryEntry) => boolean): number {
   const store = slot.store;
   if (!store?.list || !store.clear || !store.append) return 0;
   const key = historyGroupKey(accountId, groupId);
@@ -70,16 +96,16 @@ export function trimGroupHistoryAfterLastBot(accountId: string, groupId: string,
   const entries: HistoryEntry[] = listed;
   if (entries.length === 0) return 0;
 
-  let lastBotIdx = -1;
+  let boundary = -1;
   for (let i = entries.length - 1; i >= 0; i--) {
-    if ((entries[i] as { isBot?: boolean }).isBot === true) {
-      lastBotIdx = i;
+    if (matches(entries[i]!)) {
+      boundary = i;
       break;
     }
   }
-  if (lastBotIdx < 0) return 0;
+  if (boundary < 0) return 0;
 
-  const kept = entries.slice(lastBotIdx + 1);
+  const kept = entries.slice(boundary + 1);
   store.clear(key);
   for (const e of kept) {
     store.append(key, e, Math.max(limit, kept.length));

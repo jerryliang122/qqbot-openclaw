@@ -441,12 +441,30 @@ openclaw message send --channel "qqbot" \
 | `ignoreOtherMentions` | `boolean` | `false` | 是否忽略 @了其他人但没 @机器人的消息。开启后这类消息直接丢弃，不记录历史、不触发 AI |
 | `toolPolicy` | `"full" \| "restricted" \| "none"` | `"restricted"` | 群聊中 AI 可使用的工具范围。`full`=全部可用；`restricted`=限制敏感工具（如命令执行、文件操作）；`none`=禁止所有工具调用 |
 | `prompt` | `string` | 内置默认提示词 | 该群专属的系统提示词，会追加到全局 systemPrompt 之后 |
-| `historyLimit` | `number` | `20` | 群历史消息缓存条数（0 禁用） |
-| `historyMode` | `"clear" \| "rolling"` | `"clear"` | `clear`：每次回复后清空历史（旧行为）。`rolling`：bot 自己的发言也计入历史，回复后裁剪到 bot 最后一条发言之后（AI 能看到自己上次说到哪） |
-| `unmentionedInbound` | `"user_request" \| "room_event"` | `"user_request"` | `room_event`：像普通群成员一样读到所有消息，未 @ 的作为被动房间事件（详见下文；需群主开启全量推送模式）。也可在 `agents.entries.<id>.groupChat.unmentionedInbound`（按 agent）或 `messages.groupChat.unmentionedInbound`（全局）声明 |
+| `mode` | `"mention" \| "room_event"` | `"mention"` | 全量群按需响应，@、称呼或引用唤醒时一次带上历史。历史最多 16,000 字符，优先保留最新消息。普通聊天也要推理时选 `room_event`。具体群优先于 `*`，同层 `mode` 优先于旧设置。省略时沿用旧配置和框架回落。 |
+| `historyLimit` | `number` | `100` | 群历史消息缓存条数（0 禁用） |
+| `historyMode` | `"clear" \| "rolling"` | `"clear"` | `clear`：只清理到本次请求，保留处理期间收到的新消息。`rolling`：bot 自己的发言也计入历史，回复后裁剪到 bot 最后一条发言之后（AI 能看到自己上次说到哪） |
+| `unmentionedInbound` (legacy) | `"user_request" \| "room_event"` | `"user_request"` | `room_event`：像普通群成员一样读到所有消息，未 @ 的作为被动房间事件（详见下文；需群主开启全量推送模式）。也可在 `agents.entries.<id>.groupChat.unmentionedInbound`（按 agent）或 `messages.groupChat.unmentionedInbound`（全局）声明 |
 | `roomEventRequireMessageTool` | `boolean` | `true` | room_event 下是否强制要求 `message` 工具可用。`true`（默认）：工具确定不可用时该群**自动降级为 `user_request`**（恢复正常回复权）并打一条 WARN；`false`：不降级，保持严格静默语义（由用户自行保证工具面） |
 | `tools` | `object` | — | 群级工具白名单（`allow` / `alsoAllow` / `deny`），显式声明时原样透传给框架，优先级高于 `toolPolicy`。⚠️ room_event 群若在此排除 `message`，该群将失去唯一发声通道（插件会自动降级并告警） |
 | `coalesce` | `object` | `{enabled: true, strategy: "plugin", maxBatchSize: 10}` | 群消息排队与合批配置（详见下文「群消息排队与合批」）。`enabled=false`→排队但不合并（followup） |
+
+**升级自动迁移**　升级后首次启动 QQBot 账号时，插件通过 OpenClaw 原子更新默认账号和命名账号的群配置，无需运行 Doctor。有效门控为开启时，旧的显式 `unmentionedInbound` 值 `user_request` 和 `room_event` 分别转换为 `mode: "mention"` 和 `mode: "room_event"`。已有 `mode`、仅配置门控、关闭门控或转换通配项会改变其他群响应方式时，保留原配置。写入失败会告警并继续读取旧配置，下次启动重试。
+
+全量推送群示例。默认按需响应，只有指定群允许自主发言。
+
+```json
+{
+  "channels": {
+    "qqbot": {
+      "groups": {
+        "*": { "mode": "mention", "historyLimit": 100 },
+        "GROUP_OPENID": { "mode": "room_event" }
+      }
+    }
+  }
+}
+```
 
 #### 群消息排队与合批（插件侧）
 
@@ -530,14 +548,14 @@ Carol                          ← 气泡标签 = 载体（批次内最后一条
 
 ```json
 "groups": {
-  "GROUP_OPENID": { "unmentionedInbound": "room_event" }
+  "GROUP_OPENID": { "mode": "room_event" }
 }
 ```
 
 该开关的回落链与其他通道一致（群级最具体，框架级兜底）：
 
 ```
-channels.qqbot.groups.<id>.unmentionedInbound          （群级，最高）
+channels.qqbot.groups.<id>.mode / unmentionedInbound    （群级，最高）
   > agents.entries.<id>.groupChat.unmentionedInbound    （按 agent）
     > messages.groupChat.unmentionedInbound             （全局）
       > "user_request"                                   （默认）
@@ -574,7 +592,7 @@ channels.qqbot.groups.<id>.unmentionedInbound          （群级，最高）
 想主动保持严格静默语义，关掉降级即可：
 
 ```json
-{ "groups": { "GROUP_OPENID": { "unmentionedInbound": "room_event", "roomEventRequireMessageTool": false } } }
+{ "groups": { "GROUP_OPENID": { "mode": "room_event", "roomEventRequireMessageTool": false } } }
 ```
 
 **可见回复模式**：`messages.groupChat.visibleReplies` 决定群 turn 的最终文本是否自动投递（`"automatic"`，默认）或只走 `message` 工具（`"message_tool"`）。房间事件恒为 `"message_tool"`——即上面的结构性沉默；同一群里被 @ 的那条仍自动投递。

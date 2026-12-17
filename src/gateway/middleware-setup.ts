@@ -16,7 +16,6 @@ import {
   rateLimiter,
   mentionGate,
   quoteRef,
-  historyBuffer,
   envelopeFormatter,
   errorHandler,
 } from '@tencent-connect/qqbot-nodejs';
@@ -25,7 +24,7 @@ import { attachmentProcessor } from '../middleware/attachment.js';
 import { assembleBody } from '../dispatch/body-assembler.js';
 import { getPersistedRefIndexStore, isQuoteOfBotMessage } from '../features/ref-index-store.js';
 import { createPolicyInjector } from '../middleware/policy-injector.js';
-import { getHistoryStore, historyGroupKey } from '../features/history-store.js';
+import { historyBuffer } from '../features/history-store.js';
 import { dynamicAccessControl } from '../middleware/access-control.js';
 import { inboundGuard } from '../middleware/inbound-guard.js';
 import { c2cTypingIndicator } from '../middleware/typing.js';
@@ -95,16 +94,7 @@ export function setupMiddlewares(bot: QQBot, account: ResolvedQQBotAccount, opts
   //    room_event 的判定读 policyInjector 已裁决好的策略（ctx.state.roomEventPolicy），
   //    与 dispatch 的入站分类同源：只看群级配置会漏掉「per-agent / 全局配置
   //    开启 room_event」的群，导致该群同时有 transcript 与历史快照两份上下文。
-  bot.use(historyBuffer({
-    store: getHistoryStore(),
-    groupKey: (ctx) => {
-      const gid = ctx.message.groupOpenid;
-      if (ctx.message.kind !== 'group' || !gid) return undefined;
-      const roomEventPolicy = ctx.state.roomEventPolicy as { effectiveMode?: string } | undefined;
-      if (roomEventPolicy?.effectiveMode === 'room_event') return undefined;
-      return historyGroupKey(account.accountId, gid);
-    },
-  }));
+  bot.use(historyBuffer(account.accountId));
 
   // 5. 动态访问控制 — 从 ctx.state.policy 动态读取，支持 pairing
   bot.use(dynamicAccessControl({

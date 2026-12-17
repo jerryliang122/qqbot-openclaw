@@ -1012,7 +1012,7 @@ async function main() {
             roomEventRequireMessageTool: false,
             tools: { allow: ['message', 'web_search'], alsoAllow: ['tts'], deny: ['exec'] },
           },
-          '*': { unmentionedInbound: 'user_request' },
+          '*': { mode: 'mention', unmentionedInbound: 'user_request' },
         },
       },
       applyDefaults: true,
