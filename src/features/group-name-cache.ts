@@ -52,11 +52,19 @@ export async function refreshGroupName(
   }
 }
 
-export function groupNameLookup(account: Account, get: (path: string) => Promise<unknown>): Middleware {
+export function groupNameLookup(
+  account: Account,
+  get: (path: string) => Promise<unknown>,
+  onName?: (groupId: string, name: string) => void,
+): Middleware {
   return async (ctx, next) => {
     const policy = ctx.state.policy as { group?: { name?: string } } | undefined;
     if (ctx.message.kind === 'group' && ctx.message.groupOpenid && !policy?.group?.name?.trim()) {
-      void refreshGroupName(account, ctx.message.groupOpenid, get);
+      const groupId = ctx.message.groupOpenid;
+      void refreshGroupName(account, groupId, get).then(() => {
+        const name = cachedGroupName(account, groupId);
+        if (name) onName?.(groupId, name);
+      });
     }
     await next();
   };

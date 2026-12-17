@@ -41,7 +41,12 @@ function installExitHooksOnce(): void {
   // 已知用户记账只补一次：flushKnownUsers 每次都做文件 IO，而 beforeExit
   // 处理器里安排的 IO 会让 beforeExit 再次触发 ⇒ 不加幂等守卫会无限循环。
   let knownUsersFlushAttempted = false;
+  let directoryFlushAttempted = false;
   const flushDebounceBuffers = async (): Promise<void> => {
+    // 通讯录与入站队列无依赖，尽早开始写盘，共用已有退出宽限。
+    const directoryFlush = directoryFlushAttempted ? undefined : import("./features/directory-store.js")
+      .then(m => m.flushDirectories()).catch(() => {});
+    directoryFlushAttempted = true;
     try {
       const m = await import("./features/inbound-debounce.js");
       await m.flushAllC2CInboundDebouncers();
@@ -65,6 +70,7 @@ function installExitHooksOnce(): void {
         await m.flushKnownUsers();
       } catch {}
     }
+    await directoryFlush;
   };
 
   process.on('beforeExit', () => {
