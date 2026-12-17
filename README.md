@@ -384,6 +384,12 @@ By default, the plugin connects to QQ via **WebSocket** (outbound connection, no
 
 ---
 
+### Local directory
+
+After access checks and before mention filtering, the plugin records direct contacts, groups and participating members. Each account and AppID pair has a separate file under `~/.openclaw/qqbot/data/directory/`. Records contain OpenIDs, last interaction times and available nicknames, member cards and API group names. Manual group names stay in configuration. The directory excludes message bodies and avatars and keeps group members separate from direct contacts.
+
+Each file holds up to 5,000 recent records. Reads and writes prune entries inactive for 30 days. Writes are normally batched over five seconds. Abrupt shutdown may lose pending updates. To clear the directory, stop the gateway and delete the JSON files in that folder. Directory search and sending by name are not yet available.
+
 ### Group Chat Configuration
 
 The plugin provides flexible group chat controls, allowing you to customize trigger rules, tool permissions, and AI behavior per group.
