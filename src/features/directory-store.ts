@@ -121,11 +121,11 @@ export class DirectoryStore {
     }
   }
 
-  async snapshot(): Promise<Contact[]> {
+  async snapshot(readOnly = false): Promise<Contact[]> {
     const read = this.chain.then(async () => {
       await this.load();
       this.prune();
-      if (this.dirty) this.schedule();
+      if (this.dirty && !readOnly) this.schedule();
       return Array.from(this.rows.values(), row => ({ ...row }));
     });
     this.chain = read.then(() => {}, () => {});
@@ -163,9 +163,19 @@ export class DirectoryStore {
   }
 }
 
-export function directoryFor(account: Account): DirectoryStore {
+function directoryFile(account: Account): string {
   const hash = createHash('sha256').update(JSON.stringify([account.accountId, account.appId])).digest('hex');
-  const file = path.join(homedir(), '.openclaw', 'qqbot', 'data', 'directory', hash + '.json');
+  return path.join(homedir(), '.openclaw', 'qqbot', 'data', 'directory', hash + '.json');
+}
+
+// 网关内读取尚未写盘的记录。独立 CLI 每次重新读盘，不注册写者或安排清理写回。
+export function readDirectory(account: Account): Promise<Contact[]> {
+  const file = directoryFile(account);
+  return (stores.get(file) ?? new DirectoryStore(file)).snapshot(true);
+}
+
+export function directoryFor(account: Account): DirectoryStore {
+  const file = directoryFile(account);
   let store = stores.get(file);
   if (!store) {
     store = new DirectoryStore(file);
