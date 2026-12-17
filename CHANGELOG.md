@@ -8,6 +8,49 @@
 
 ---
 
+## [9.1.0] - 2026-12-17
+
+### 变更
+
+- **runtime 能力探测精简 + 删除零引用符号**：`src/adapter/resolve.ts` 的 `resolveRuntimeAdapters` 此前用「多路径 probe」（`probeFunction` 沿候选路径逐段查找 API）逐个能力探测，代码量大且易随框架调整漂移。现在改为按**已知路径直接绑定**（`bindMethod`），一次绑定即拿到 `this` 上下文正确的方法；可选能力的诊断从「每次解析都打 info」改为 **debug**，且**只在首次解析 / runtime 被替换时输出**。方法绑定语义、请求追踪与公开导出面**逐字不变**。
+  - **删除 `src/adapter/contract.ts` 及其 `verifyRuntimeContract`（注册期 fail-fast 移除）**：⚠️ 这里要说准——被删的 `REQUIRED` 探针列表**原本就是空集合** ⇒ 该 fail-fast **从来没有拦截过任何能力缺失**（`missing` 恒为空、`ok` 恒为 true），`OPTIONAL` 探针只写 debug 日志、不影响注册。⇒ **移除后不损失任何实际拦截能力**，注册流程的行为零变化；被删的 `index.ts` 注册期分支只是恒不触发的死路径。
+  - **删除零引用符号**：`getRequestTarget` / `getRequestAccountId`（`src/request-context.ts`）、`TypingParams` / `TypingState`（`src/types-plugin.ts`）、`getQQBotMediaDir`（`src/utils/platform.ts`）；另删 `RuntimeAdapters` 上同样零引用的三个字段 `recordInboundSession` / `resolveEnvelopeFormatOptions` / `saveRemoteMedia`（远程媒体另有一条独立的 SDK 实现，不走该字段）。
+  - ⚠️ **公开 API 导出面不变**：被删的类型**未从 `index.ts` 导出**（`src/types-plugin.ts` 不在任何公开 re-export 链上）⇒ **无破坏性变更**，下游 import 不受影响。
+  - 守卫：`tests/runtime-adapter.test.ts`（新增，16 处断言：注册、缺失能力诊断、runtime 替换后刷新缓存、方法绑定、请求追踪）。
+
+- **媒体发送的四个公开入口（图片 / 语音 / 视频 / 文件）合并为同一条发送生命周期**：此前四个方法各自复制一遍「解析锚点 → 记录主动预算 → 发送 → 校验异步错误体 → 死锚点重试 → 回滚锚点」的流程，四份副本各自演化（超时标签与重试标签口径一度不一致）。现在抽出 `sendMediaWithAnchor`（`src/gateway/qqbot-gateway.ts`）统一承接，四个方法只保留各自的 `fileType` 与 source 归一化；超时标签、主动预算登记、死锚点回退与锚点回滚语义**逐字不变**。
+  - ⚠️ **SSRF 收口未被绕过**：四个方法**仍然全部汇入 `sendRichMedia`**（同一文件），远程地址的 `isRemoteHttpUrl` 判定与 `validateRemoteUrl` 校验**早于任何上传 / 发送尝试**——被拦的地址绝不会在「上传失败 → 去掉引用重发」的分支里换个姿势再发一次；拒绝即抛 `SsrfBlockedError`，**不降级、不重试、不「告警后照发」**。收口由源码级 lint 持续兜住：既有守卫 `tests/ssrf-remote-detection.test.ts`（67 例，含「四个公开发送方法全部经过 `sendRichMedia` 收口点」与「收口点内校验早于上传」两条源码级断言）。
+  - 守卫：`tests/gateway-media.test.ts`（28 例 = 4 个方法 × 7 个场景：成功 / 主动发送 / 平台拒绝 / 结果不明 / 死锚点 / 被动配额 / 重试失败）。
+
+- **死锚点重试新增 `httpStatus` 校验：非 4xx 一律不重试**：`retryOnDeadAnchor` 此前只按业务码判定「锚点已死」，**HTTP 状态码不参与判断** ⇒ 202（异步受理）/ 503（平台不可用）这类响应即便带着死锚点业务码，也会触发「剔除锚点 → 改主动重发」⇒ **用户可能收到两条**。现在重试前先看 `httpStatus`：**只有 4xx 才可能重试**，202 / 5xx / 无状态码一律不重试（按「已受理 / 结果不明」处理——宁可少发，不可重复投递）。⚠️ 业务码判定仍用**鸭子类型**（`bizCode` 字段）而非 `instanceof ApiError`——SDK 跨模块实例时 `instanceof` 不可靠。
+  - 连带：死锚点回退后的**重试结果也要过异步错误体校验**（此前只查首发结果），避免把 202 异步错误体当成功返回。
+  - 守卫：`tests/send-async-error-body.test.ts`（14 例 = 原有 4 + 新增 10，含「死锚点业务码不能覆盖 HTTP 202 / 503 的不可重试语义」与「死锚点回退仍须检查响应体」两组）。
+
+- **语音→文件降级收窄为「仅明确 `not_dispatched` 且非永久失败」**：此前 `sendVoice` 失败**一律**回退成「当文件再发一次」，**包括**平台异步受理（`dispatched`）、结果不明（`unknown`）、SSRF 本地预检拒绝等情形 ⇒ 同一内容可能被平台收下后又以文件形态再发一次（重复投递），SSRF 拦截还会白烧一次主动预算。现在按 `classifySendFailure` 的三态分档：仅 `not_dispatched` 且 `permanent === false` 才降级；`dispatched` / `unknown` / 永久拒绝**一律不降级**（保留明确的失败语义，不静默丢媒体）。⚠️ SSRF 拦截属**永久拒绝** ⇒ 不会再触发二次发送。
+  - 守卫：`tests/send-async-error-body.test.ts`（同文件，「语音仅在明确拒绝时降级文件」按 HTTP 400 / 202 / 503 三档断言）。
+
+- **ask_user 首轮卡片投递从 Dispatch 迁入 question flow**：题卡发送此前散在 `src/dispatch/dispatch.ts` 里，与主回复共用同一块投递代码 ⇒ 改题卡逻辑必须动 dispatch。现在首轮投递移入 `src/features/question-flow.ts` 的 `deliverAskUser`，复用流式前言处理与取消检查（`signal.aborted` 直接短路）；私聊逐题发送、群聊保留「一次发完 + 确认卡」旧流程；通用文本兜底、去重与结算仍留在 Dispatch。
+  - 连带：顺序题的**选项按钮与收集态渲染共用一份实现**（`buildSequentialOptionButtons`）——「收集态」带 `click_limit: 1`、「提交态」不带；**预填按钮的 `data` 改用 `submitTemplate`**（与旧实现逐字同值）。
+  - 连带：ask_user 的断言从**源码文本匹配**换成实际投递数量、目标、回调、锚点与 pending 模式的断言。
+  - ⚠️ **行为等价，无用户可见变更**。
+  - 守卫：`tests/ask-user-multi-sequential.test.ts`（54 例 = 原有 52 + 新增 2）、`tests/ask-user-passive-anchor.test.ts`（14 例）。
+
+- **per-turn 回复投递与结算隔离到新模块 `src/dispatch/reply-delivery.ts`**：`src/dispatch/dispatch.ts` 此前同时承担「派发编排」与「每轮回复投递 / 去重 / 结算 / 统计」两件事，单文件近 1800 行（现降到 963 行）。现在每轮的投递闭包、去重集合（已发文本 / 已发附件 / 已认领尾巴）、防抖窗口与结算收集器整体迁到 `createReplyDelivery`，dispatch 只保留编排；**流式 reply hooks 与 tool / final 边界**集中到 `src/outbound/streaming-controller.ts` 的 `streamingReplyOptions` / `handleStreamBoundary`。
+  - 连带：同一轮内的**并发媒体发送合并**——同一 URL 的在途请求共享一份 promise（`mediaState.pending`），各自登记回执，仅发起方计失败与回告；**取消后不再发媒体失败提示**（此前取消后仍会补一条「⚠️ N/M 个媒体发送失败」）。
+  - ⚠️ **行为变更（有意收窄）**：流式 final 尾巴补发（final tail）**只对明确 `not_dispatched` 且非永久失败重试一次**，**不再对未分类异常重试**。此前该路径对任何失败（含抛出的未分类异常）都重试一次 ⇒ 消息可能已在平台侧创建却又被发一遍 ⇒ 用户收到两条。现在 `dispatched` / `unknown` / 未分类异常一律**不重试**（宁可尾巴丢失，不可重复投递），日志留痕。
+  - 守卫：`tests/streaming-parked-finalize.test.ts`（41 例 = 原有 35 + 新增 6）、`tests/streaming-static.test.ts`（26 例）、`tests/log-redaction-lint.test.ts`（9 例）。
+
+### 修复
+
+- **普通 block 附件不再走两条路径重复发送**：block payload 的附件此前在「普通投递」与「流式分支提前转发」各发一次 ⇒ 同一附件用户收到两条。现在**只有流式分支确实跳过普通投递时**才提前转发 block 附件 / 语音；流式关闭或流式尚未接管时，只经普通投递处理附件，首次结果不明不再落入第二条发送路径。SDK、消息序号与错误分类口径不变。
+  - 守卫：`tests/streaming-parked-finalize.test.ts`（41 例，含「普通模式」「流式尚未接管」两例新守卫——旧代码上均失败）。
+
+- **final 正文去重时保留本次新增的附件**：同文本 final 此前只要正文已投递就整条跳过 ⇒ **本次新带的附件被一并丢弃**（用户看不到新附件）。现在正文去重与附件去重**分开**：正文已可见时只去掉重复正文，仍把未发送的附件交给普通投递，**保留该附件的回执与失败结算**；没有剩余附件时维持原有去重结算口径（`dedupSkipped`，不判「有意不发」，框架账本仍记 delivered）。流式控制器与 SDK 不改。
+  - 守卫：`tests/delivered-texts-conditional.test.ts`（10 例 = 原有 2 + #228 新增 2 + #229 新增 6，含 `attachments[]` 与 `mediaUrl` 两例）。
+
+- **普通投递与流式转发共用同一份附件去重记录**：#227 / #228 合并后，普通投递路径发送成功的附件**未登记**到共享的去重集合 ⇒ 同一附件仍可能在另一条路径再发一次。现在同一轮的普通投递与流式转发共用一份「已成功 URL」集合与「在途请求」表；**只有发送成功的 URL 参与去重**（部分失败时仍可补发失败项），两条路径各自登记回执与错误。
+  - 守卫：`tests/delivered-texts-conditional.test.ts`（同上，含「并发 tool 和 final 共享在途附件」等 6 例新守卫）。
+
 ## [9.0.0] - 2026-12-14
 
 ### 变更
