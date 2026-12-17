@@ -92,6 +92,7 @@ export function createPolicyInjector(
         ignoreOtherMentions: groupCfg.ignoreOtherMentions,
         historyLimit: groupCfg.historyLimit,
         prompt: groupCfg.prompt,
+        name: groupCfg.name,
         unmentionedInbound: resolved.policy.effectiveMode,
       };
 

@@ -70,6 +70,7 @@ test('应该注册 errorHandler 作为第一个中间件', () => {
   mockBot.use(function policyInjector() {});
   mockBot.use(function historyBuffer() {});
   mockBot.use(function dynamicAccessControl() {});
+  mockBot.use(function groupNameLookup() {});
   mockBot.use(function mentionGate() {});
   mockBot.use(function contentSanitizer() {});
   mockBot.use(function rateLimiter() {});
@@ -80,8 +81,8 @@ test('应该注册 errorHandler 作为第一个中间件', () => {
 
   assert.strictEqual(mockMiddlewares[0], 'errorHandler',
     'errorHandler 应该是第一个注册的中间件');
-  assert.strictEqual(mockMiddlewares.length, 13,
-    '应该注册 13 个中间件（errorHandler→envelopeFormatter）');
+  assert.strictEqual(mockMiddlewares.length, 14,
+    '应该注册 14 个中间件（errorHandler→envelopeFormatter）');
 });
 
 test('不应该注册 concurrencyGuard 中间件', () => {

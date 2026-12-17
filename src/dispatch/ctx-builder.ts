@@ -32,6 +32,7 @@ export interface CtxPayloadParams {
    * 对 evidence 无效，后者保留以兼容其他消费方）。
    */
   inboundEventKind?: string;
+  groupName?: string;
 }
 
 export function buildCtxPayload(params: CtxPayloadParams): any {
@@ -110,7 +111,7 @@ export function buildCtxPayload(params: CtxPayloadParams): any {
     conversation: {
       kind: convKind,
       id: peerId,
-      label: assembled.systemPrompt,
+      label: groupId ? (params.groupName || groupId) : assembled.systemPrompt,
     },
     message: {
       body: assembled.webBody,

@@ -434,6 +434,8 @@ openclaw message send --channel "qqbot" \
 
 #### 其他群配置项
 
+群聊上下文优先显示手动配置的 `groups.<groupOpenid>.name`（支持 `*`）。未配置时，已通过准入的群消息会触发后台查询。群名按账号和 AppID 在内存中缓存 24 小时，到期后由下一条消息触发刷新。首次查询完成前显示群 OpenID，刷新失败时沿用旧名称并退避重试。群名仅供展示，路由仍使用 OpenID。
+
 除 `requireMention` 外，每个群还支持以下配置：
 
 | 字段 | 类型 | 默认值 | 说明 |

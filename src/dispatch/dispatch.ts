@@ -18,6 +18,7 @@ import { buildEnvelope } from './envelope-builder.js';
 import { assembleBody, type AssembledBody } from './body-assembler.js';
 import { createReplyDelivery } from './reply-delivery.js';
 import { sendText, getGateway } from '../outbound/outbound-service.js';
+import { cachedGroupName } from '../features/group-name-cache.js';
 import { buildCtxPayload } from './ctx-builder.js';
 import { resolveIngressEvidence, resolveAccessPolicyInput } from './ingress-evidence.js';
 import { StreamingController, shouldUseStreaming, streamingReplyOptions } from '../outbound/streaming-controller.js';
@@ -741,6 +742,9 @@ export async function dispatchToOpenClaw(
     // ctxPayload 也在 try 内构建。
     const channelIngress = await evidencePromise;
     const ctxPayload = buildCtxPayload({
+      groupName: groupCfg && envelope.groupId
+        ? groupCfg.name.trim() || cachedGroupName(account, envelope.groupId)
+        : undefined,
       assembled,
       envelope,
       route: { ...route, accountId: routeAccountId },
