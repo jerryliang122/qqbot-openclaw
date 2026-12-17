@@ -58,7 +58,7 @@ function createMockGateway() {
 
 // ============ Controller 工厂 ============
 
-const { StreamingController } = await import("../src/outbound/streaming-controller.ts");
+const { StreamingController, streamingReplyOptions } = await import("../src/outbound/streaming-controller.ts");
 type Ctrl = InstanceType<typeof StreamingController>;
 
 const logs: string[] = [];
@@ -271,35 +271,31 @@ await test("静态: 多工具调用多段推理 — 工具开始时即时 flush�
 await test("静态: onToolStart(工具开始前)触发 flush - 消除文本延迟", async () => {
   const ctrl = makeController({ sendMode: "static" });
 
-  // 修复后真实场景（对齐 telegram 模式一：disableBlockStreaming:true 绕开 coalescer）：
-  //   用户问题 -> 中途文本A(推理累积) -> onToolStart(工具开始前)->flushSegment 立即发A
-  //   -> [工具执行] -> 中途文本B(推理累积) -> onToolStart(工具开始前)->flushSegment 立即发B
-  //   -> [工具执行] -> 最终回复C(推理累积) -> 兜底finalize发C
-  //
-  // 关键区别：flush 由 onToolStart（工具开始执行前）触发，绕开 SDK block streaming 的
-  // coalescer（minChars=800/idleMs=1000 buffer 会造成延迟）。controller 不关心触发源，
-  // 这里直接调 flushSegment() 模拟 dispatch 层 onToolStart 回调。
+  const hooks = streamingReplyOptions(ctrl, new AbortController().signal);
+  assert.strictEqual(hooks.disableBlockStreaming, true);
+  assert.strictEqual(hooks.allowToolLifecycleWhenProgressHidden, true);
+  assert.ok(hooks.onToolStart && hooks.onPartialReply);
 
   // 段A：累积（模拟 onPartialReply 持续增长）
-  await ctrl.onPartialReply("正在查询");
+  await hooks.onPartialReply({ text: "正在查询" });
   await flush();
-  await ctrl.onPartialReply("正在查询您的邮件");
+  await hooks.onPartialReply({ text: "正在查询您的邮件" });
   await flush();
   assert.strictEqual(staticSendCalls.length, 0, "段A 累积期间不应发送");
 
   // onToolStart(工具开始前) -> flushSegment 立即发段A（不等工具执行完，不等下一段）
-  await ctrl.flushSegment();
+  await hooks.onToolStart();
   await flush();
   assert.deepStrictEqual(staticSendCalls, ["正在查询您的邮件"], "段A 应在 onToolStart 立即发送");
 
   // [工具执行期间] -- 用户已收到段A
 
   // 段B：新一段推理累积（onPartialReply 重置，从短重新开始）
-  await ctrl.onPartialReply("查到3封邮件");
+  await hooks.onPartialReply({ text: "查到3封邮件" });
   await flush();
 
   // onToolStart(工具开始前) -> flushSegment 立即发段B
-  await ctrl.flushSegment();
+  await hooks.onToolStart();
   await flush();
   assert.deepStrictEqual(
     staticSendCalls,
@@ -308,7 +304,7 @@ await test("静态: onToolStart(工具开始前)触发 flush - 消除文本延�
   );
 
   // 最终回复C 累积
-  await ctrl.onPartialReply("最终回复C");
+  await hooks.onPartialReply({ text: "最终回复C" });
   await flush();
 
   // turn 结束兜底 finalize 发段C

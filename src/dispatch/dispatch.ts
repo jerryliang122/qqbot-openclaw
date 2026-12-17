@@ -20,7 +20,7 @@ import { createReplyDelivery } from './reply-delivery.js';
 import { sendText, getGateway } from '../outbound/outbound-service.js';
 import { buildCtxPayload } from './ctx-builder.js';
 import { resolveIngressEvidence, resolveAccessPolicyInput } from './ingress-evidence.js';
-import { StreamingController, shouldUseStreaming } from '../outbound/streaming-controller.js';
+import { StreamingController, shouldUseStreaming, streamingReplyOptions } from '../outbound/streaming-controller.js';
 import { ProgressCardPublisher } from '../outbound/progress-card-publisher.js';
 import { getAdapters, type RuntimeAdapters } from '../adapter/resolve.js';
 import { clearGroupHistory, trimGroupHistoryAfterLastBot } from '../features/history-store.js';
@@ -812,49 +812,7 @@ export async function dispatchToOpenClaw(
         ...(turnVisibleReplies === 'message_tool'
           ? { sourceReplyDeliveryMode: 'message_tool_only' as const }
           : {}),
-        ...(streamingController?.isStaticSendMode
-          ? {
-              // 对齐 telegram 模式一：显式关掉 SDK block streaming，绕开 coalescer
-              // （minChars=800/idleMs=1000 的 buffer 会造成文本延迟）。
-              // 文本由 onPartialReply 累积，边界由 onToolStart 自己监听 flush。
-              disableBlockStreaming: true,
-              // 让 onToolStart 在 verbose 关闭时也能触发
-              // （默认受 requiresToolSummaryVisibility 门控，verbose off 时不触发）
-              allowToolLifecycleWhenProgressHidden: true,
-              // 工具【开始执行前】触发：把已累积的上一段文本立即发出
-              // （不等工具执行完，对齐 telegram prepareAnswerLaneForToolProgress）。
-              // 已取消的 turn（评审意见 3）：中止信号已置位时不再承接/发送。
-              onToolStart: async () => {
-                if (combinedAbortSignal.aborted) return;
-                await streamingController.flushSegment({ signal: combinedAbortSignal });
-              },
-            }
-          : {}),
-        ...(streamingController
-          ? {
-              onPartialReply: async (p: { text?: string }) => {
-                if (p.text && !combinedAbortSignal.aborted) {
-                  // signal 传入：回调入队后、执行前仍可能中止（TOCTOU），
-                  // controller 内在实际执行时复查（PR #81 评审 N2）
-                  await streamingController.onPartialReply(p.text, { signal: combinedAbortSignal });
-                }
-              },
-              // 兜底：block 信号未覆盖的边界（如部分 provider 不发 text_end）
-              // 仍由 onAssistantMessageStart 触发分段。
-              // static 模式 = 固化上一段；stream 模式 = 封口上一段
-              // （整段保留、拼进同一条消息），两种模式都不再靠长度
-              // 启发式猜边界（issue #67）。已取消的 turn 同样不承接（评审意见 3）。
-              onAssistantMessageStart: streamingController.isStaticSendMode
-                ? async () => {
-                    if (combinedAbortSignal.aborted) return;
-                    await streamingController.flushSegment({ signal: combinedAbortSignal });
-                  }
-                : async () => {
-                    if (combinedAbortSignal.aborted) return;
-                    await streamingController.beginSegment({ signal: combinedAbortSignal });
-                  },
-            }
-          : {}),
+        ...streamingReplyOptions(streamingController, combinedAbortSignal),
         ...(progressPublisher
           ? {
               // progress_card 卡片快照：每次步骤更新发一条独立消息
