@@ -22,11 +22,11 @@
   - ⚠️ **SSRF 收口未被绕过**：四个方法**仍然全部汇入 `sendRichMedia`**（同一文件），远程地址的 `isRemoteHttpUrl` 判定与 `validateRemoteUrl` 校验**早于任何上传 / 发送尝试**——被拦的地址绝不会在「上传失败 → 去掉引用重发」的分支里换个姿势再发一次；拒绝即抛 `SsrfBlockedError`，**不降级、不重试、不「告警后照发」**。收口由源码级 lint 持续兜住：既有守卫 `tests/ssrf-remote-detection.test.ts`（67 例，含「四个公开发送方法全部经过 `sendRichMedia` 收口点」与「收口点内校验早于上传」两条源码级断言）。
   - 守卫：`tests/gateway-media.test.ts`（28 例 = 4 个方法 × 7 个场景：成功 / 主动发送 / 平台拒绝 / 结果不明 / 死锚点 / 被动配额 / 重试失败）。
 
-- **死锚点重试新增 `httpStatus` 校验：非 4xx 一律不重试**：`retryOnDeadAnchor` 此前只按业务码判定「锚点已死」，**HTTP 状态码不参与判断** ⇒ 202（异步受理）/ 503（平台不可用）这类响应即便带着死锚点业务码，也会触发「剔除锚点 → 改主动重发」⇒ **用户可能收到两条**。现在重试前先看 `httpStatus`：**只有 4xx 才可能重试**，202 / 5xx / 无状态码一律不重试（按「已受理 / 结果不明」处理——宁可少发，不可重复投递）。⚠️ 业务码判定仍用**鸭子类型**（`bizCode` 字段）而非 `instanceof ApiError`——SDK 跨模块实例时 `instanceof` 不可靠。
+- **死锚点重试新增 `httpStatus` 校验：有 HTTP 状态码时非 4xx 不重试**：`retryOnDeadAnchor` 此前只按业务码判定「锚点已死」，**HTTP 状态码不参与判断** ⇒ 202（异步受理）/ 503（平台不可用）这类响应即便带着死锚点业务码，也会触发「剔除锚点 → 改主动重发」⇒ **用户可能收到两条**。现在重试前先看 `httpStatus`：**有 HTTP 状态码时，只有 4xx 才可能重试**，202 / 5xx 一律不重试（按「已受理 / 结果不明」处理——宁可少发，不可重复投递）。⚠️ 判据是 `status !== undefined && !(status >= 400 && status < 500)` ⇒ **`httpStatus` 缺失时按现状仍会重试**（并非「一律不重试」）；但生产中带死锚点业务码的错误均来自 `ApiError`（构造必带 `httpStatus`）⇒ 无状态码情形实际不可达，`tests/send-async-error-body.test.ts` 也只覆盖 202 / 503 两档。⚠️ 业务码判定仍用**鸭子类型**（`bizCode` 字段）而非 `instanceof ApiError`——SDK 跨模块实例时 `instanceof` 不可靠。
   - 连带：死锚点回退后的**重试结果也要过异步错误体校验**（此前只查首发结果），避免把 202 异步错误体当成功返回。
   - 守卫：`tests/send-async-error-body.test.ts`（14 例 = 原有 4 + 新增 10，含「死锚点业务码不能覆盖 HTTP 202 / 503 的不可重试语义」与「死锚点回退仍须检查响应体」两组）。
 
-- **语音→文件降级收窄为「仅明确 `not_dispatched` 且非永久失败」**：此前 `sendVoice` 失败**一律**回退成「当文件再发一次」，**包括**平台异步受理（`dispatched`）、结果不明（`unknown`）、SSRF 本地预检拒绝等情形 ⇒ 同一内容可能被平台收下后又以文件形态再发一次（重复投递），SSRF 拦截还会白烧一次主动预算。现在按 `classifySendFailure` 的三态分档：仅 `not_dispatched` 且 `permanent === false` 才降级；`dispatched` / `unknown` / 永久拒绝**一律不降级**（保留明确的失败语义，不静默丢媒体）。⚠️ SSRF 拦截属**永久拒绝** ⇒ 不会再触发二次发送。
+- **语音→文件降级收窄为「仅明确 `not_dispatched` 且非永久失败」**：此前 `sendVoice` 失败**除 SSRF 本地预检拒绝外一律**回退成「当文件再发一次」——SSRF 早已被显式排除在降级之外（不降级、不二次发送），真正会被降级的是平台明确拒绝（`not_dispatched`）、异步受理（`dispatched`）、结果不明（`unknown`）等**其余全部失败** ⇒ 同一内容可能被平台收下后又以文件形态再发一次（重复投递）。现在按 `resolveSendFailure` 的三态分档（SSRF 先判为 `not_dispatched` + 永久，其余走 `classifySendFailure`）：仅 `not_dispatched` 且 `permanent === false` 才降级；`dispatched` / `unknown` / 永久拒绝**一律不降级**（保留明确的失败语义，不静默丢媒体）。⚠️ SSRF 拦截属**永久拒绝** ⇒ 不降级、不二次发送。
   - 守卫：`tests/send-async-error-body.test.ts`（同文件，「语音仅在明确拒绝时降级文件」按 HTTP 400 / 202 / 503 三档断言）。
 
 - **ask_user 首轮卡片投递从 Dispatch 迁入 question flow**：题卡发送此前散在 `src/dispatch/dispatch.ts` 里，与主回复共用同一块投递代码 ⇒ 改题卡逻辑必须动 dispatch。现在首轮投递移入 `src/features/question-flow.ts` 的 `deliverAskUser`，复用流式前言处理与取消检查（`signal.aborted` 直接短路）；私聊逐题发送、群聊保留「一次发完 + 确认卡」旧流程；通用文本兜底、去重与结算仍留在 Dispatch。
