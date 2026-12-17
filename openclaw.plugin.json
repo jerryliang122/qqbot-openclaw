@@ -140,7 +140,7 @@
                 "historyLimit": {
                   "type": "integer",
                   "minimum": 0,
-                  "description": "群历史缓存条数（0 禁用，默认 20）"
+                  "description": "群历史缓存条数（0 禁用，默认 100）"
                 },
                 "historyMode": {
                   "type": "string",
@@ -148,7 +148,12 @@
                     "clear",
                     "rolling"
                   ],
-                  "description": "群历史清理时机：clear=每次回复后整清 | rolling=裁剪到最后一次 bot 发言后"
+                  "description": "群历史清理时机：clear=清理至本次请求 | rolling=裁剪到最后一次 bot 发言后"
+                },
+                "mode": {
+                  "type": "string",
+                  "enum": ["mention", "room_event"],
+                  "description": "mention=缓存到唤醒（默认），room_event=允许参与闲聊。同层优先于旧配置。"
                 },
                 "unmentionedInbound": {
                   "type": "string",
@@ -622,7 +627,7 @@
                       "historyLimit": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "群历史缓存条数（0 禁用，默认 20）"
+                        "description": "群历史缓存条数（0 禁用，默认 100）"
                       },
                       "historyMode": {
                         "type": "string",
@@ -630,7 +635,12 @@
                           "clear",
                           "rolling"
                         ],
-                        "description": "群历史清理时机：clear=每次回复后整清 | rolling=裁剪到最后一次 bot 发言后"
+                        "description": "群历史清理时机：clear=清理至本次请求 | rolling=裁剪到最后一次 bot 发言后"
+                      },
+                      "mode": {
+                        "type": "string",
+                        "enum": ["mention", "room_event"],
+                        "description": "mention=缓存到唤醒（默认），room_event=允许参与闲聊。同层优先于旧配置。"
                       },
                       "unmentionedInbound": {
                         "type": "string",
@@ -990,7 +1000,11 @@
         },
         "groups.*.historyMode": {
           "label": "群历史窗口模式",
-          "help": "clear=每次回复后整清历史 | rolling=裁剪到最后一次 bot 发言之后的滚动窗口。"
+          "help": "clear=清理至本次请求 | rolling=裁剪到最后一次 bot 发言之后的滚动窗口。"
+        },
+        "groups.*.mode": {
+          "label": "群响应模式",
+          "help": "mention=唤醒时携带历史 | room_event=普通聊天也可触发推理"
         },
         "groups.*.unmentionedInbound": {
           "label": "未被 @ 消息的入站策略",

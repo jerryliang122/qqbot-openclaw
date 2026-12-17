@@ -100,11 +100,13 @@ export interface GroupConfig {
   name?: string;
   /** 群消息行为 PE（未配置时使用内置默认值） */
   prompt?: string;
-  /** 群历史消息缓存条数（0 禁用，默认 20） */
+  /** mention 按唤醒组包，room_event 允许自主参与。同层优先于旧配置。 */
+  mode?: 'mention' | 'room_event';
+  /** 群历史消息缓存条数（0 禁用，默认 100） */
   historyLimit?: number;
   /**
    * 群历史清理时机（默认 clear）：
-   * - clear：每次回复后整清（旧语义，"自上次回复以来的窗口"）
+   * - clear：处理完成后清理至触发消息
    * - rolling：回复后裁剪到最后一条 bot 出站之后（bot 发言也计入历史，
    *   对齐 telegram selectAfterLastSelf 的滚动窗口语义）
    */

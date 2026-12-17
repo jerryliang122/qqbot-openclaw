@@ -817,6 +817,13 @@ function setGroupRequireMention(
     // （双键会与读取侧 lookupGroupEntry 的精确优先语义互相踩踏，
     // 且展开 groups[原始id] 会丢失原条目其余字段）
     const targetKey = resolveGroupConfigKey(groups, groupOpenid) ?? groupOpenid;
-    groups[targetKey] = { ...groups[targetKey], requireMention };
+    const entry = { ...groups[targetKey], requireMention };
+    // QQ 面板切回 always 时，显式覆盖迁移后的 mention（包括通配继承）。
+    const mode = entry.mode ?? (entry.unmentionedInbound ? undefined : groups['*']?.mode);
+    if (!requireMention && mode) {
+      delete entry.mode;
+      entry.unmentionedInbound = mode === 'mention' ? 'user_request' : mode;
+    }
+    groups[targetKey] = entry;
   }) ?? Promise.resolve();
 }

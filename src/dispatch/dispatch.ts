@@ -23,7 +23,7 @@ import { resolveIngressEvidence, resolveAccessPolicyInput } from './ingress-evid
 import { StreamingController, shouldUseStreaming, streamingReplyOptions } from '../outbound/streaming-controller.js';
 import { ProgressCardPublisher } from '../outbound/progress-card-publisher.js';
 import { getAdapters, type RuntimeAdapters } from '../adapter/resolve.js';
-import { clearGroupHistory, trimGroupHistoryAfterLastBot } from '../features/history-store.js';
+import { consumeGroupHistory, trimGroupHistoryAfterLastBot } from '../features/history-store.js';
 import { shortId, sessionKeyDigest, shortTarget } from '../utils/redaction.js';
 import { sharedState } from '../utils/shared-state.js';
 import {
@@ -850,19 +850,17 @@ export async function dispatchToOpenClaw(
   dlog?.debug(`dispatch completed sessionKey=${route.sessionKey}`);
 
   // 群消息回复后处理历史缓存：
-  // - clear（默认）：整清，下次 @ 时组包"自上次回复以来"的窗口
+  // - clear（默认）：仅消费至当前消息，下次 @ 时组包"自上次回复以来"的窗口
   // - rolling：裁剪到最后一条 bot 出站之后（bot 发言也计入历史，
   //   AI 下次可看到自己上次说到哪；对齐 telegram selectAfterLastSelf）
-  if (envelope.chatScope === 'group' && envelope.groupId) {
+  if (groupCfg && envelope.groupId) {
     // 复用上文 groupCfg：单次 dispatch 内群配置只解析一次（#147 B5）
-    if (groupCfg?.historyMode === 'rolling') {
+    if (groupCfg.historyMode === 'rolling') {
       const kept = trimGroupHistoryAfterLastBot(account.accountId, envelope.groupId, groupCfg.historyLimit);
       dlog?.debug(`[history] rolling trim group=${envelope.groupId} kept=${kept}`);
     } else {
-      clearGroupHistory(account.accountId, envelope.groupId);
+      consumeGroupHistory(account.accountId, envelope.groupId, envelope.messageId, groupCfg.historyLimit);
     }
-  } else if (envelope.chatScope === 'group') {
-    clearGroupHistory(account.accountId, envelope.senderId);
   }
 
   // Progress card：dispatch 收尾，停止发布（无定时器，纯状态关闭）

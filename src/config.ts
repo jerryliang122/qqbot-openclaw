@@ -77,7 +77,7 @@ interface QQBotChannelConfig extends QQBotAccountConfig {
 const DEFAULT_GROUP_POLICY: GroupPolicy = "allowlist";
 
 /** 群历史缓存条数默认值 */
-const DEFAULT_GROUP_HISTORY_LIMIT = 20;
+export const DEFAULT_GROUP_HISTORY_LIMIT = 100;
 
 /** 群消息合并默认配置 */
 const DEFAULT_GROUP_COALESCE_CONFIG: Required<GroupCoalesceConfig> = {
@@ -89,7 +89,7 @@ const DEFAULT_GROUP_COALESCE_CONFIG: Required<GroupCoalesceConfig> = {
   maxBatchSize: 10,
 };
 
-const DEFAULT_GROUP_CONFIG: Omit<Required<GroupConfig>, "prompt" | "coalesce" | "historyMode" | "unmentionedInbound" | "roomEventRequireMessageTool" | "tools"> & { coalesce: Required<GroupCoalesceConfig>; historyMode: 'clear' | 'rolling'; unmentionedInbound: 'user_request' | 'room_event' } = {
+const DEFAULT_GROUP_CONFIG: Omit<Required<GroupConfig>, "mode" | "prompt" | "coalesce" | "historyMode" | "unmentionedInbound" | "roomEventRequireMessageTool" | "tools"> & { coalesce: Required<GroupCoalesceConfig>; historyMode: 'clear' | 'rolling'; unmentionedInbound: 'user_request' | 'room_event' } = {
   requireMention: true,
   ignoreOtherMentions: false,
   toolPolicy: "restricted",
@@ -113,7 +113,7 @@ export function resolveGroupPolicy(cfg: OpenClawConfig, accountId?: string): Gro
   return account.config?.groupPolicy ?? DEFAULT_GROUP_POLICY;
 }
 
-export type ResolvedGroupConfig = Omit<Required<GroupConfig>, "prompt" | "coalesce" | "historyMode" | "unmentionedInbound" | "roomEventRequireMessageTool" | "tools"> & {
+export type ResolvedGroupConfig = Omit<Required<GroupConfig>, "mode" | "prompt" | "coalesce" | "historyMode" | "unmentionedInbound" | "roomEventRequireMessageTool" | "tools"> & {
   prompt: string;
   coalesce: Required<GroupCoalesceConfig>;
   historyMode: 'clear' | 'rolling';
@@ -193,10 +193,12 @@ export function resolveGroupConfigFromAccount(account: ResolvedQQBotAccount, gro
   };
 
   // 群级显式值（不含默认值）：入站策略回落链据此判断"用户是否显式配过"
-  const unmentionedInboundExplicit = specificCfg.unmentionedInbound ?? wildcardCfg.unmentionedInbound;
+  const mode = specificCfg.mode ?? (specificCfg.unmentionedInbound ? undefined : wildcardCfg.mode);
+  const unmentionedInboundExplicit = mode === 'mention' ? 'user_request'
+    : mode ?? specificCfg.unmentionedInbound ?? wildcardCfg.unmentionedInbound;
 
   return {
-    requireMention: specificCfg.requireMention ?? wildcardCfg.requireMention ?? accountDefaultRequireMention,
+    requireMention: mode ? true : specificCfg.requireMention ?? wildcardCfg.requireMention ?? accountDefaultRequireMention,
     ignoreOtherMentions: specificCfg.ignoreOtherMentions ?? wildcardCfg.ignoreOtherMentions ?? DEFAULT_GROUP_CONFIG.ignoreOtherMentions,
     toolPolicy: specificCfg.toolPolicy ?? wildcardCfg.toolPolicy ?? DEFAULT_GROUP_CONFIG.toolPolicy,
     name: specificCfg.name ?? wildcardCfg.name ?? DEFAULT_GROUP_CONFIG.name,

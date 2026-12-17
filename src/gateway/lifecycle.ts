@@ -17,6 +17,7 @@ import {
 import { getQQBotRuntime } from '../runtime.js';
 import { getAdapters } from '../adapter/resolve.js';
 import { QQBotGateway } from './qqbot-gateway.js';
+import { migrateGroupModesOnStart } from './group-mode-migration.js';
 import { createPluginLogger } from '../utils/plugin-logger.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
 import { registerGateway, unregisterGateway, getGateway } from '../outbound/outbound-service.js';
@@ -47,6 +48,9 @@ export async function startAccountWithCredentialRecovery(ctx: StartAccountContex
     ...(ctx.log?.info ? { output: ctx.log as PluginLogger } : {}),
   });
   const runtime = getQQBotRuntime();
+  const migration = migrateGroupModesOnStart(cfg, getAdapters(runtime).persistConfig, log);
+  if (migration) await migration;
+  if (abortSignal?.aborted) return;
 
   // 凭据文件：账号启动时读一次（resolveQQBotAccount 是热路径，不读盘）
   if (!account.clientSecret && account.secretSource === 'file') {

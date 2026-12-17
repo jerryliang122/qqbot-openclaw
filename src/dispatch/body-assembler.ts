@@ -224,13 +224,26 @@ function pickBatchBaselineHistory(layers: MemberLayers[]): HistoryEntry[] | unde
 }
 
 /** 历史块文本（每条一行 `[sender] content`） */
+const HISTORY_CHAR_LIMIT = 16_000;
+
 function buildHistoryText(history: HistoryEntry[]): string {
-  return history
-    .map((h) => {
-      const label = formatSenderLabel(h.senderName, h.senderId);
-      return `[${label}] ${h.content}`;
-    })
-    .join('\n');
+  const lines: string[] = [];
+  let remaining = HISTORY_CHAR_LIMIT;
+  for (let i = history.length - 1; i >= 0 && remaining > 0; i--) {
+    const h = history[i]!;
+    const time = h.timestamp > 0 && Number.isFinite(new Date(h.timestamp).getTime())
+      ? new Date(h.timestamp).toISOString() + ' ' : '';
+    const label = formatSenderLabel(h.senderName, h.senderId);
+    const line = `${time}[${label}] ${h.content}`.replace(/[\r\n\u2028\u2029]+/g, ' ')
+      .replace(/\[(Chat history begins|Chat history ends|Current message)\]/gi, '［$1］');
+    if (line.length > remaining) {
+      if (!lines.length) lines.push(line.slice(0, remaining - 1) + '…');
+      break;
+    }
+    lines.push(line);
+    remaining -= line.length + 1;
+  }
+  return lines.reverse().join('\n');
 }
 
 // ── 局部组装函数 ─────────────────────────────────────────────

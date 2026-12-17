@@ -242,7 +242,7 @@ await test('room_event 裁决同源：只有注入点与网关入口可调用裁
     ['src/gateway/qqbot-gateway.ts', 'src/middleware/policy-injector.ts'],
     '裁决只在 policy-injector（挂 ctx.state）与网关入口发生；dispatch / 中间件链必须读 ctx.state.roomEventPolicy，不得各自重算。',
   );
-  for (const rel of ['src/dispatch/dispatch.ts', 'src/gateway/middleware-setup.ts']) {
+  for (const rel of ['src/dispatch/dispatch.ts', 'src/features/history-store.ts']) {
     assert.ok(
       read(rel).includes('roomEventPolicy'),
       `${rel} 应消费 ctx.state.roomEventPolicy`,

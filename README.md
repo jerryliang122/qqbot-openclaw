@@ -451,10 +451,28 @@ Besides `requireMention`, each group supports these settings:
 | `ignoreOtherMentions` | `boolean` | `false` | If enabled, messages that @mention others but not the bot are silently dropped (not recorded, no AI trigger) |
 | `toolPolicy` | `"full" \| "restricted" \| "none"` | `"restricted"` | Tool scope available to AI in this group. `full`=all tools; `restricted`=sensitive tools restricted (e.g., command execution, file ops); `none`=no tool calls allowed |
 | `prompt` | `string` | built-in default | Group-specific system prompt, appended after global systemPrompt |
-| `historyLimit` | `number` | `20` | Cached group history message count (0 disables) |
-| `historyMode` | `"clear" \| "rolling"` | `"clear"` | `clear`: wipe history after each reply (legacy). `rolling`: bot outbounds are recorded too, and history is trimmed to after the bot's last message (AI sees what it last said) |
-| `unmentionedInbound` | `"user_request" \| "room_event"` | `"user_request"` | `room_event`: read all messages like a group member; un-@'d traffic becomes passive room events (see [Room Events](#room-events-for-full-mode-groups-unmentionedinbound--opt-in); requires full-push-mode group) |
+| `mode` | `"mention" \| "room_event"` | `"mention"` | On full-push groups, buffer chatter until a mention, name match or reply wakes the bot. Include up to 16,000 history characters, newest first in priority. Choose `room_event` for ambient inference. Group settings override `*`. At equal scope `mode` wins. Omit it to retain legacy settings and framework fallback. |
+| `historyLimit` | `number` | `100` | Cached group history message count (0 disables) |
+| `historyMode` | `"clear" \| "rolling"` | `"clear"` | `clear`: clear through the triggering message and retain later arrivals. `rolling`: bot outbounds are recorded too, and history is trimmed to after the bot's last message (AI sees what it last said) |
+| `unmentionedInbound` (legacy) | `"user_request" \| "room_event"` | `"user_request"` | `room_event`: read all messages like a group member; un-@'d traffic becomes passive room events (see [Room Events](#room-events-for-full-mode-groups-unmentionedinbound--opt-in); requires full-push-mode group) |
 | `coalesce` | `object` | `{enabled: true}` | Group queueing config (see [Group Message Queueing](#group-message-queueing-configuration-coalesce--groupcoalesce)) |
+
+**Automatic migration.** On the first QQBot account start after upgrading, OpenClaw atomically updates default and named accounts. With mention gating enabled, explicit `unmentionedInbound` values `user_request` and `room_event` become `mode: "mention"` and `mode: "room_event"` respectively. Existing modes, inherited policies, disabled gates and wildcard rules that would change another group’s behavior are preserved. A failed write logs a warning and leaves legacy settings usable until the next startup retry. No Doctor command is needed.
+
+For full-push groups, enable ambient participation only in the selected group.
+
+```json
+{
+  "channels": {
+    "qqbot": {
+      "groups": {
+        "*": { "mode": "mention", "historyLimit": 100 },
+        "GROUP_OPENID": { "mode": "room_event" }
+      }
+    }
+  }
+}
+```
 
 **Full example with multiple groups:**
 
@@ -705,7 +723,7 @@ Control how group messages are queued and merged when they arrive in quick succe
 
 > Requires the group owner to have set the group's push mode to **full message reception** (receive all messages). In AT-mode groups this setting has no observable effect (un-@'d messages never arrive).
 
-By default, un-@'d group messages only land in the history buffer. With `unmentionedInbound: "room_event"`, the bot **reads every message like a normal group member**:
+By default, un-@'d group messages only land in the history buffer. With `mode: "room_event"`, the bot **reads every message like a normal group member**:
 
 ```json
 {
@@ -715,7 +733,7 @@ By default, un-@'d group messages only land in the history buffer. With `unmenti
         "default": {
           "groups": {
             "GROUP_OPENID": {
-              "unmentionedInbound": "room_event"
+              "mode": "room_event"
             }
           }
         }
@@ -728,7 +746,7 @@ By default, un-@'d group messages only land in the history buffer. With `unmenti
 The setting resolves with the same precedence the framework uses for other channels, so it can also be declared once for every group:
 
 ```
-channels.qqbot.groups.<id>.unmentionedInbound          (per group — highest)
+channels.qqbot.groups.<id>.mode / unmentionedInbound    (per group — highest)
   > agents.entries.<id>.groupChat.unmentionedInbound    (per agent)
     > messages.groupChat.unmentionedInbound             (global)
       > "user_request"                                   (default)
@@ -769,7 +787,7 @@ The check is deliberately conservative — it only downgrades when the tool is *
 To keep the strict silence semantics on purpose, opt out of the downgrade:
 
 ```json
-{ "groups": { "GROUP_OPENID": { "unmentionedInbound": "room_event", "roomEventRequireMessageTool": false } } }
+{ "groups": { "GROUP_OPENID": { "mode": "room_event", "roomEventRequireMessageTool": false } } }
 ```
 
 #### Visible replies
