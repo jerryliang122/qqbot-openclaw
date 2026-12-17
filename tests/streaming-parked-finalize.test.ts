@@ -719,6 +719,25 @@ for (const status of [202, 503, 429]) {
   });
 }
 
+for (const streaming of [false, { mode: 'partial' }] as const) {
+  await test(`block 在${streaming ? '流式未接管' : '普通'}模式下只尝试发送附件一次`, async () => {
+    const { captured, sentTexts } = await runDispatch({ streaming, simulate: async () => {} });
+    let attempts = 0;
+    getGateway('test-account')!.sendMedia = async () => {
+      if (++attempts === 1) throw new ApiError('media result unknown', 503, '/messages');
+      return { id: 'duplicate', timestamp: Date.now() };
+    };
+
+    await assert.rejects(captured.delivery!.deliver!(
+      { text: '附件正文', mediaUrl: 'https://93.184.216.34/block.png' },
+      { kind: 'block' },
+    ), '普通投递应保留媒体失败，而不是重复尝试并结算为成功');
+    assert.equal(attempts, 1);
+    assert.equal(sentTexts.filter((text) => text.includes('媒体发送失败')).length, 1);
+    assert.equal(sentTexts.filter((text) => text === '附件正文').length, 1);
+  });
+}
+
 await test('并发 block 转发同一附件仅发送一次，两个投递均取得回执', async () => {
   const { captured, sentMedia } = await runDispatch({
     streaming: { mode: 'partial' }, simulate: async () => {},
