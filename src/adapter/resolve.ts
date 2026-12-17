@@ -1,15 +1,5 @@
-/**
- * Runtime Adapters — 一次 resolve，全程复用。
- *
- * Capability Probe 模式：按候选 API 路径探测，选出第一个可用函数。
- * 构建基线为 openclaw 2026.12.10（peer >=2026.12.10），不再保留对更旧版本的回退。
- *
- * 调用方通过 `resolveRuntimeAdapters(runtime)` 获取适配层对象，
- * 后续所有 dispatch / channel 代码只使用 adapters 上的方法。
- */
-
 import type { PluginRuntime } from 'openclaw/plugin-sdk';
-import type { PluginLogger } from '../utils/plugin-logger.js';
+import { createPluginLogger, type PluginLogger } from '../utils/plugin-logger.js';
 
 // ── 类型 ──
 
@@ -48,16 +38,10 @@ export interface RuntimeAdapters {
    * 缺失时调用方不传 `channelIngress`（行为=旧版：无 custody，其余功能不受影响）。
    */
   resolveChannelMessageIngress: ((params: any) => Promise<any>) | null;
-  /** Session 记录 */
-  recordInboundSession: ((params: any) => Promise<void>) | null;
   /** 格式化 envelope */
   formatEnvelope: ((params: any) => string) | null;
-  /** 解析 envelope format options */
-  resolveEnvelopeFormatOptions: ((cfg: any) => any) | null;
   /** Markdown 文本分块 */
   chunkMarkdownText: ((text: string, limit: number) => string[]) | null;
-  /** 远程媒体保存（图片/语音下载） */
-  saveRemoteMedia: ((opts: { url: string; subdir?: string; originalFilename?: string }) => Promise<{ path: string } | null>) | null;
   /** 获取当前配置快照 */
   getConfig: (() => any) | null;
   /**
@@ -71,143 +55,45 @@ export interface RuntimeAdapters {
   version: string;
 }
 
-// ── Probe 辅助 ──
-
-type ProbePath = string[];
-
-/**
- * 从 runtime 对象沿路径探测函数。返回 bound function 或 null。
- */
-function probeFunction(rt: any, paths: ProbePath[]): ((...args: any[]) => any) | null {
-  for (const path of paths) {
-    let target = rt;
-    let parent = rt;
-    for (let i = 0; i < path.length; i++) {
-      parent = target;
-      target = target?.[path[i]];
-      if (target === undefined || target === null) break;
-    }
-    if (typeof target === 'function') {
-      // bind 到 parent（倒数第二层），确保 this 上下文正确
-      return target.bind(parent);
-    }
-  }
-  return null;
+function bindMethod(owner: any, key: string): ((...args: any[]) => any) | null {
+  const method = owner?.[key];
+  return typeof method === 'function' ? method.bind(owner) : null;
 }
 
-// ── 主入口 ──
-
-/**
- * 一次性 resolve 所有 runtime adapter。
- *
- * 通常在 gateway ready 后（首条消息到来前）调用一次，结果缓存复用。
- * 返回 null 的字段表示该能力不可用，调用方按需降级或走 fallback。
- */
-export function resolveRuntimeAdapters(
-  rt: PluginRuntime,
-  log?: PluginLogger,
-): RuntimeAdapters {
-  const version = (rt as any).version ?? 'unknown';
-
-  const inboundRun = probeFunction(rt, [
-    ['channel', 'inbound', 'run'],
-  ]);
-
-  const dispatchInbound = probeFunction(rt, [
-    ['channel', 'inbound', 'dispatch'],
-  ]);
-
-  const resolveAgentRoute = probeFunction(rt, [
-    ['channel', 'routing', 'resolveAgentRoute'],
-  ]);
-
-  const buildAgentSessionKey = probeFunction(rt, [
-    ['channel', 'routing', 'buildAgentSessionKey'],
-  ]);
-
-  const rawBuildContext = probeFunction(rt, [
-    ['channel', 'inbound', 'buildContext'],
-  ]);
-
-  const buildInboundContext: RuntimeAdapters['buildInboundContext'] = rawBuildContext
-    ? (params) => rawBuildContext(params)
-    : null;
-
-  const resolveChannelMessageIngress = probeFunction(rt, [
-    ['channel', 'inbound', 'ingress', 'resolve'],
-  ]);
-
-  const recordInboundSession = probeFunction(rt, [
-    ['channel', 'session', 'recordInboundSession'],
-  ]);
-
-  const formatEnvelope = probeFunction(rt, [
-    ['channel', 'reply', 'formatAgentEnvelope'],
-  ]);
-
-  const resolveEnvelopeFormatOptions = probeFunction(rt, [
-    ['channel', 'reply', 'resolveEnvelopeFormatOptions'],
-  ]);
-
-  const chunkMarkdownText = probeFunction(rt, [
-    ['channel', 'text', 'chunkMarkdownText'],
-  ]);
-
-  const saveRemoteMedia = probeFunction(rt, [
-    ['channel', 'media', 'saveRemoteMedia'],
-  ]);
-
-  const getConfig = probeFunction(rt, [
-    ['config', 'current'],
-  ]);
-
-  const rawMutateConfig = probeFunction(rt, [['config', 'mutateConfigFile']]);
-
-  const persistConfig: RuntimeAdapters['persistConfig'] = rawMutateConfig
-    ? async (mutator: (cfg: any) => any) => {
-        await rawMutateConfig({
-          afterWrite: 'hot-reload',
-          mutate: mutator,
-        });
-      }
-    : null;
-
-  // 日志汇总
-  const resolved = [
-    inboundRun && 'inboundRun',
-    dispatchInbound && 'dispatchInbound',
-    resolveAgentRoute && 'resolveAgentRoute',
-    buildAgentSessionKey && 'buildAgentSessionKey',
-    buildInboundContext && 'buildInboundContext',
-    resolveChannelMessageIngress && 'resolveChannelMessageIngress',
-    recordInboundSession && 'recordInboundSession',
-    formatEnvelope && 'formatEnvelope',
-    chunkMarkdownText && 'chunkMarkdownText',
-    saveRemoteMedia && 'saveRemoteMedia',
-    getConfig && 'getConfig',
-    persistConfig && 'persistConfig',
-  ].filter(Boolean);
-
-  log?.info(
-    `[qqbot:adapter] openclaw=${version} resolved ${resolved.length} adapters: ${resolved.join(', ')}`,
-  );
-
-  return {
-    inboundRun,
-    dispatchInbound,
-    resolveAgentRoute,
-    buildAgentSessionKey,
-    buildInboundContext,
-    resolveChannelMessageIngress,
-    recordInboundSession,
-    formatEnvelope,
-    resolveEnvelopeFormatOptions,
-    chunkMarkdownText,
-    saveRemoteMedia,
-    getConfig,
-    persistConfig,
-    version,
+function resolveRuntimeAdapters(rt: PluginRuntime, log?: PluginLogger): RuntimeAdapters {
+  const { channel, config, version = 'unknown' } = rt;
+  const inbound = channel?.inbound;
+  const routing = channel?.routing;
+  const mutateConfig = bindMethod(config, 'mutateConfigFile');
+  const methods = {
+    inboundRun: bindMethod(inbound, 'run'),
+    dispatchInbound: bindMethod(inbound, 'dispatch'),
+    resolveAgentRoute: bindMethod(routing, 'resolveAgentRoute'),
+    buildAgentSessionKey: bindMethod(routing, 'buildAgentSessionKey'),
+    buildInboundContext: bindMethod(inbound, 'buildContext'),
+    resolveChannelMessageIngress: bindMethod(inbound?.ingress, 'resolve'),
+    formatEnvelope: bindMethod(channel?.reply, 'formatAgentEnvelope'),
+    chunkMarkdownText: bindMethod(channel?.text, 'chunkMarkdownText'),
+    getConfig: bindMethod(config, 'current'),
+    persistConfig: mutateConfig
+      ? async (mutate: (cfg: any) => any) => {
+          await mutateConfig({ afterWrite: 'hot-reload', mutate });
+        }
+      : null,
   };
+
+  const entries = Object.entries(methods);
+  const missing = entries.filter(([, fn]) => !fn).map(([name]) => name);
+  const logger = log ?? createPluginLogger();
+  logger.debug(
+    `[qqbot:adapter] openclaw=${version} degraded=${missing.length}/${entries.length}` +
+    (missing.length ? ` missing: ${missing.join(', ')}` : ''),
+  );
+  if (log) {
+    const resolved = entries.filter(([, fn]) => fn).map(([name]) => name);
+    log.info(`[qqbot:adapter] openclaw=${version} resolved ${resolved.length} adapters: ${resolved.join(', ')}`);
+  }
+  return { ...methods, version };
 }
 
 // ── 全局缓存（所有消费者共享同一份 adapters） ──

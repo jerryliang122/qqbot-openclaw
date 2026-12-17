@@ -12,9 +12,6 @@ import { emptyPluginConfigSchema } from 'openclaw/plugin-sdk/core';
 
 import { qqbotPlugin } from './src/channel.js';
 import { setQQBotRuntime } from './src/runtime.js';
-import { verifyRuntimeContract } from './src/adapter/contract.js';
-
-let registered = false;
 
 const plugin = {
   // 插件 record id——必须与 openclaw.plugin.json 的 id / package.json 的
@@ -28,18 +25,6 @@ const plugin = {
   configSchema: emptyPluginConfigSchema(),
   register(api: OpenClawPluginApi) {
     setQQBotRuntime(api.runtime);
-
-    if (!registered) {
-      registered = true;
-      const contract = verifyRuntimeContract(api.runtime);
-      if (!contract.ok) {
-        throw new Error(
-          `qqbot plugin incompatible with openclaw ${contract.version}: ` +
-          `missing required APIs: ${contract.missing.join(', ')}. ` +
-          `Please upgrade openclaw or downgrade the plugin.`,
-        );
-      }
-    }
 
     api.registerChannel({ plugin: qqbotPlugin as any });
   },

@@ -2,8 +2,6 @@
  * QQBot Channel Plugin 类型定义
  */
 
-import type { ResolvedQQBotAccount } from './types.js';
-
 /**
  * 配额状态
  *
@@ -36,26 +34,4 @@ export interface QuotaCheckParams {
   accountId: string;
   msgId?: string;
   scope: 'c2c' | 'group';
-}
-
-/**
- * Typing 续期参数
- */
-export interface TypingParams {
-  accountId: string;
-  to: string;
-  replyToId: string;
-  log?: {
-    debug?: (message: string) => void;
-    warn?: (message: string) => void;
-  };
-}
-
-/**
- * Typing 状态
- */
-export interface TypingState {
-  timer: NodeJS.Timeout;
-  startedAt: number;
-  renewalCount: number;
 }

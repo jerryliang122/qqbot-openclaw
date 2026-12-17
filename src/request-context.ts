@@ -34,17 +34,3 @@ export function runWithRequestContext<T>(ctx: RequestContext, fn: () => T): T {
 export function getRequestContext(): RequestContext | undefined {
   return asyncLocalStorage.getStore();
 }
-
-/**
- * 获取当前请求的投递目标地址
- */
-export function getRequestTarget(): string | undefined {
-  return asyncLocalStorage.getStore()?.target;
-}
-
-/**
- * 获取当前请求的账户 ID
- */
-export function getRequestAccountId(): string | undefined {
-  return asyncLocalStorage.getStore()?.accountId;
-}
