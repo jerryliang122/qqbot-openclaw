@@ -18,6 +18,7 @@
  * 运行方式: npx tsx tests/streaming-parked-finalize.test.ts
  */
 import assert from 'node:assert/strict';
+import { ApiError } from '@tencent-connect/qqbot-nodejs';
 
 // ============ Mock 记录（Part 1: controller 层）============
 
@@ -253,12 +254,12 @@ await test('park 幂等：再次无内容 finalize → 仍 idle，WARN 不重复
 // ============ Part 2: dispatch 层（端到端，真实 dispatchToOpenClaw）============
 
 const { dispatchToOpenClaw } = await import('../src/dispatch/dispatch.ts');
-const { registerGateway } = await import('../src/outbound/outbound-service.ts');
+const { registerGateway, getGateway } = await import('../src/outbound/outbound-service.ts');
 const { _resetAdaptersCache } = await import('../src/adapter/resolve.ts');
 
 interface CapturedDispatch {
   replyOptions?: any;
-  delivery?: { deliver?: (payload: any, info?: any) => Promise<void> };
+  delivery?: { deliver?: (payload: any, info?: any) => Promise<import('../src/dispatch/delivery-settlement.js').DeliveryResult | undefined> };
 }
 
 function makeFakeRuntime(opts: { onInboundRun?: (params: any) => Promise<any> } = {}) {
@@ -680,16 +681,55 @@ await test('N1: ask_user 前置文本 flush 失败 → 答案正文仍送达', a
 await test('N2: parked 尾巴发送失败 → 重试后送达（不静默丢 footer）', async () => {
   const { sentTexts, captured } = await runDispatch({
     streaming: { mode: 'partial' }, // stream 模式：尾巴走 dispatch 的 sendFinalTailRemainder
-    failFirstTextSend: true,
     simulate: async () => {},
   });
+  const gw = getGateway('test-account')!;
+  const send = gw.sendText.bind(gw);
+  let attempts = 0;
+  gw.sendText = async (...args) => {
+    if (++attempts === 1) throw new ApiError('rate limited', 429, '/messages');
+    return send(...args);
+  };
   await captured.replyOptions?.onPartialReply?.({ text: '正文' });
   await captured.replyOptions?.onAssistantMessageStart?.(); // 封口当前段（无活动 session）
   await captured.delivery?.deliver?.({ text: '正文\nUsage: 1 in / 2 out' }, { kind: 'final' });
+  assert.equal(attempts, 2);
   assert.ok(
     sentTexts.some((t) => t.includes('Usage')),
     '尾巴发送失败应重试并送达（修复前：{error} 被当成功 → footer 静默丢失）',
   );
+});
+
+for (const status of [202, 503, 429]) {
+  await test(`尾部补发 HTTP ${status}：受理、结果未知或等待期间取消都不得再次发送`, async () => {
+    const ac = new AbortController();
+    const { captured } = await runDispatch({
+      streaming: { mode: 'partial' }, ctxSignal: ac.signal, simulate: async () => {},
+    });
+    let attempts = 0;
+    getGateway('test-account')!.sendText = async () => {
+      attempts++;
+      if (status === 429) ac.abort();
+      throw new ApiError('test', status, '/messages');
+    };
+    await captured.replyOptions?.onPartialReply?.({ text: '正文' });
+    await captured.replyOptions?.onAssistantMessageStart?.();
+    await captured.delivery?.deliver?.({ text: '正文\nUsage: 1 in / 2 out' }, { kind: 'final' });
+    assert.equal(attempts, 1);
+  });
+}
+
+await test('并发 block 转发同一附件仅发送一次，两个投递均取得回执', async () => {
+  const { captured, sentMedia } = await runDispatch({
+    streaming: { mode: 'partial' }, simulate: async () => {},
+  });
+  await captured.replyOptions?.onPartialReply?.({ text: '正文' });
+  const deliver = () => captured.delivery!.deliver!({
+    mediaUrl: 'https://example.com/concurrent.png',
+  }, { kind: 'block' });
+  const results = await Promise.all([deliver(), deliver()]);
+  assert.equal(sentMedia.length, 1);
+  for (const result of results) assert.deepEqual(result?.messageIds, ['media-out']);
 });
 
 await test('N3: parked stream 的 isError final 不产生重复内容', async () => {

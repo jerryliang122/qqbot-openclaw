@@ -4,7 +4,7 @@ import { handleStreamBoundary, type StreamingController } from '../outbound/stre
 import type { ProgressCardPublisher } from '../outbound/progress-card-publisher.js';
 import { sendText } from '../outbound/outbound-service.js';
 import { isAskUserPayload, isNonSingleAskUserPayload } from '../features/question-helpers.js';
-import { sendMedia } from '../outbound/media-send.js';
+import { sendMedia, type SendMediaResult } from '../outbound/media-send.js';
 import { deliverReply, type DeliverPayload, type DeliverInfo, type DeliverContext } from '../outbound/deliver-pipeline.js';
 import { filterDeliveredMedia, forwardMediaUrls } from '../outbound/media-forward.js';
 import { createSyncDeliveryScope, type DeliveryResult, type SyncDeliveryScope } from './delivery-settlement.js';
@@ -89,7 +89,7 @@ export function createReplyDelivery(options: ReplyDeliveryOptions) {
    *
    * sendText 失败返回 {error} 而**不抛错**：不检查就是把失败当成功——parked
    * 场景 dispatch 已收尾，末尾兜底不会再跑，footer 就此静默丢失
-   * （PR #81 评审 N5）。失败重试一次，仍失败记 ERROR 并返回 false。
+   * （PR #81 评审 N5）。仅在明确未投递且非永久失败时重试一次。
    */
   const sendFinalTailRemainder = async (finalText: string, via: string): Promise<boolean> => {
     if (!streamingController) return false;
@@ -102,14 +102,20 @@ export function createReplyDelivery(options: ReplyDeliveryOptions) {
     claimedFinalTails.add(remainder);
     dlog?.info(`[stream-final] ${via} chars=${remainder.length}`);
     for (let attempt = 1; attempt <= 2; attempt++) {
+      if (combinedAbortSignal.aborted) return false;
       try {
         const result = await deliverCtx.sendText(qualifiedTarget, remainder);
         if (!result.error) return true;
+        if (result.failure !== 'not_dispatched' || result.permanent) {
+          dlog?.warn(`[stream-final] ${via} not retrying: ${result.failure ?? 'unknown'}`);
+          return false;
+        }
         dlog?.warn(`[stream-final] ${via} send failed (attempt ${attempt}/2): ${String(result.error)}`);
       } catch (err) {
         dlog?.warn(
           `[stream-final] ${via} send threw (attempt ${attempt}/2): ${err instanceof Error ? err.message : String(err)}`,
         );
+        return false; // 未分类异常，无法确认平台是否收到
       }
     }
     dlog?.error(`[stream-final] ${via} tail dropped after retries chars=${remainder.length}`);
@@ -117,6 +123,7 @@ export function createReplyDelivery(options: ReplyDeliveryOptions) {
   };
 
   const deliveredMediaUrls = new Set<string>();
+  const pendingMedia = new Map<string, Promise<SendMediaResult>>();
   const deliveredTexts = new Set<string>();
   // 流式 turn 的 final payload 文本暂存：框架把 usage footer（/usage tokens|full）
   // 等追加在 final 文本尾部（框架 appendUsageLine），流式增量永不包含——
@@ -216,7 +223,7 @@ export function createReplyDelivery(options: ReplyDeliveryOptions) {
 
     const forwardMedia = async () => {
       if (combinedAbortSignal.aborted) return;
-      const failures = await forwardMediaUrls(payload, delivery.ctx, deliveredMediaUrls, dlog, combinedAbortSignal);
+      const failures = await forwardMediaUrls(payload, delivery.ctx, deliveredMediaUrls, pendingMedia, dlog, combinedAbortSignal);
       outboundSendFail += failures;
     };
 
