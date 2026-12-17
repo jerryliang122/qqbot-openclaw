@@ -11,7 +11,7 @@
  *
  * 本文件钉住正确行为：
  * - 首次发送**失败** ⇒ 不登记 ⇒ 后续同文本 final 仍会再发一次（用户能看到）；
- * - 首次发送**成功** ⇒ 登记 ⇒ 后续同文本 final 被跳过（不重复投递）。
+ * - 首次发送**成功** ⇒ 登记 ⇒ 后续同文本 final 只投递新增附件。
  *
  * 运行方式: npx tsx tests/delivered-texts-conditional.test.ts
  */
@@ -107,6 +107,7 @@ function makeAccount(): any {
  */
 function installFakeGateway(failures: number) {
   const attempts: string[] = [];
+  const mediaAttempts: string[] = [];
   let remaining = failures;
   const gw: any = {
     sendText: async (_target: any, text: string) => {
@@ -117,13 +118,21 @@ function installFakeGateway(failures: number) {
       }
       return { id: `out-${attempts.length}` };
     },
-    sendMedia: async () => ({ id: 'media-out' }),
+    sendMedia: async (_target: unknown, source: string) => {
+      mediaAttempts.push(source);
+      return { id: 'media-out' };
+    },
   };
   registerGateway(ACCOUNT_ID, gw);
-  return { attempts, gw };
+  return { attempts, mediaAttempts, gw };
 }
 
-async function deliverTwice(text: string, failures: number): Promise<string[]> {
+async function deliverTwice(
+  text: string,
+  failures: number,
+  secondPayload: { attachments?: readonly { url: string }[]; mediaUrl?: string } = {},
+) {
+  let finalResult: { messageIds?: string[]; content?: string } | undefined;
   _resetAdaptersCache();
   clearQuotaCache();
   const msg = {
@@ -145,26 +154,26 @@ async function deliverTwice(text: string, failures: number): Promise<string[]> {
     const deliver = params.delivery.deliver;
     for (let i = 0; i < 2; i++) {
       try {
-        await deliver?.({ text }, { kind: 'final' });
+        finalResult = await deliver?.({ text, ...(i === 1 ? secondPayload : {}) }, { kind: 'final' });
       } catch (err) {
         // 首次发送失败会抛（失败语义交给框架判定）——测试继续跑第二次
         void err;
       }
     }
   });
-  const { attempts, gw } = installFakeGateway(failures);
+  const { attempts, mediaAttempts, gw } = installFakeGateway(failures);
   try {
     await dispatchToOpenClaw(ctx, msg, makeAccount(), runtime);
   } finally {
     unregisterGateway(ACCOUNT_ID, gw);
   }
-  return attempts;
+  return { attempts, mediaAttempts, finalResult };
 }
 
 group('首次发送失败 ⇒ 不进去重集合 ⇒ 后续同文本 final 仍会再发');
 
 await test('首次失败、第二次成功 ⇒ 实际发出 2 次（第二次没被去重跳过）', async () => {
-  const attempts = await deliverTwice('同一条正文', 1);
+  const { attempts } = await deliverTwice('同一条正文', 1);
   assert.equal(attempts.length, 2, `失败的那次不应阻止后续同文本 final，实际发出 ${attempts.length} 次`);
   assert.deepEqual(attempts, ['同一条正文', '同一条正文']);
 });
@@ -172,9 +181,23 @@ await test('首次失败、第二次成功 ⇒ 实际发出 2 次（第二次没
 group('首次发送成功 ⇒ 进去重集合 ⇒ 后续同文本 final 被跳过');
 
 await test('两次都成功 ⇒ 实际只发出 1 次（第二次命中同文本去重）', async () => {
-  const attempts = await deliverTwice('同一条正文', 0);
+  const { attempts } = await deliverTwice('同一条正文', 0);
   assert.equal(attempts.length, 1, `同文本去重应跳过第二次，实际发出 ${attempts.length} 次`);
 });
+
+const attachment = 'https://93.184.216.34/new.png';
+for (const [field, payload] of [
+  ['attachments[]', { attachments: [{ url: attachment }] }],
+  ['mediaUrl', { mediaUrl: attachment }],
+] as const) {
+  await test(`同文本 final 带 ${field}：只投递新附件并返回其回执`, async () => {
+    const { attempts, mediaAttempts, finalResult } = await deliverTwice('同一条正文', 0, payload);
+    assert.deepEqual(attempts, ['同一条正文']);
+    assert.deepEqual(mediaAttempts, [attachment]);
+    assert.deepEqual(finalResult?.messageIds, ['media-out']);
+    assert.equal(finalResult?.content, undefined);
+  });
+}
 
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed > 0) {
