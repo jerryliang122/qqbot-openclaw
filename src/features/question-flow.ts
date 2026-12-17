@@ -1,5 +1,5 @@
 /**
- * 多题顺序发题的流程编排（PR2 / issue #93）
+ * ask_user 首轮投递和私聊多题顺序发题（issue #93）
  *
  * ── 为什么需要这个模块 ─────────────────────────────────────────────
  * 改造前，多题 ask_user 一次性把 2–3 张卡全发出去，答完还要再点一次
@@ -25,7 +25,7 @@
  *   msgid-cache 池化选取）。
  *
  * ── 范围 ───────────────────────────────────────────────────────────
- * 本形态**仅用于 c2c 单聊**。群聊保持改造前的形态（全部发出 + 确认卡），
+ * 顺序发题**仅用于 c2c 单聊**。群聊保持改造前的形态（全部发出 + 确认卡），
  * 依据见 issue #93 第十节：群里默认拿不到 `ask_user` 工具，多题在群里
  * 基本不会发生 ⇒ 不动群路径 = 零回归。
  */
@@ -34,6 +34,10 @@ import type { InlineKeyboard, ResolvedQQBotAccount } from '../types.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
 import type { SendResult } from '../outbound/outbound-service.js';
 import {
+  type QuestionDef,
+  parseSingleQuestionPrompt,
+  formatQuestionCard,
+  buildQuestionOptionKeyboard,
   ANSWER_DISPLAY_MAX_GRAPHEMES,
   buildSequentialCollectKeyboard,
   buildSequentialSubmitKeyboard,
@@ -41,6 +45,15 @@ import {
   truncateGraphemeSafe,
 } from './question-card.js';
 import {
+  buildQuestionKeyboard,
+  buildMultiQuestionKeyboard,
+  formatMultiQuestionCard,
+  parseMultiQuestionPrompt,
+  registerPendingMultiQuestion,
+  registerPendingSingleQuestion,
+  markSingleQuestionResolved,
+  retirePendingMultiQuestion,
+  getPendingMultiQuestionState,
   buildSequentialAnswerPrefix,
   buildSequentialFullAnswerText,
   formatMultiQuestionAnswerDisplay,
@@ -50,6 +63,7 @@ import {
   type PendingMultiQuestionState,
 } from './question-helpers.js';
 import { submitMultiQuestionAnswer } from './question-submit.js';
+import type { StreamingController } from '../outbound/streaming-controller.js';
 import { sendQuestionMessage } from '../outbound/question-send.js';
 
 /** 渲染出来的一张顺序发题卡 */
@@ -76,28 +90,9 @@ function renderSequentialCard(
   if (!question) return null;
 
   const total = state.questions.length;
-  const isLast = index === total - 1;
-
-  if (!isLast) {
-    return {
-      text: formatSequentialQuestionCard(question, {
-        index,
-        total,
-        mode: 'collect',
-      }),
-      keyboard: buildSequentialCollectKeyboard(state.questionId, index, question),
-    };
-  }
-
-  // 最后一题：前 N-1 题的答案必须齐全，否则不能走提交态
-  let prefixComplete = true;
-  for (let i = 0; i < total - 1; i++) {
-    if (!state.answers.has(i)) {
-      prefixComplete = false;
-      break;
-    }
-  }
-  if (!prefixComplete) {
+  // 只有末题且前面每题均已作答时才显示提交模板。
+  const previous = index === total - 1 ? state.questions.slice(0, index) : undefined;
+  if (!previous || !previous.every((_, i) => state.answers.has(i))) {
     return {
       text: formatSequentialQuestionCard(question, {
         index,
@@ -109,7 +104,7 @@ function renderSequentialCard(
   }
 
   const prefix = buildSequentialAnswerPrefix(state.answers, total);
-  const collected = state.questions.slice(0, total - 1).map((q, i) => {
+  const collected = previous.map((q, i) => {
     const answer = state.answers.get(i);
     return {
       header: q.header,
@@ -136,7 +131,7 @@ function renderSequentialCard(
       collected,
       submitTemplate,
     }),
-    keyboard: buildSequentialSubmitKeyboard(state.questionId, index, question, prefix),
+    keyboard: buildSequentialSubmitKeyboard(state.questionId, index, question, submitTemplate),
   };
 }
 
@@ -295,4 +290,144 @@ async function sendSubmitReceipt(params: {
       `[question] submit receipt send threw: ${err instanceof Error ? err.message : String(err)}`,
     );
   }
+}
+
+interface AskUserDelivery {
+  ask: { questionId: string; optionValues?: string[] };
+  text: string;
+  account: ResolvedQQBotAccount;
+  scope: 'c2c' | 'group';
+  peerId: string;
+  to: string;
+  anchorMsgId: string;
+  sessionKey: string;
+  signal: AbortSignal;
+  stream: StreamingController | null;
+  log?: PluginLogger;
+  onStreamSend: () => void;
+  onCard: (result: SendResult) => void;
+  /** 同一轮可能交错投递多个 payload，失败时读取最新状态。 */
+  hasSent: () => boolean;
+}
+
+type AskUserOutcome = { kind: 'handled' | 'plain' } | { kind: 'fallback'; text: string };
+
+/** 首轮卡片由此处发送，文本兜底仍交给 dispatch 的普通投递管线。 */
+export async function deliverAskUser(ctx: AskUserDelivery): Promise<AskUserOutcome> {
+  const { ask, text, account, scope, peerId, to, anchorMsgId, signal, stream, log } = ctx;
+  const { questionId, optionValues } = ask;
+  if (signal.aborted) return { kind: 'handled' };
+
+  const single = optionValues ? parseSingleQuestionPrompt(text, optionValues) : null;
+  const questions = optionValues ? null : parseMultiQuestionPrompt(text);
+  if (!optionValues && !questions) {
+    log?.debug(`[question] multi-question prompt unparseable questionId=${questionId}; plain text`);
+    return { kind: 'plain' };
+  }
+
+  // 多题在前言发送前登记，续卡复用本轮锚点和框架挂起的 sessionKey。
+  if (questions) {
+    registerPendingMultiQuestion(
+      account.accountId, questionId, scope, peerId, questions, undefined,
+      anchorMsgId, scope === 'c2c' ? 'sequential' : 'legacy', ctx.sessionKey,
+    );
+  }
+  if (stream) {
+    ctx.onStreamSend();
+    if (stream.isStaticSendMode) await stream.flushSegment({ signal, tolerant: true });
+    else await stream.closeSegment('ask_user', { signal });
+  }
+  // 前言未送达时必须保留终稿补发路径。等待前言期间也可能发生取消。
+  const preambleFailed = stream?.hasStaleBuffer === true;
+  if (preambleFailed) log?.warn('[question] ask_user preamble not delivered — keeping final rescue path open');
+  if (signal.aborted) {
+    if (questions) retirePendingMultiQuestion(questionId);
+    return { kind: 'handled' };
+  }
+
+  const sendCard = (body: string, keyboard: InlineKeyboard) => sendQuestionMessage({
+    account, accountId: account.accountId, to, text: body, keyboard, anchorMsgId, log,
+  });
+  const record = (result: SendResult) => {
+    if (result.error) throw new Error(result.error);
+    ctx.onCard(result);
+  };
+
+  // 单题紧贴发送登记，保证用户立即点击时可查，同时不留下取消前的记录。
+  if (optionValues && scope === 'c2c') {
+    registerPendingSingleQuestion(account.accountId, questionId, scope, peerId, undefined, anchorMsgId);
+  }
+  let index = 0;
+  try {
+    if (optionValues) {
+      const keyboard = single
+        ? buildQuestionOptionKeyboard(single, {
+            questionId,
+            buildActionData: (i) => `qqbot:q:${questionId}:${i}`,
+            groupId: 'question', idPrefix: 'q', visitedLabel: '已回答',
+          })
+        : buildQuestionKeyboard(questionId, optionValues);
+      record(await sendCard(single ? formatQuestionCard(single, { variant: 'single' }) : text, keyboard));
+    } else if (questions && scope === 'c2c') {
+      const state = getPendingMultiQuestionState(questionId);
+      if (!state) throw new Error('multi-question pending missing');
+      record(await sendSequentialQuestionCard({ state, index: 0, account, to, log }));
+    } else if (questions) {
+      // 群聊仍一次发完，保留确认卡流程。
+      for (; index < questions.length; index++) {
+        const question = questions[index];
+        record(await sendCard(
+          formatMultiQuestionCard(question, index, questions.length),
+          buildMultiQuestionKeyboard(questionId, index, question),
+        ));
+      }
+    }
+    if (!preambleFailed) stream?.markDeliveredExternally();
+    log?.debug(`[question] sent ask_user questionId=${questionId} questions=${questions?.length ?? 1} scope=${scope}`);
+    return { kind: 'handled' };
+  } catch (err) {
+    log?.error(`[question] question card send failed: ${err instanceof Error ? err.message : String(err)}`);
+    if (questions) {
+      if (!ctx.hasSent()) retirePendingMultiQuestion(questionId);
+      const end = scope === 'c2c' ? 1 : questions.length;
+      return { kind: 'fallback', text: renderMultiQuestionFallback(questions, index, end) || text };
+    }
+    if (scope === 'c2c') markSingleQuestionResolved(questionId);
+    return {
+      kind: 'fallback',
+      text: single ? formatQuestionCard(single, { variant: 'single', keyboardAttached: false }) : text,
+    };
+  }
+}
+
+/**
+ * 多题卡的**纯文本兜底正文**（issue #208）。
+ *
+ * 题卡发送失败后走纯文本兜底时，正文必须**重渲**成中文卡文：框架的 ask_user
+ * 多题投递文本是英文原文（`Question for you:` / `Reply by number or question
+ * id.`）——直接发出去，用户看到的是一段机器生成的英文题目列表。
+ *
+ * 与单题卡兜底同构：以 `keyboardAttached: false` 重渲（键盘没发出去，正文不得
+ * 再指引用户「点下方按钮」）；只补**未送达**的题目（`from` 之后的），此前已经
+ * 发出去的卡片仍可点选，不必重复。
+ */
+function renderMultiQuestionFallback(
+  questions: readonly QuestionDef[],
+  from: number,
+  to: number,
+): string {
+  const start = Math.max(0, from);
+  const end = Math.min(questions.length, Math.max(start, to));
+  const remaining = questions.slice(start, end);
+  if (remaining.length === 0) return '';
+  return remaining
+    .map((question, i) =>
+      formatQuestionCard(question, {
+        variant: 'multi',
+        index: start + i,
+        total: questions.length,
+        keyboardAttached: false,
+      }),
+    )
+    .join('\n\n');
 }

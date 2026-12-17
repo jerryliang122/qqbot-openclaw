@@ -73,7 +73,7 @@ const {
   markMultiQuestionResolved,
   markMultiQuestionSubmitting,
 } = await import('../src/features/question-helpers.ts');
-const { submitSequentialAnswers } = await import('../src/features/question-flow.ts');
+const { sendSequentialQuestionCard, submitSequentialAnswers } = await import('../src/features/question-flow.ts');
 const { setMultiQuestionSubmitterForTest, setClaimTimeoutForTest } = await import('../src/features/question-submit.ts');
 const { enqueueC2CInboundMessage } = await import('../src/features/inbound-debounce.ts');
 
@@ -232,14 +232,14 @@ function installFakeGateway() {
 }
 
 /** 投递一次 ask_user payload 并**保留** fake gateway（后续 interaction 复用） */
-async function deliverAskUserKeepingGateway(payload: any, opts: { messageId: string }) {
+async function deliverAskUserKeepingGateway(payload: any, opts: { messageId: string; scope?: 'c2c' | 'group' }) {
   _resetAdaptersCache();
   // 生产等价形态：入站事件处理器会为本轮 msg_id 预注册配额窗口
   // （无 receivedAt 的重建会被拒绝 ⇒ 题卡会降级主动、不再挂锚点）
   registerMsgIdWindow({
     accountId: ACCOUNT_ID,
     msgId: opts.messageId,
-    scope: 'c2c',
+    scope: opts.scope ?? 'c2c',
     receivedAt: Date.now(),
   });
   const { msg, ctx } = makeMsgAndCtx(opts);
@@ -409,6 +409,33 @@ await test('点第 1 题选项 → 续发第 2 题卡（仍是收集态，挂同
   }
 });
 
+await test('末题缺前序答案时仍用收集态，保留选项权限和回调', async () => {
+  clearQuotaCache();
+  const { sent, gw, account, runtime } = await deliverAskUserKeepingGateway(
+    THREE_QUESTION_PAYLOAD, { messageId: 'M_SEQ_GAP' },
+  );
+  try {
+    await tap(`qqbot:qm:${QID}:0:0`, account, runtime);
+    await sendSequentialQuestionCard({
+      state: getPendingMultiQuestionState(QID)!, index: 2, account, to: 'qqbot:c2c:USER_123',
+    });
+    const last = sent[2]!;
+    assert.match(last.text, /第 3\/3 题/);
+    assert.doesNotMatch(last.text, /选完即提交/);
+    const buttons = buttonsOf(last);
+    assert.equal(buttons.length, 2);
+    for (const [i, button] of buttons.entries()) {
+      assert.equal(button.group_id, 'question-2');
+      assert.equal(button.action.type, 1);
+      assert.equal(button.action.permission.type, 2);
+      assert.equal(button.action.click_limit, 1);
+      assert.equal(button.action.data, `qqbot:qm:${QID}:2:${i}`);
+    }
+  } finally {
+    unregisterGateway(ACCOUNT_ID, gw);
+  }
+});
+
 await test('续卡发送失败 ⇒ 回执含全量手打草稿，不静默（评审 F1）', async () => {
   clearQuotaCache();
   const { sent, gw, account, runtime } = await deliverAskUserKeepingGateway(THREE_QUESTION_PAYLOAD, { messageId: 'M_SEQ_F1' });
@@ -451,6 +478,8 @@ await test('点第 2 题选项 → 续发最后一题卡（提交态：type=1 �
     assert.equal(options[0].action.type, 1, '最后一题选项必须是回调型（type=1）');
     assert.equal(options[0].action.data, `qqbot:qm:${QID}:2:0`, '选项回调 data 沿用旧契约');
     assert.equal(options[1].action.data, `qqbot:qm:${QID}:2:1`);
+    assert.equal(options[0].action.permission.type, 2);
+    assert.equal(options[0].group_id, 'question-2');
     assert.equal(options[0].action.enter, undefined, '回调型按钮不得带 enter');
     assert.equal(options[0].action.click_limit, undefined, '回调型按钮不设 click_limit（没有客户端代发）');
     assert.equal(submitCalls.length, 0, '还没答完不得提交');
@@ -751,13 +780,24 @@ await test('提交文本只能来自用户真实作答（答案值不得由插�
   );
 });
 
-await test('顺序发题只在 c2c 生效（群聊仍旧路径）', () => {
-  const src = readFileSync(new URL('../src/dispatch/dispatch.ts', import.meta.url), 'utf-8');
-  assert.ok(
-    /const sequential = scope === 'c2c'/.test(src),
-    'dispatch 必须按 scope 区分：c2c 顺序发题、群聊旧路径',
-  );
-});
+for (const scope of ['c2c', 'group'] as const) {
+  await test(`${scope} 多题首轮发送数量、回调和 pending 模式`, async () => {
+    clearQuotaCache();
+    const messageId = 'M_ROUTE_' + scope;
+    const { sent, gw } = await deliverAskUserKeepingGateway(THREE_QUESTION_PAYLOAD, { messageId, scope });
+    try {
+      assert.equal(sent.length, scope === 'c2c' ? 1 : 3);
+      assert.equal(getPendingMultiQuestionState(QID)?.mode, scope === 'c2c' ? 'sequential' : 'legacy');
+      for (const [index, card] of sent.entries()) {
+        assert.equal(card.target.scope, scope);
+        assert.equal(card.opts.msgId, messageId);
+        assert.equal(buttonsOf(card)[0].action.data, `qqbot:qm:${QID}:${index}:0`);
+      }
+    } finally {
+      unregisterGateway(ACCOUNT_ID, gw);
+    }
+  });
+}
 
 // ── 7. 插件直提整单答案（c2c 顺序发题）──
 
@@ -1090,6 +1130,7 @@ await test('源码守卫：旧认领机制已退役（客户端不再代发 keye
     'src/features/question-helpers.ts',
     'src/features/inbound-debounce.ts',
     'src/dispatch/dispatch.ts',
+    'src/features/question-flow.ts',
   ]) {
     const src = readFileSync(new URL(`../${file}`, import.meta.url), 'utf-8');
     assert.ok(
