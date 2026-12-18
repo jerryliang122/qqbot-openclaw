@@ -197,7 +197,7 @@ await test('发现3：媒体 not_dispatched + 失败提示已送达（无正文�
   );
 });
 
-await test('发现3 守卫：媒体 not_dispatched + 失败提示也失败 ⇒ 仍是 retryable not_dispatched', async () => {
+await test('发现3 守卫：媒体 not_dispatched + 失败提示也失败 ⇒ 平台拒绝后不可重试', async () => {
   const bizErr = new ApiError('media transfer failed', 400, '/v2/users/u/messages', 40034004);
   installFailingMediaGateway(bizErr);
   const ctx: DeliverContext = {
@@ -223,8 +223,8 @@ await test('发现3 守卫：媒体 not_dispatched + 失败提示也失败 ⇒ �
   }
 
   assert.ok(error);
-  assert.ok(error instanceof PlatformMessageNotDispatchedError, '什么都没送达 ⇒ 仍是可重试未派发错误');
-  assert.equal(wouldCoreRetry(error), true);
+  assert.ok(error instanceof PlatformMessageNotDispatchedError, '什么都没送达 ⇒ 仍是未派发错误');
+  assert.equal(wouldCoreRetry(error), false);
   assert.ok(!isChannelPartialDeliveryError(error), '无可见内容 ⇒ 不是部分投递');
 });
 

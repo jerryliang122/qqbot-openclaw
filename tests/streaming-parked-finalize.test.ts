@@ -678,7 +678,7 @@ await test('N1: ask_user 前置文本 flush 失败 → 答案正文仍送达', a
   );
 });
 
-await test('N2: parked 尾巴发送失败 → 重试后送达（不静默丢 footer）', async () => {
+await test('N2: parked 尾注收到 HTTP 429 时，即使未取消也不能重发', async () => {
   const { sentTexts, captured } = await runDispatch({
     streaming: { mode: 'partial' }, // stream 模式：尾巴走 dispatch 的 sendFinalTailRemainder
     simulate: async () => {},
@@ -693,11 +693,8 @@ await test('N2: parked 尾巴发送失败 → 重试后送达（不静默丢 foo
   await captured.replyOptions?.onPartialReply?.({ text: '正文' });
   await captured.replyOptions?.onAssistantMessageStart?.(); // 封口当前段（无活动 session）
   await captured.delivery?.deliver?.({ text: '正文\nUsage: 1 in / 2 out' }, { kind: 'final' });
-  assert.equal(attempts, 2);
-  assert.ok(
-    sentTexts.some((t) => t.includes('Usage')),
-    '尾巴发送失败应重试并送达（修复前：{error} 被当成功 → footer 静默丢失）',
-  );
+  assert.equal(attempts, 1);
+  assert.equal(sentTexts.some(t => t.includes('Usage')), false, '限流后不得换请求补发尾注');
 });
 
 for (const status of [202, 503, 429]) {

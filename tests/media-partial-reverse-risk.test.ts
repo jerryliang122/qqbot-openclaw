@@ -11,7 +11,7 @@
  * 必须原样上抛，不得被改写成 not_dispatched / partial。
  *
  * 本文件把反向侧的判据钉住：
- * - 媒体全败 + 失败提示也败 + 无正文 ⇒ 无送达 ⇒ 可重试 not_dispatched（非 partial）
+ * - 媒体全败 + 失败提示也败 + 无正文 ⇒ 无送达 ⇒ 禁止重试 not_dispatched（非 partial）
  * - 媒体全败 + 失败提示也败 + 正文也败 ⇒ 无送达 ⇒ 按分类抛（非 partial）
  * - 网络错（结果不明）⇒ 原样上抛（非 partial、非 not_dispatched）
  * - 媒体部分成功 ⇒ partial，且证据里保留**成功那条**的 id
@@ -129,7 +129,7 @@ function makeCtx(opts: {
 
 group('反向：什么都没送达 ⇒ 不得抛 partial（否则该重试的被永久放弃）');
 
-await test('媒体全败 + 失败提示也败 + 无正文 ⇒ 可重试 not_dispatched（非 partial）', async () => {
+await test('媒体全败 + 失败提示也败 + 无正文 ⇒ 禁止重试 not_dispatched（非 partial）', async () => {
   const bizErr = new ApiError('media transfer failed', 400, '/v2/users/u/messages', 40034004);
   const gw = installGateway([bizErr]);
   const { ctx } = makeCtx({ notice: 'fail' });
@@ -143,11 +143,11 @@ await test('媒体全败 + 失败提示也败 + 无正文 ⇒ 可重试 not_disp
   }
   assert.ok(error, '失败必须以错误形式交给框架');
   assert.ok(!isChannelPartialDeliveryError(error), '无可见内容 ⇒ 不得是部分投递');
-  assert.ok(error instanceof PlatformMessageNotDispatchedError, '应是可重试未派发错误');
-  assert.equal(wouldCoreRetry(error), true, 'core 必须还能重试');
+  assert.ok(error instanceof PlatformMessageNotDispatchedError, '应是未派发错误');
+  assert.equal(wouldCoreRetry(error), false, '禁止重放被拒绝的媒体');
 });
 
-await test('媒体全败 + 失败提示也败 + 正文也败 ⇒ 可重试 not_dispatched（非 partial）', async () => {
+await test('媒体全败 + 失败提示也败 + 正文也败 ⇒ 禁止重试 not_dispatched（非 partial）', async () => {
   const bizErr = new ApiError('media transfer failed', 400, '/v2/users/u/messages', 40034004);
   const gw = installGateway([bizErr]);
   const { ctx } = makeCtx({ notice: 'fail', body: 'fail' });
@@ -162,7 +162,7 @@ await test('媒体全败 + 失败提示也败 + 正文也败 ⇒ 可重试 not_d
   assert.ok(error);
   assert.ok(!isChannelPartialDeliveryError(error), '无可见内容 ⇒ 不得是部分投递');
   assert.ok(error instanceof PlatformMessageNotDispatchedError);
-  assert.equal(wouldCoreRetry(error), true);
+  assert.equal(wouldCoreRetry(error), false);
 });
 
 await test('网络错（结果不明）⇒ 原样上抛：非 partial、也非 not_dispatched', async () => {

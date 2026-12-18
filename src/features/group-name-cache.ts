@@ -13,6 +13,10 @@ function key(account: Account, groupId: string): string {
   return JSON.stringify([account.accountId, account.appId, groupId]);
 }
 
+export function forgetGroupName(account: Account, groupId: string): void {
+  entries.delete(key(account, groupId));
+}
+
 export function cachedGroupName(account: Account, groupId: string): string | undefined {
   return entries.get(key(account, groupId))?.name;
 }

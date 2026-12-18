@@ -48,7 +48,10 @@ import {
 import { recordProactiveSend } from '../features/proactive-budget.js';
 import { evictMsgId } from '../features/msgid-cache.js';
 import { reservePassiveReplyQuota } from '../features/passive-reserve.js';
-import { classifySendFailure, SsrfBlockedError } from '../outbound/send-failure.js';
+import { PlatformMessageNotDispatchedError } from 'openclaw/plugin-sdk/error-runtime';
+import { directoryFor } from '../features/directory-store.js';
+import { forgetGroupName } from '../features/group-name-cache.js';
+import { classifySendFailure, isKeyboardFormatError, SsrfBlockedError } from '../outbound/send-failure.js';
 import { notifyOutboundMessageSent } from '../features/typing-refresh.js';
 import { installWebhookDispatchTracking, makeTrackedListener } from '../features/webhook-dispatch-tracker.js';
 
@@ -303,9 +306,56 @@ export class QQBotGateway {
     return this.dmDelivery ??= new PrivateDelivery();
   }
 
+  private async withContact<T>(target: ReplyTarget, send: () => Promise<T>): Promise<T> {
+    const { scope, targetId } = target;
+    const store = directoryFor(this.account);
+    if (store.isUnavailable(scope, targetId)) {
+      throw new PlatformMessageNotDispatchedError('QQ contact unavailable until next inbound message', {
+        cause: new Error('QQ relationship invalidated'), retryable: false,
+      });
+    }
+    try {
+      return await send();
+    } catch (err) {
+      if (err instanceof ApiError && err.httpStatus >= 400 && err.httpStatus < 500) {
+        const code = err.bizCode;
+        // Query user_id 失效仅适用于私聊。权限、拒收和额度错误不表示关系消失。
+        const lost = code === 40011028 || (scope === 'group'
+          ? code === 40034101 || code === 40054003 || code === 40011026
+          : code === 40054004 || code === 40011036);
+        if (lost) {
+          if (scope === 'group') forgetGroupName(this.account, targetId);
+          await store.invalidate(scope, targetId);
+        }
+      }
+      throw err;
+    }
+  }
+
   async sendText(target: ReplyTarget, text: string, opts?: SendOptions): Promise<MessageResponse> {
-    const send = () => this.sendTextNow(target, text, opts);
+    const send = () => this.withContact(target, () => this.sendTextNow(target, text, opts));
     return target.scope === 'c2c' ? this.privateDelivery.send(target.targetId, send) : send();
+  }
+
+  // 只有 SDK 不会重新生成序号的请求才能重放。重试在同一次配额预留内完成。
+  private async sendTextWithRetry(
+    target: ReplyTarget, seq: number | undefined, send: () => Promise<MessageResponse>,
+  ): Promise<MessageResponse> {
+    try {
+      return await send();
+    } catch (err) {
+      if (!(err instanceof ApiError) || err.httpStatus < 400) throw err;
+      const code = err.bizCode;
+      if (code === 40011027 && this.account.appId) {
+        // SDK sendRaw 在每次请求前获取 token，清掉当前应用缓存后会重新鉴权。
+        this.bot.tokenManager.clearCache(this.account.appId);
+      } else if (!code || code < 50000000 || code > 59999999) {
+        throw err;
+      }
+      if (!target.msgId || seq === undefined) throw err;
+      await new Promise(resolve => setTimeout(resolve, 1000 + Math.random() * 500));
+      return send();
+    }
   }
 
   private async sendTextNow(target: ReplyTarget, text: string, opts?: SendOptions): Promise<MessageResponse> {
@@ -313,7 +363,7 @@ export class QQBotGateway {
     if (!resolved.msgId) recordProactiveSend(this.account.accountId);
     const keyboard = opts?.keyboard;
     try {
-      const result = await withTimeout(
+      const send = () => withTimeout(
         resolved.msgId
           // 被动文本：显式 msg_seq（插件自持单调计数器，替代 SDK 准随机注入）。
           // 等价性：markdownSupport（插件配置默认 true）时传 markdown 字段
@@ -341,6 +391,7 @@ export class QQBotGateway {
             : this.bot.sendText(resolved, text),
         this.textTimeout, 'sendText',
       );
+      const result = await this.sendTextWithRetry(resolved, msgSeq, send);
       assertNotAsyncErrorBody(result, target);
       this.notifyTypingRefresh(target);
       return result;
@@ -356,7 +407,9 @@ export class QQBotGateway {
       // ② 降级重发用**新 msg_seq**（走 reservePassiveReplyQuota 预留唯一入口
       //    发号）：探针实测相同 msg_id+msg_seq 重发必然返回 40054005——原实现
       //    用同一个 seq 重发，等于自造一次平台拒绝，这条兜底从未真正成功过。
-      if (keyboard && resolved.msgId && classifySendFailure(err).failure === 'not_dispatched') {
+      if (keyboard && resolved.msgId && err instanceof ApiError
+        && isKeyboardFormatError(err.bizCode)
+        && classifySendFailure(err).failure === 'not_dispatched') {
         const degradedReservation = reservePassiveReplyQuota({
           accountId: this.account.accountId,
           msgId: resolved.msgId,
@@ -365,19 +418,18 @@ export class QQBotGateway {
           log: this.log,
         });
         if (degradedReservation.canReply) {
-          const degraded = await this.sendTextWithoutKeyboard(
-            resolved,
-            text,
-            degradedReservation.seq ?? msgSeq,
-            opts?.messageReference,
-          );
-          if (degraded) {
-            rollback(); // 首次尝试失败：回滚它的观测计数（降级重发这次保留）
+          rollback();
+          try {
+            const degraded = await this.sendTextWithoutKeyboard(
+              resolved, text, degradedReservation.seq ?? msgSeq, opts?.messageReference,
+            );
+            assertNotAsyncErrorBody(degraded, target);
             this.notifyTypingRefresh(target);
             return degraded;
+          } catch (degradedError) {
+            degradedReservation.rollback();
+            throw degradedError;
           }
-          // 降级重发也失败：回滚降级这次发号带来的计数，走原错误路径
-          degradedReservation.rollback();
         }
       }
       const retried = await this.retryOnDeadAnchor(err, {
@@ -403,35 +455,24 @@ export class QQBotGateway {
 
   /**
    * 键盘被平台拒收时的降级重发：去掉 keyboard 再发一次。
-   *
-   * 返回 null 表示降级重发也失败（调用方继续走原错误路径）。
    */
   private async sendTextWithoutKeyboard(
     resolved: ReplyTarget,
     text: string,
     msgSeq?: number,
     messageReference?: { message_id: string },
-  ): Promise<MessageResponse | null> {
-    try {
-      return await withTimeout(
-        this.bot.send({
-          target: resolved,
-          ...(this.account.markdownSupport
-            ? { markdown: { content: text } }
-            : { content: text }),
-          ...(messageReference ? { messageReference } : {}),
-          extra: { msg_seq: msgSeq },
-        }),
-        this.textTimeout, 'sendText(no-keyboard)',
-      );
-    } catch (err) {
-      this.log.warn?.(
-        `[qqbot] keyboard rejected, degraded resend also failed: ${
-          err instanceof Error ? err.message : String(err)
-        }`,
-      );
-      return null;
-    }
+  ): Promise<MessageResponse> {
+    return withTimeout(
+      this.bot.send({
+        target: resolved,
+        ...(this.account.markdownSupport
+          ? { markdown: { content: text } }
+          : { content: text }),
+        ...(messageReference ? { messageReference } : {}),
+        extra: { msg_seq: msgSeq },
+      }),
+      this.textTimeout, 'sendText(no-keyboard)',
+    );
   }
 
   /**
@@ -451,17 +492,7 @@ export class QQBotGateway {
    * `(Date.now()%1e8 ^ random) % 65536`，`_msgId` 形参未被使用——**不是**
    * 「共享计数器」）。取它只为与 SDK 内部路径用同一份实现，不另写序号算法。
    *
-   * ## 降级语义（三态，按「消息是否确定未创建」分档）
-   *
-   * 判定沿用 `outbound/send-failure.ts` 的 `classifySendFailure`：
-   * - `not_dispatched` —— 平台明确拒绝、**消息未创建** ⇒ 去掉引用重发一次
-   *   （已验证的 `bot.sendMedia`）——媒体本体绝不因引用丢失；
-   * - `dispatched` —— 平台已创建/已受理（201/202、受理为异步操作、msg_seq
-   *   去重）⇒ **绝不重发**（重发 = 用户收到两条），但必须留下可定位日志；
-   * - `unknown` —— 结果不明（网络中断/超时/5xx/未登记业务码）⇒ **保守不
-   *   重发**（消息可能已在平台侧创建），但同样必须留下可定位日志——
-   *   **绝不静默丢媒体**（原实现的缺口：只在 `not_dispatched` 兜底，
-   *   `unknown` / `dispatched` 直接抛 ⇒ 媒体可能静默丢失）。
+   * 已提交给 QQ 的请求失败后保留原始错误，禁止去掉引用后盲目重发。
    *
    * ## 真机探针（2026-12-14，群）
    *
@@ -526,8 +557,7 @@ export class QQBotGateway {
       return sendPlain(target);
     }
 
-    // 上传失败 ⇒ 消息**根本没创建**（连 file_info 都没有）⇒ 去掉引用重发
-    // 是安全的（sendMedia 会自行重新上传）。
+    // 仅本地上传准备失败时走普通上传。QQ API 错误交给上层，不重复上传。
     let upload: { file_info: string };
     try {
       upload = await this.bot.uploadMedia({
@@ -538,6 +568,7 @@ export class QQBotGateway {
         srvSendMsg: false,
       });
     } catch (err) {
+      if (err instanceof ApiError) throw err;
       this.log.warn?.(
         `[qqbot] media upload failed — falling back to plain sendMedia: ${
           err instanceof Error ? err.message : String(err)
@@ -558,12 +589,8 @@ export class QQBotGateway {
       return { message };
     } catch (err) {
       const failure = classifySendFailure(err).failure;
-      if (failure === 'not_dispatched') {
-        this.log.warn?.(
-          '[qqbot] media with message_reference rejected by platform — resending without reference',
-        );
-        return sendPlain(target);
-      }
+      // QQ 未指明是引用字段错误，去掉引用不能解除拒收、权限或频控。
+      if (failure === 'not_dispatched') throw err;
       if (failure === 'dispatched') {
         // 消息可能已经发出 ⇒ 绝不重发；留下可定位日志（否则媒体「消失」无迹可循）。
         this.log.error?.(
@@ -662,7 +689,7 @@ export class QQBotGateway {
     label: string,
     send: (dst: ReplyTarget) => Promise<{ message?: MessageResponse }>,
   ): Promise<MessageResponse> {
-    const deliver = () => this.sendMediaNow(target, opts, label, send);
+    const deliver = () => this.withContact(target, () => this.sendMediaNow(target, opts, label, send));
     return target.scope === 'c2c' ? this.privateDelivery.send(target.targetId, deliver) : deliver();
   }
 
@@ -871,11 +898,11 @@ export class QQBotGateway {
       const origUpdate = session.update.bind(session);
       session.update = async (content: string) => {
         lastContent = content;
-        return origUpdate(content);
+        return this.withContact(opts.target, () => origUpdate(content));
       };
       const origComplete = session.complete.bind(session);
       session.complete = async (): Promise<any> => {
-        const result = await origComplete();
+        const result = await this.withContact(opts.target, () => origComplete());
         recordOutboundMessageId(accountId, result?.id);
         if (result?.ext_info?.ref_idx) {
           getPersistedRefIndexStore(accountId).set(result.ext_info.ref_idx, {

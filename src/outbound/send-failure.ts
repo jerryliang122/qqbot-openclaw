@@ -2,7 +2,7 @@
  * 出站失败语义（issue #194；PR-3 阶段 2 改三态）
  *
  * 核心问题：发送失败被吞成返回值再抛成裸 `Error`，core 无法区分
- * - 「确定没发出去（可安全重试）」
+ * - 「确定没发出去（禁止盲目重试）」
  * - 「发出去了但结果不明（不可重试）」
  *
  * durable 投递路径一开，这个区分就决定了 core 的 durable 队列会不会
@@ -12,7 +12,7 @@
  * §Delivery failure semantics）：
  * - 能证明「重试不会造成重复的、用户可见的发送」且「没有开始任何可收尾的
  *   调用」时，抛 `PlatformMessageNotDispatchedError`（`openclaw/plugin-sdk/
- *   error-runtime`）；**永久性本地预检拒绝**（如账号未解析）再带
+ *   error-runtime`）；**平台明确拒绝或本地预检失败**再带
  *   `{ retryable: false }`；
  * - 「已发出部分内容后再失败」⇒ `createChannelPartialDeliveryError`
  *   （`openclaw/plugin-sdk/channel-inbound`），保留已接受的那部分证据。
@@ -31,29 +31,32 @@
  * ——两个方向都会出事：
  * - 方向一（重复投递）：服务端错误（5xx）也带业务码时会被判 `not_dispatched`
  *   ⇒ core 记「未派发」⇒ 将来 recovery **盲重投** ⇒ 用户收到两条一样的消息；
- * - 方向二（丢重试机会）：把「平台明确没发出去」判成结果不明 ⇒ 本可安全重试的
- *   发送被永久放弃。
+ * - 方向二：把明确的业务拒绝当作普通未派发，框架会反复重放同一请求。
  *
  * 现在是三态，判定**按错误码白名单**（不按「有没有业务码」这种过宽规则）：
- * - `not_dispatched` —— 明确未发出（平台明确拒绝、消息未创建）⇒ 可安全重试；
+ * - `not_dispatched` —— 明确未发出（平台明确拒绝、消息未创建）⇒ 禁止盲目重试；
  * - `dispatched` —— 明确已发出/已受理（平台已创建或已受理为异步操作）⇒ 不可重试；
  * - `unknown` —— 结果不明（网络中断 / 超时 / 服务端错误）⇒ 不可重试。
  *
  * ⚠️ 白名单的取向：**未登记的业务码一律按 `unknown`（不重试）**——宁可少重试，
  * 不可重复投递；平台新增错误码时补进白名单即可（补进
- * `SEND_NOT_DISPATCHED_BIZ_CODES` = 平台明确拒绝、可安全重试；
+ * `SEND_NOT_DISPATCHED_BIZ_CODES` = 平台明确拒绝、禁止盲目重试；
  * 补进 `SEND_DISPATCHED_BIZ_CODES` = 平台已受理、不可重试）。
  */
 
 import { ApiError } from '@tencent-connect/qqbot-nodejs';
 import { PlatformMessageNotDispatchedError } from 'openclaw/plugin-sdk/error-runtime';
 
+/** 只允许针对明确的键盘格式错误构造新的纯文本请求。 */
+export function isKeyboardFormatError(code: number | undefined): boolean {
+  return code === 40034029 || code === 305007;
+}
+
 /**
  * 发送失败分类（三态）。
  *
  * - `not_dispatched` —— **明确未发出**：平台在业务/HTTP 层明确拒绝，消息**没有被
- *   创建**。重试不会造成重复的、用户可见的发送 ⇒ 框架可安全重试（永久性
- *   本地预检拒绝除外——那种要标 `permanent`）。
+ *   创建**。能否重试由 permanent 单独决定。
  * - `dispatched` —— **明确已发出/已受理**：平台已创建该消息，或已受理为异步
  *   操作（HTTP 201/202、等待人工审核、msg_seq 去重）。**不可重试**：重试就是
  *   让用户收到两条一样的消息。
@@ -63,7 +66,7 @@ import { PlatformMessageNotDispatchedError } from 'openclaw/plugin-sdk/error-run
 export type SendFailureKind = 'not_dispatched' | 'dispatched' | 'unknown';
 
 /**
- * 明确未发出的业务码白名单（平台明确拒绝、消息**未创建**）⇒ 可安全重试。
+ * 明确未发出的业务码白名单（平台明确拒绝、消息**未创建**）⇒ 禁止盲目重试。
  *
  * 来源（2026-12-13 抓取官方文档）：
  * - 《发送群聊消息》/《发送单聊消息》的「错误码」表
@@ -72,8 +75,7 @@ export type SendFailureKind = 'not_dispatched' | 'dispatched' | 'unknown';
  *   （`bot.q.qq.com/wiki/develop/api-v2/dev-prepare/api-call-guide.html`）。
  *
  * ⚠️ 收录口径：该码的含义是「平台在这一层就把请求拒了，消息没有创建」。
- * 标注「请稍后重试」的码同样收录——**可重试**指的是「重试不会造成重复投递」，
- * 不是「重试一定会成功」。
+ * 未创建不代表允许重试。按 QQ API 调用指南（2026-12-18），拒绝时禁止框架重放。
  */
 export const SEND_NOT_DISPATCHED_BIZ_CODES: ReadonlySet<number> = new Set([ // shared-state:exempt(constant)
   // ── 请求 / 参数 / 权限类（消息未创建）──
@@ -93,9 +95,14 @@ export const SEND_NOT_DISPATCHED_BIZ_CODES: ReadonlySet<number> = new Set([ // s
   // 错误码表里**，但它是 2026-12-13 探针实测的群锚点过期码（T+61min 返回
   // HTTP 400 / err_code 40034036；见 features/quota-manager.ts 的
   // ANCHOR_DEAD_CODES）——平台在业务层拒绝、消息未创建 ⇒ 必须收录，
-  // 否则会被当「未登记业务码」按结果不明处理（丢掉可安全重试的机会）。
+  // 否则会被当「未登记业务码」按结果不明处理。
+  40011003, // 请求过快
+  40011026, // 非群成员
+  40011028, // 资源不存在
+  40011036, // Query 参数无效
+  40034145, 40034146, // 单用户/单群主动额度耗尽
   40034036,
-  40034004, // 富媒体信息转存失败（官方建议重试）
+  40034004, // 富媒体信息转存失败
   40034005, // 回复消息 msg_id 已过期
   40034006, // 消息内容违规（安全打击）
   40034008, // markdown 参数有空值
@@ -107,7 +114,7 @@ export const SEND_NOT_DISPATCHED_BIZ_CODES: ReadonlySet<number> = new Set([ // s
   40034026, // 请求参数 event_id 已过期
   40034027, // 该事件不支持回复消息
   40034029, // 内联键盘行/列超限
-  40034100, // 主动消息发送超过频控限制（官方建议稍后重试）
+  40034100, // 主动消息发送超过频控限制
   40034101, // 机器人非群成员
   40034105, // 主动消息发送失败，无权限
   40034106, // 消息不支持该指令类型
@@ -121,7 +128,7 @@ export const SEND_NOT_DISPATCHED_BIZ_CODES: ReadonlySet<number> = new Set([ // s
   40054002, // 机器人被禁言
   40054003, // 机器人不是群成员
   40054004, // 无好友关系
-  40054006, // 验证好友关系失败（官方建议重试）
+  40054006, // 验证好友关系失败
   40054007, // 消息长度超限
   40054010, // 不允许发送 URL
   40054013, // 用户拒收消息
@@ -168,13 +175,7 @@ export const SEND_DISPATCHED_BIZ_CODES: ReadonlySet<number> = new Set([ // share
 export interface SendFailure {
   /** 失败分类 */
   failure: SendFailureKind;
-  /**
-   * 永久性本地预检拒绝 ⇒ 框架不重试。
-   *
-   * 只用于「本地就注定失败、重试也不会变」的拒绝：账号未运行、被动配额
-   * 耗尽、媒体源不可用等。平台侧的业务拒绝**不**算 permanent——平台可能
-   * 只是临时限流，重试仍有机会成功。
-   */
+  /** 禁止框架重新投递同一请求。包括本地拒绝和 QQ 明确的业务拒绝。 */
   permanent: boolean;
   /** 原始错误对象（保留 cause，不再被 `formatError` 吞掉） */
   cause: unknown;
@@ -199,6 +200,9 @@ export interface SendFailure {
  * 10. 其余状态 ⇒ `unknown`。
  */
 export function classifySendFailure(err: unknown): SendFailure {
+  if (err instanceof PlatformMessageNotDispatchedError && err.retryable === false) {
+    return { failure: 'not_dispatched', permanent: true, cause: err };
+  }
   if (!(err instanceof ApiError)) {
     return { failure: 'unknown', permanent: false, cause: err };
   }
@@ -224,14 +228,14 @@ export function classifySendFailure(err: unknown): SendFailure {
       return { failure: 'dispatched', permanent: false, cause: err };
     }
     if (SEND_NOT_DISPATCHED_BIZ_CODES.has(bizCode)) {
-      return { failure: 'not_dispatched', permanent: false, cause: err };
+      return { failure: 'not_dispatched', permanent: true, cause: err };
     }
     // 未登记的业务码 ⇒ 保守按结果不明（不盲目重试）
     return { failure: 'unknown', permanent: false, cause: err };
   }
-  // 4xx 且无业务码 ⇒ HTTP 层拒绝，消息未创建 ⇒ 可安全重试
+  // 4xx 且无业务码 ⇒ HTTP 层拒绝，消息未创建 ⇒ 禁止盲目重试
   if (status >= 400 && status < 500) {
-    return { failure: 'not_dispatched', permanent: false, cause: err };
+    return { failure: 'not_dispatched', permanent: true, cause: err };
   }
   return { failure: 'unknown', permanent: false, cause: err };
 }
@@ -304,8 +308,7 @@ export function resolveSendFailure(err: unknown): SendFailure {
  *
  * 框架契约（openclaw `sdk-channel-outbound.md` §Delivery failure semantics）：
  * - 能证明「重试不会造成重复的、用户可见的发送」时 ⇒ 抛
- *   `PlatformMessageNotDispatchedError`；**永久性本地预检拒绝**（账号未运行、
- *   被动配额耗尽）再带 `{ retryable: false }` ⇒ 框架不再重试注定失败的发送；
+ *   `PlatformMessageNotDispatchedError`；**本地预检失败或平台明确拒绝**再带 `{ retryable: false }` ⇒ 框架不再重试注定失败的发送；
  * - 「结果不明」（网络/超时，消息可能已在平台侧创建）**与「明确已发出」**
  *   （平台已受理）⇒ 抛**原始错误**。两者都**不可重试**——绝不能标成
  *   not_dispatched：core 会据此判定「未派发」并重试，用户会收到两条一样的

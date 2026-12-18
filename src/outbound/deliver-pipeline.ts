@@ -223,7 +223,9 @@ function throwDeliveryOutcome(outcome: MediaSendOutcome, ctx: DeliverContext): v
       ?? 'media delivery partially failed';
     throw outcome.accumulator.partialError(new Error(cause));
   }
-  const failure = outcome.textFailure ?? outcome.firstError;
+  // 任一部分禁止重放时，不能让另一部分的可重试错误触发整包重投。
+  const failure = outcome.textFailure?.failure === 'not_dispatched' && !outcome.textFailure.permanent
+    && outcome.firstError ? outcome.firstError : outcome.textFailure ?? outcome.firstError;
   if (failure?.error) {
     throwSendFailure(failure);
   }
@@ -282,7 +284,9 @@ async function sendMediaUrls(ctx: DeliverContext, urls: string[]): Promise<Media
       ctx.log?.error(`[media] ${result.error}`);
       failedUrls.push(url);
       outcome.failed++;
-      outcome.firstError ??= result;
+      if (!outcome.firstError || (outcome.firstError.failure === 'not_dispatched' && !outcome.firstError.permanent)) {
+        outcome.firstError = result;
+      }
       continue;
     }
     outcome.accepted++;

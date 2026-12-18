@@ -156,7 +156,7 @@ async function main() {
     assert.equal(sends.filter((t) => t === 'BODY').length, 1, '正文只发送一次');
   });
 
-  await test('守卫：媒体 + 正文都失败（均 not_dispatched）⇒ 仍是 retryable not_dispatched（什么都没送达，重试安全）', async () => {
+  await test('守卫：媒体 + 正文都失败（均 not_dispatched）⇒ 平台拒绝后不可重试', async () => {
     // 防止「一律 partial」的过度修复：没有任何可见内容时，仍须按分类抛
     // not_dispatched，让 core 有机会重试注定能成功的发送。
     const bizErr = new ApiError('media transfer failed', 400, '/v2/users/u/messages', 40034004);
@@ -185,8 +185,9 @@ async function main() {
     assert.ok(error);
     assert.ok(
       error instanceof PlatformMessageNotDispatchedError,
-      '什么都没送达 ⇒ 仍是可重试未派发错误',
+      '什么都没送达 ⇒ 仍是未派发错误',
     );
+    assert.equal(error.retryable, false);
     assert.ok(!isChannelPartialDeliveryError(error), '无可见内容 ⇒ 不是部分投递');
   });
 

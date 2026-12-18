@@ -43,12 +43,38 @@ function parse(value: unknown, now: number): Contact | undefined {
 export class DirectoryStore {
   private rows = new Map<string, Contact>();
   private loaded = false;
+  private unavailable = new Set<string>();
   private timer?: NodeJS.Timeout;
   private chain = Promise.resolve();
   private dirty = false;
   private failures = 0;
 
   constructor(private readonly file: string) {}
+
+  isUnavailable(kind: 'c2c' | 'group', id: string): boolean {
+    return this.unavailable.has(kind + ':' + id);
+  }
+
+  async invalidate(kind: 'c2c' | 'group', id: string): Promise<void> {
+    const token = kind + ':' + id;
+    this.unavailable.add(token);
+    if (this.unavailable.size > LIMIT) this.unavailable.delete(this.unavailable.values().next().value!);
+    // 先合并尚未加载的磁盘记录，删除与快照读取共用串行队列。
+    const remove = this.chain.then(async () => {
+      await this.load();
+      if (!this.unavailable.has(token)) return;
+      for (const [k, row] of this.rows) {
+        if ((row.kind === kind && row.id === id)
+          || (kind === 'group' && row.kind === 'member' && row.groupId === id)) {
+          this.rows.delete(k);
+          this.dirty = true;
+        }
+      }
+    });
+    this.chain = remove.catch(() => log.warn('Failed to invalidate directory contact'));
+    await this.chain;
+    if (this.dirty) await this.flush();
+  }
 
   private put(row: Contact) {
     const id = key(row);
@@ -63,6 +89,7 @@ export class DirectoryStore {
   record(row: Contact) {
     const contact = parse(row, Date.now());
     if (!contact) return;
+    if (contact.kind !== 'member') this.unavailable.delete(contact.kind + ':' + contact.id);
     this.put(contact);
     this.dirty = true;
     if (this.failures >= 3) this.failures = 0;
