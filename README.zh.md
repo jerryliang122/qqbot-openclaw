@@ -850,6 +850,24 @@ channels.qqbot.groups.<id>.mode / unmentionedInbound    （群级，最高）
 
 ---
 
+### 私聊单选按钮
+
+在启用 Markdown 和私聊内联按钮的账号上，使用 `message(action=send)` 发送以下内容。每个按钮都用 `qqbot:choice`，选项内容取自按钮文字。请使用简短的纯文本标签，并在正文中列出选项，方便按钮不可用时手动回复。
+
+```json
+{
+  "text": "请选择预览样式，也可以直接回复简版或详版。",
+  "presentation": {
+    "blocks": [{"type": "buttons", "buttons": [
+      {"label": "简版", "action": {"type": "callback", "value": "qqbot:choice"}},
+      {"label": "详版", "action": {"type": "callback", "value": "qqbot:choice"}}
+    ]}]
+  }
+}
+```
+
+同一张卡片只有原收件人的第一次有效选择会得到确认。按钮最多有效五分钟，服务重启后失效。选择暂存在进程内，只回显，不会启动 AI 回合或执行命令。需要等待用户回答时请用 `ask_user`。
+
 ### 私聊连接检查
 
 私聊实测支持动态 Markdown 和原生回调按钮。普通文本即使发送成功也可能不显示按钮。请启用 Markdown，允许私聊内联按钮，并保留文字操作提示。按钮仅限原账号和收件人使用一次，五分钟后或进程重启后失效。点击会收到一条确认消息，不执行命令，也不启动 AI 回合。群聊只保留正文。
