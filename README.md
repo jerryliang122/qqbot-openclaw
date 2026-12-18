@@ -8,7 +8,9 @@
 
 **Connect your AI assistant to QQ — private chat, group chat, and rich media, all in one plugin.**
 
-### 🚀 Current Version: `v9.1.0`
+### 🚀 Current Version: `v9.2.0`
+
+> Read the [v9.2.0 upgrade notes](CHANGELOG.md#920---2026-12-19) before upgrading. Full-reception groups may enter Room mode automatically. Unmentioned messages can trigger model calls and moderation. Set `groups["*"].mode` to `"mention"` first to keep wake-only behavior.
 
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![QQ Bot](https://img.shields.io/badge/QQ_Bot-API_v2-red)](https://bot.q.qq.com/wiki/)
@@ -195,7 +197,7 @@ AI can send videos directly. Supports local files and URLs.
 openclaw plugins install @jerryliang122/openclaw-qqbot
 
 # Or a specific version
-openclaw plugins install @jerryliang122/openclaw-qqbot@9.1.0
+openclaw plugins install @jerryliang122/openclaw-qqbot@9.2.0
 ```
 
 **Option B: Install from GitHub**
