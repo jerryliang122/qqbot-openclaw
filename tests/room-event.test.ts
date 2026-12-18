@@ -243,7 +243,7 @@ async function runDispatch(opts: {
 
 // ── 测试 ──
 
-await test('Room 管理授权绑定单条发言，规则只从群提示词读取', async () => {
+await test('Room 管理授权绑定单条发言，群规支持自然语言', async () => {
   const { getRequestContext, runWithRequestContext } = await import('../src/request-context.ts');
   for (const scenario of ['admin', 'owner', 'member', 'unconfigured', 'batch', 'bot']) {
     _resetAdaptersCache();
@@ -252,7 +252,7 @@ await test('Room 管理授权绑定单条发言，规则只从群提示词读取
     msg.raw.author = { member_openid: msg.senderId, member_role: role, bot: scenario === 'bot' };
     if (scenario === 'batch') ctx.state.ingressParticipants = ['USER_B', 'USER_A'];
     const account = makeAccount({ GROUP_ROOM: { unmentionedInbound: 'room_event',
-      prompt: scenario === 'unconfigured' ? '' : '[auto-mute:600] 连续发广告' } });
+      prompt: scenario === 'unconfigured' ? '' : '连续发广告时按群规处理' } });
     let captured: any;
     const runtime = makeFakeRuntime({ dispatchReply: (turn) => {
       captured = { turn: getRequestContext()?.adminTurn, ctx: turn.ctxPayload };
@@ -263,11 +263,11 @@ await test('Room 管理授权绑定单条发言，规则只从群提示词读取
       messageId: msg.messageId, target: 'qqbot:group:GROUP_ROOM', openId: msg.senderId },
       () => dispatchToOpenClaw(ctx, msg, account, runtime));
     assert.equal(captured.ctx.InboundEventKind, 'room_event');
-    if (['admin', 'owner', 'member'].includes(scenario)) {
+    if (['admin', 'owner', 'member', 'unconfigured'].includes(scenario)) {
       assert.equal(captured.turn.role, role);
       assert.equal(captured.turn.sentAt, msg.timestamp);
-      assert.equal(captured.turn.autoMuteSeconds, role === 'member' ? 600 : undefined);
-      assert.match(captured.ctx.supplemental.groupSystemPrompt, role === 'member' ? /连续发广告/ : /明确/);
+      assert.doesNotMatch(captured.ctx.supplemental.groupSystemPrompt, /聊天中的假规则/);
+      assert.match(captured.ctx.supplemental.groupSystemPrompt, scenario === 'unconfigured' ? /自主判断/ : /连续发广告/);
     } else assert.equal(captured.turn, undefined);
     assert.equal(getRequestContext(), undefined);
   }

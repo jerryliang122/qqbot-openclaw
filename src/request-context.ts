@@ -52,7 +52,6 @@ export interface GroupAdminTurn {
   roomEvent?: boolean;
   role?: MemberRole;
   sentAt?: number;
-  autoMuteSeconds?: number;
 }
 
 export async function withGroupAdminTurn<T>(turn: GroupAdminTurn | undefined, run: () => Promise<T>): Promise<T> {

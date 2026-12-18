@@ -441,13 +441,13 @@ The default `restricted` policy includes `qqbot_group_admin`. Existing tool filt
 
 The plugin checks QQ’s owner record and accepts a current admin role for up to two minutes. Stale roles need a member lookup, which some apps cannot access. The bot needs a management role. Removal also requires owner authorization and permission for this group in the QQ developer console. Manual mutes last 1 second to 30 days.
 
-**Autonomous muting (off by default).** Add one standalone line to the existing `groups.<group OpenID>.prompt`, for example
+**Autonomous Room management.** The agent can use the same tools to choose an action, target and duration according to its system instructions, persona and group rules. Write rules in ordinary language in the agent system prompt or the existing group `prompt`. For example:
 
-```text
-[auto-mute:600] The current post repeats the same promotional link as the sender’s previous two posts.
-```
+> Mute repeat scam-link posters for ten minutes. Unmute on a confirmed mistake. Remove only persistent offenders with clear evidence. Follow our admission rules for applications.
 
-Use one rule with a duration of 1–3600 seconds. Remove it to disable. Prefer a specific group, since wildcard prompts can apply to multiple groups. Only a single ordinary member’s passive `room_event` in a full-reception group qualifies. The model judges violations and can make mistakes. The tool binds the target to that sender, fixes the duration and skips existing mutes. Chat messages cannot change the rule. Autonomous actions exclude removal and application review.
+**Upgrade notice.** The default tool policy permits group management. No special syntax or separate switch is needed. A single passive message from an ordinary member may trigger application lookup, muting, unmuting, removal or admission decisions affecting other people. Direct requests still require a verified operator for privileged actions. Autonomous actions on ordinary member events require fresh role evidence, full reception and bot permissions. Targets are scoped to the group. The owner and bot itself are protected.
+
+The model can make mistakes or follow malicious chat content. The distinction between rules and member instructions relies on model judgment. To avoid this risk, use a group `tools.allow` list that excludes `qqbot_group_admin`, or use `mode: "mention"` to keep explicit requests only. Evaluation runs on eligible incoming messages, with no periodic patrol.
 
 Each gateway instance submits at most one write per group message within an hour. Check uncertain outcomes in QQ before trying again.
 

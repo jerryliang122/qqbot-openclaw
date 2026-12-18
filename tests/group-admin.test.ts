@@ -104,33 +104,35 @@ try {
     runWithRequestContext({ ...turn, messageId, openId: 'A', target: 'qqbot:group:G' }, () =>
       withGroupAdminTurn({ ...turn, messageId, roomEvent: true, role: 'member', sentAt, ...props }, async () =>
         (await tool.execute('call', input)).details as Record<string, unknown>));
-  const auto = { action: 'auto_mute' };
-  const rule = { autoMuteSeconds: 600 };
   const before = posts.length;
-  assert.equal((await room(auto, '7')).success, false);
-  assert.equal((await room(auto, '7', { ...rule, roomEvent: false })).success, false);
-  assert.equal((await room(auto, '7', { ...rule, role: 'admin' })).success, false);
-  assert.equal((await room(auto, '7', { ...rule, sentAt: Date.now() - 130000 })).success, false);
-  assert.equal((await room(remove, '7', rule)).success, false);
-  assert.equal((await room({ ...auto, duration: 777 }, '7', rule)).success, false);
-  assert.equal((await room({ ...auto, memberId: 'B' }, '7', rule)).success, false);
+  const selfMute = { ...mute, memberId: 'A', duration: 7200 };
+  assert.equal((await room(selfMute, '7', { roomEvent: false })).success, false);
+  assert.equal((await room(remove, '7', { roomEvent: false })).success, false);
+  assert.equal((await room(remove, '7', { role: undefined })).success, false);
+  assert.equal((await room(remove, '7', { sentAt: Date.now() - 130000 })).success, false);
+  assert.equal((await room({ ...remove, memberId: 'owner' }, '7')).success, false);
+  assert.equal((await room({ ...remove, memberId: 'bot' }, '7')).success, false);
+  assert.equal((await room({ ...remove, roomEvent: true }, '7')).success, false);
   scope = 'mention_and_context';
-  assert.equal((await room(auto, '7', rule)).success, false);
+  assert.equal((await room(remove, '7')).success, false);
   scope = 'all';
-  mutedMember = 'A';
-  muted = true;
-  assert.deepEqual((await room(auto, '7', rule)).data, { action: 'auto_mute', changed: false });
-  muted = false;
+  authorized = false;
+  assert.equal((await room(remove, '7')).success, false);
+  authorized = true;
   assert.equal(posts.length, before);
-  assert.equal((await room(auto, '7', rule)).success, true);
+  assert.equal((await room(selfMute, '7')).success, true);
   const [, body] = posts.at(-1) as [string, { members: { member_openid: string; mute_expire_at: string }[] }];
   assert.equal(body.members[0].member_openid, 'A');
-  assert.ok(Math.abs(Date.parse(body.members[0].mute_expire_at) - Date.now() - 600000) < 2000);
-  assert.equal((await room(auto, '7', rule)).code, 'ALREADY_SUBMITTED');
+  assert.ok(Math.abs(Date.parse(body.members[0].mute_expire_at) - Date.now() - 7200000) < 2000);
+  assert.equal((await room(remove, '7')).code, 'ALREADY_SUBMITTED');
+  muted = true;
+  assert.equal((await room({ action: 'unmute', memberId: 'B' }, 'unmute')).success, true);
+  assert.equal((await room(remove, 'remove')).success, true);
+  assert.equal((await room({ action: 'approve_join', memberId: 'B', requestId: 'id' }, 'approve')).success, true);
   assert.equal((await room(remove, '8', { role: 'admin' })).success, true);
   events.get('rawEvent')!({ eventType: 'GROUP_MEMBER_ROLE_CHANGE', data: { group_openid: 'G' } });
   assert.equal((await room(remove, '9', { role: 'admin', sentAt: Date.now() - 50 })).success, false);
-  assert.equal(posts.length, before + 2);
+  assert.equal(posts.length, before + 5);
 } finally {
   unregisterGateway(turn.accountId, gateway);
 }
