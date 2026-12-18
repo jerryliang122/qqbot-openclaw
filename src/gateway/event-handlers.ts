@@ -13,6 +13,7 @@ import type { MiddlewareContext, QQBotInboundMessage, InteractionEvent } from '@
 import type { PluginRuntime } from 'openclaw/plugin-sdk';
 import type { ResolvedQQBotAccount, InteractionAuthorizeData } from '../types.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
+import { submitChoiceTurn } from '../dispatch/choice-turn.js';
 import { dispatchToOpenClaw } from '../dispatch/index.js';
 import { runWithRequestContext } from '../request-context.js';
 import { authorizeQQBotApprovalAction } from '../features/approval-capability.js';
@@ -296,13 +297,18 @@ export async function handleInteraction(
         (event.application_id == null || String(event.application_id) === account.appId)) {
       try {
         const cfg = getAdapters(runtime).getConfig?.() ?? {};
-        await dispatchCallback(cfg, account.accountId, peer, buttonData,
-          event.data?.resolved?.button_id ?? '', event.id, async (text, anchorMsgId) => {
-            const result = await sendQuestionMessage({
-              account, accountId: account.accountId, to: formatQuestionTarget('c2c', peer), text, log, anchorMsgId,
-            });
-            if (result.error) log.warn('[callback] reply failed');
+        const reply = async (text: string, anchorMsgId?: string) => {
+          const result = await sendQuestionMessage({
+            account, accountId: account.accountId, to: formatQuestionTarget('c2c', peer), text, log, anchorMsgId,
           });
+          if (result.error) log.warn('[callback] reply failed');
+        };
+        await dispatchCallback(cfg, account.accountId, peer, buttonData,
+          event.data?.resolved?.button_id ?? '', event.id, reply,
+          (label, sessionKey, anchor) => submitChoiceTurn({
+            runtime, log, accountId: account.accountId, appId: account.appId, peer,
+            interactionId: event.id, label, sessionKey, anchor, reply,
+          }));
       } catch {
         log.warn('[callback] dispatch failed');
       }

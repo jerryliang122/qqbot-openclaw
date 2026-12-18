@@ -1109,7 +1109,7 @@ With Markdown and DM inline buttons enabled, send this payload using `message(ac
 }
 ```
 
-Only the first valid choice by the recipient is confirmed across all rows. Buttons expire after five minutes or on restart. The selection stays in memory and only produces a confirmation. It runs no commands and starts no AI turn. Use `ask_user` when the task must wait for an answer.
+Selecting Detailed sends `callback_data: Detailed` to the original DM session for an AI follow-up. OpenClaw queues the choice behind an active turn. Only the first valid choice by the recipient counts across all rows. Buttons expire after five minutes or on restart. If the session cannot be verified or a question is pending, follow the prompt to reply manually. Choices grant no command authority. Use `ask_user` to wait for answers and Approval to authorize actions.
 
 ### Check the connection in a DM
 

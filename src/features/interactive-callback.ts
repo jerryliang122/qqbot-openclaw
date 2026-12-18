@@ -28,7 +28,7 @@ export const registration = {
     if (!ctx.auth.isAuthorizedSender ||
         ctx.conversationId !== 'qqbot:c2c:' + ctx.senderId) return { handled: false };
     if (ctx.callback.data === choiceAction && ctx.choiceLabel) {
-      await ctx.respond.reply('已选择「' + ctx.choiceLabel + '」。本次仅确认选择，不会执行操作。');
+      return { handled: true, submitText: ctx.choiceLabel };
     } else if (ctx.callback.data === statusAction) {
       await ctx.respond.reply('QQ 私聊按钮回调已收到，连接正常。');
     } else {
@@ -47,6 +47,7 @@ const { pending, resolving, resolved } = sharedState('interactiveCallbacks', () 
     peer: string;
     buttonId: string;
     anchor?: string;
+    sessionKey?: string;
     choice?: { label: string; card: { selected?: string } };
     expires: number;
   }>(),
@@ -91,14 +92,18 @@ export function callbackIssuer(cfg: OpenClawConfig, accountId: string, to?: stri
   };
 }
 
-export function bindCallbackAnchor(data: string, accountId: string, to: string, anchor: string) {
+export function bindCallbackAnchor(data: string, accountId: string, to: string, anchor?: string, sessionKey?: string) {
   const entry = pending.get(data);
   if (entry && entry.accountId === accountId && inferQQBotChatType(to) === 'direct' &&
-      entry.peer === parseTarget(to).targetId) entry.anchor = anchor;
+      entry.peer === parseTarget(to).targetId) {
+    entry.anchor ??= anchor;
+    entry.sessionKey ??= sessionKey;
+  }
 }
 
 export async function dispatchCallback(cfg: OpenClawConfig, accountId: string, peer: string,
-  data: string, buttonId: string, interactionId: string, reply: Reply) {
+  data: string, buttonId: string, interactionId: string, reply: Reply,
+  submit?: (label: string, sessionKey: string, anchor?: string) => Promise<void>) {
   const entry = pending.get(data);
   if (!entry || !interactionId || entry.accountId !== accountId || entry.peer !== peer ||
       entry.buttonId !== buttonId || entry.expires <= Date.now() ||
@@ -111,7 +116,7 @@ export async function dispatchCallback(cfg: OpenClawConfig, accountId: string, p
     pending.delete(data);
   }
   const { createChannelInteractiveDispatcher } = await import('openclaw/plugin-sdk/plugin-runtime');
-  const dispatch = createChannelInteractiveDispatcher<'qqbot', 'callback', Context>({
+  const dispatch = createChannelInteractiveDispatcher<'qqbot', 'callback', Context, { handled?: boolean; submitText?: string } | void>({
     channel: 'qqbot', interactiveKey: 'callback',
   });
   return dispatch({
@@ -121,6 +126,14 @@ export async function dispatchCallback(cfg: OpenClawConfig, accountId: string, p
       choiceLabel: entry.choice?.label,
       auth: { isAuthorizedSender: true }, callback: {} },
     respond: { reply: (text: string) => reply(text, entry.anchor) },
+    afterInvoke: async result => {
+      if (!result?.handled || !entry.choice || result.submitText !== entry.choice.label) return;
+      if (!submit || !entry.sessionKey) {
+        await reply('无法确认原会话，请直接发送选项文字。', entry.anchor);
+        return;
+      }
+      await submit(entry.choice.label, entry.sessionKey, entry.anchor);
+    },
   });
 }
 

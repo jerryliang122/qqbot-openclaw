@@ -257,6 +257,7 @@ export function createQQBotOutboundAdapter(params: QQBotOutboundAdapterParams): 
 
 /** 框架 sendText / sendMedia 上下文（openclaw ChannelOutboundContext 子集） */
 export interface ChannelOutboundSendContext {
+  sessionKey?: string;
   to: string;
   text?: string;
   mediaUrl?: string;
@@ -619,11 +620,13 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
 
       // ── 正文 + 按钮 ──
       if (keyboard || text) {
-        if (keyboard && ctx.replyToId) {
+        if (keyboard) {
+          // Only the originating SDK session can authorize a follow-up.
+          // The current destination may route to a different agent.
           for (const row of keyboard.content.rows) {
             for (const button of row.buttons) {
               if (button.action?.data?.startsWith('cb:')) {
-                bindCallbackAnchor(button.action.data, resolvedAccountId, ctx.to, ctx.replyToId);
+                bindCallbackAnchor(button.action.data, resolvedAccountId, ctx.to, ctx.replyToId ?? undefined, ctx.sessionKey);
               }
             }
           }
