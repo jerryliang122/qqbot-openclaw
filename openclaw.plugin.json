@@ -5,26 +5,14 @@
   "channels": [
     "qqbot"
   ],
-  "extensions": [
-    "./preload.cjs"
-  ],
   "capabilities": {
     "proactiveMessaging": true,
     "cronJobs": true
   },
   "configSchema": {
     "type": "object",
-    "additionalProperties": true,
-    "properties": {
-      "appId": {
-        "type": "string",
-        "description": "QQ Bot AppID"
-      },
-      "clientSecret": {
-        "type": "string",
-        "description": "QQ Bot AppSecret"
-      }
-    }
+    "additionalProperties": false,
+    "properties": {}
   },
   "channelConfigs": {
     "qqbot": {

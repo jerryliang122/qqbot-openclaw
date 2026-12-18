@@ -6,7 +6,7 @@
  * 框架的 registry 只从 manifest 采集通道 schema（`manifest-registry` 的
  * `buildRecord` → `collectChannelSchemaMetadataWithOwnership` →
  * `prepareChannelConfigSchema`），插件运行时的 `plugin.configSchema` 走的是
- * **插件级** `plugins.<id>` 段，管不到 `channels.qqbot`。
+ * **插件级** `plugins.entries.<id>.config` 段，管不到 `channels.qqbot`。
  *
  * 该 schema 的作用：
  * 1. **Control UI 配置表单**（哪些字段出现、什么控件、help 文本）
@@ -406,6 +406,7 @@ function hasImplementationEvidence(code: string, key: string): boolean {
 // ── manifest 加载 ───────────────────────────────────────────────────
 
 type Manifest = {
+  configSchema: unknown;
   id: string;
   channels?: string[];
   channelConfigs?: Record<string, {
@@ -442,6 +443,13 @@ async function main() {
     assert.ok(res.ok, `manifest 解析失败：${JSON.stringify(res.error ?? {}, null, 2)}`);
     assert.strictEqual(res.manifest?.id, 'qqbot');
     assert.ok(res.manifest?.channels?.includes('qqbot'), '应声明 qqbot 通道');
+  });
+
+  await test('插件级配置与运行时空 schema 一致，入口仅在 package.json 声明', async () => {
+    const { emptyPluginConfigSchema } = await import('openclaw/plugin-sdk/core');
+    const runtime = emptyPluginConfigSchema() as { jsonSchema: unknown };
+    assert.deepStrictEqual(manifestRaw.configSchema, runtime.jsonSchema);
+    assert.ok(!('extensions' in manifestRaw));
   });
 
   await test('channelConfigs.qqbot 存在 schema 与 uiHints', () => {
