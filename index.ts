@@ -10,6 +10,7 @@
 import type { OpenClawPluginApi } from 'openclaw/plugin-sdk';
 import { emptyPluginConfigSchema } from 'openclaw/plugin-sdk/core';
 
+import { registration } from './src/features/interactive-callback.js';
 import { qqbotPlugin } from './src/channel.js';
 import { setQQBotRuntime } from './src/runtime.js';
 
@@ -26,6 +27,7 @@ const plugin = {
   register(api: OpenClawPluginApi) {
     setQQBotRuntime(api.runtime);
 
+    api.registerInteractiveHandler?.(registration);
     api.registerChannel({ plugin: qqbotPlugin as any });
   },
 };

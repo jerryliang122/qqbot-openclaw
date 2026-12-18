@@ -850,6 +850,32 @@ channels.qqbot.groups.<id>.mode / unmentionedInbound    （群级，最高）
 
 ---
 
+### 私聊连接检查
+
+私聊实测支持动态 Markdown 和原生回调按钮。普通文本即使发送成功也可能不显示按钮。请启用 Markdown，允许私聊内联按钮，并保留文字操作提示。按钮仅限原账号和收件人使用一次，五分钟后或进程重启后失效。点击会收到一条确认消息，不执行命令，也不启动 AI 回合。群聊只保留正文。
+
+```json
+{
+  "text": "点击检查连接，也可以直接发送你好。",
+  "presentation": {
+    "blocks": [
+      {
+        "type": "buttons",
+        "buttons": [
+          {
+            "label": "检查连接",
+            "action": {
+              "type": "callback",
+              "value": "qqbot:status"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
 ## 📚 文档与链接
 
 - [更新日志](CHANGELOG.md) — 与旧版本的差异、破坏性变更与各版本记录

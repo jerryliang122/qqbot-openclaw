@@ -128,6 +128,11 @@ declare module "openclaw/plugin-sdk" {
       debug?: (msg: string) => void;
     };
     /** 注册频道 */
+    registerInteractiveHandler?(registration: {
+      channel: string;
+      namespace: string;
+      handler: (ctx: unknown) => Promise<{ handled: boolean }>;
+    }): void;
     registerChannel<TAccount = unknown>(options: { plugin: ChannelPlugin<TAccount> }): void;
     /**
      * 注册工具。支持两种形式：

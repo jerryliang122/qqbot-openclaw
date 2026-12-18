@@ -34,6 +34,7 @@ import type { MessagePresentation } from 'openclaw/plugin-sdk/interactive-runtim
 import { createChannelDeliveryAccumulator, createMessageReceiptFromOutboundResults } from 'openclaw/plugin-sdk/channel-outbound';
 import type { MessageReceipt, MessageReceiptPartKind } from 'openclaw/plugin-sdk/channel-outbound';
 import { resolveQQBotAccount, resolveQQBotInlineButtonsScope, DEFAULT_ACCOUNT_ID, isQQBotInlineButtonsEnabledForTarget } from './config.js';
+import { callbackIssuer, bindCallbackAnchor } from './features/interactive-callback.js';
 import { parseTarget } from './outbound/target.js';
 import { resolveQQBotOutboundTarget } from './outbound/resolve-target.js';
 import { sanitizeQQBotText } from './outbound/sanitize.js';
@@ -175,7 +176,7 @@ export function createQQBotOutboundAdapter(params: QQBotOutboundAdapterParams): 
       });
 
       const sendTextFn = injectedSendText || await getSendText();
-      const result = await sendTextFn({
+      let result = await sendTextFn({
         to,
         text,
         accountId: resolvedAccountId,
@@ -187,6 +188,12 @@ export function createQQBotOutboundAdapter(params: QQBotOutboundAdapterParams): 
         // 引用只随**活着的锚点**下发：锚点不可用 ⇒ 降级主动 ⇒ 不带引用。
         ...(canReply && messageReference ? { messageReference } : {}),
       });
+
+      // Passive sends already retry rejected keyboards in the gateway.
+      if (!canReply && result.error && result.failure === 'not_dispatched' &&
+          keyboard?.content.rows.some(row => row.buttons.some(b => b.action?.data?.startsWith('cb:')))) {
+        result = await sendTextFn({ to, text, accountId: resolvedAccountId, account, quotaReserved: false });
+      }
 
       // 发送失败时回滚配额
       if (canReply && replyToId && result.error) {
@@ -392,6 +399,9 @@ function readQQBotKeyboardFromChannelData(
   if (!content || typeof content !== 'object') return undefined;
   const rows = (content as Record<string, unknown>).rows;
   if (!Array.isArray(rows) || rows.length === 0) return undefined;
+  if (!rows.every(row => Array.isArray(row?.buttons) &&
+      row.buttons.every((button: InlineKeyboard['content']['rows'][number]['buttons'][number]) =>
+        button && (button.action?.data == null || typeof button.action.data === 'string')))) return undefined;
   return keyboard as InlineKeyboard;
 }
 
@@ -609,6 +619,15 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
 
       // ── 正文 + 按钮 ──
       if (keyboard || text) {
+        if (keyboard && ctx.replyToId) {
+          for (const row of keyboard.content.rows) {
+            for (const button of row.buttons) {
+              if (button.action?.data?.startsWith('cb:')) {
+                bindCallbackAnchor(button.action.data, resolvedAccountId, ctx.to, ctx.replyToId);
+              }
+            }
+          }
+        }
         const result = await quotaAdapter.sendTextWithQuota({
           to: ctx.to,
           text,
@@ -733,13 +752,14 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
         // ask_user 上下文：把框架 question action 的 optionValue 映射回
         // QQ 回调所需的选项索引（无此上下文时 question 按钮被丢弃）。
         const questionContext = readQQQuestionContext(channelData);
-        const keyboard = renderQQBotKeyboard(presentation, questionContext);
+        const issue = callbackIssuer(outboundCfg, account.accountId, ctx.to);
+        const keyboard = renderQQBotKeyboard(presentation, questionContext, issue);
         if (!keyboard) {
           // 没有可落地的按钮 → 丢弃 presentation，保留正文。
           const { presentation: _p, ...rest } = effectivePayload;
           return rest as typeof payload;
         }
-        const dropped = countDroppedPresentationControls(presentation, questionContext);
+        const dropped = countDroppedPresentationControls(presentation, questionContext, issue);
         if (dropped.dropped > 0) {
           alog.debug?.(
             `[qqbot] presentation: ${dropped.dropped} control(s) not renderable on QQ ` +

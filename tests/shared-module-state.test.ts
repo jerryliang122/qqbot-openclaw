@@ -710,6 +710,7 @@ const REQUIRED_SHARED_KEYS: Array<[string, string]> = [
   ['src/features/proactive-budget.ts', 'proactiveBudget.counters'],
   ['src/features/proactive.ts', 'proactiveKnownUsers.ledger'],
   ['src/features/push-authorization-store.ts', 'pushAuthorizationStore.store'],
+  ['src/features/interactive-callback.ts', 'interactiveCallbacks'],
   ['src/features/question-helpers.ts', 'pendingMultiQuestions'],
   ['src/features/question-helpers.ts', 'pendingByConversation'],
   ['src/features/question-helpers.ts', 'pendingSingleQuestions'],

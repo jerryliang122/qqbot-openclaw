@@ -7,6 +7,7 @@
  *   平台扩展互动类型观测（消息反馈、清空会话、主动推送授权等，2026-07 扩容）
  */
 
+import { dispatchCallback, decideOnce } from '../features/interactive-callback.js';
 import { cleanDisplayName } from '../utils/display-name.js';
 import type { MiddlewareContext, QQBotInboundMessage, InteractionEvent } from '@tencent-connect/qqbot-nodejs';
 import type { PluginRuntime } from 'openclaw/plugin-sdk';
@@ -280,6 +281,36 @@ export async function handleInteraction(
     return;
   }
 
+  if (typeof buttonData === 'string' && buttonData.startsWith('cb:')) {
+    if (!event.id) return;
+    const started = Date.now();
+    const ack = acknowledgeInteraction(event.id).then(
+      () => log.debug('[callback] ack ms=' + (Date.now() - started)),
+      () => log.warn('[callback] ack failed ms=' + (Date.now() - started)),
+    );
+    const peer = event.user_openid;
+    if (event.type === INTERACTION_TYPE.INLINE_KEYBOARD && peer && !event.group_openid &&
+        !event.guild_id && !event.channel_id && !event.group_member_openid &&
+        (event.scene == null || event.scene === 'c2c') &&
+        (event.chat_type == null || event.chat_type === 2) &&
+        (event.application_id == null || String(event.application_id) === account.appId)) {
+      try {
+        const cfg = getAdapters(runtime).getConfig?.() ?? {};
+        await dispatchCallback(cfg, account.accountId, peer, buttonData,
+          event.data?.resolved?.button_id ?? '', event.id, async (text, anchorMsgId) => {
+            const result = await sendQuestionMessage({
+              account, accountId: account.accountId, to: formatQuestionTarget('c2c', peer), text, log, anchorMsgId,
+            });
+            if (result.error) log.warn('[callback] reply failed');
+          });
+      } catch {
+        log.warn('[callback] dispatch failed');
+      }
+    }
+    await ack;
+    return;
+  }
+
   await handleApproval(event, account, runtime, log, acknowledgeInteraction);
 }
 
@@ -433,15 +464,18 @@ async function handleApproval(
   );
 
   try {
-    const { resolveApprovalOverGateway } = await import('openclaw/plugin-sdk/approval-gateway-runtime');
-    await resolveApprovalOverGateway({
-      cfg,
-      approvalId: parsed.approvalId,
-      approvalKind: parsed.approvalKind,
-      decision: parsed.decision,
-      senderId: operatorId,
-      clientDisplayName: 'QQBot Approval Handler',
+    const accepted = await decideOnce(parsed.approvalKind, parsed.approvalId, async () => {
+      const { resolveApprovalOverGateway } = await import('openclaw/plugin-sdk/approval-gateway-runtime');
+      await resolveApprovalOverGateway({
+        cfg,
+        approvalId: parsed.approvalId,
+        approvalKind: parsed.approvalKind,
+        decision: parsed.decision,
+        senderId: operatorId,
+        clientDisplayName: 'QQBot Approval Handler',
+      });
     });
+    if (!accepted) return;
     log.info(
       `[approval] resolved approvalId=${parsed.approvalId} decision=${parsed.decision} operator=${shortId(operatorId)}`,
     );

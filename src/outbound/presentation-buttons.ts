@@ -40,16 +40,9 @@
  * | `command`     | `2` 指令型     | 直接映射，客户端自动填入指令  |
  * | `approval`    | `1` 回调型     | 复用既有 `approve:v2:` 解析    |
  * | `question`    | `1` 回调型     | 复用既有 `qqbot:qm:` 解析      |
- * | `callback`    | —              | **不支持**，见下方说明         |
+ * | `callback`    | —              | 私聊只读连接检查         |
  * | `web-app`     | —              | 不支持（QQ 无 web app）        |
  * | `model-picker`| —              | 不支持（QQ 无模型选择器）      |
- *
- * `callback` 不支持的理由：框架的 `callback` action 在 Telegram 侧走
- * `answerCallbackQuery`，语义是「给按钮一个回执」，**不是**「触发新一轮
- * agent 回合」。插件侧没有「任意模型按钮点击后回流到会话」的通道
- * （既有 interaction 路由只认 `qqbot:q:` / `qqbot:qm:` / `approve:v2:`
- * 三个固定前缀）。若把 `callback` 映射成 QQ 的 `action.type=1`，点击会
- * 产生一个无人处理的事件——比不支持更糟（用户点了没反应）。
  *
  * 不支持的控件按框架既有惯例**丢弃控件、保留文本**：模型的正文不丢，
  * 只是按钮变成文字描述。
@@ -257,10 +250,13 @@ function buildButtonId(index: number, kind: string): string {
  * @param index  同消息内序号（用于生成唯一 id）
  * @param questionContext ask_user 上下文（optionValue → 索引的映射）
  */
+type IssueCallback = (buttonId: string) => string;
+
 function renderButton(
   button: MessagePresentationButton,
   index: number,
   questionContext: QQQuestionContext | undefined,
+  issue?: IssueCallback,
 ): RenderedButton {
   const label = (button.label ?? '').trim();
   if (!label) return { dropped: true };
@@ -358,7 +354,18 @@ function renderButton(
     };
   }
 
-  // ⑤ callback / web-app / model-picker —— QQ 无法承载，丢弃控件保留文本
+  const value = action?.type === 'callback' ? action.value : !action ? button.value : undefined;
+  if (issue && value === 'qqbot:status') {
+    const id = buildButtonId(index, 'cb');
+    return { qq: {
+      id,
+      render_data: { label: displayLabel, visited_label: '已点 ' + displayLabel.slice(0, MAX_LABEL_LENGTH - 3), style: 1 },
+      action: { type: QQ_ACTION_TYPE_CALLBACK, data: issue(id),
+        permission: { type: KEYBOARD_PERMISSION_EVERYONE }, click_limit: 1 },
+    } };
+  }
+
+  // ⑤ web-app / model-picker —— QQ 无法承载，丢弃控件保留文本
   return { dropped: true };
 }
 
@@ -367,7 +374,7 @@ function renderButton(
 /**
  * 把 presentation 渲染为 QQ 原生 keyboard。
  *
- * 纯函数，无副作用，无状态。返回 `null` 表示「本次没有可落地的按钮」，
+ * 私聊可传入一次性回调签发器。返回 `null` 表示「本次没有可落地的按钮」，
  * 调用方应保留纯文本投递。
  *
  * @param presentation 框架的规范化 presentation
@@ -377,6 +384,7 @@ function renderButton(
 export function renderQQBotKeyboard(
   presentation: MessagePresentation,
   questionContext?: QQQuestionContext,
+  issue?: IssueCallback,
 ): InlineKeyboard | null {
   // 先按 QQ 的能力声明适配：selects/tables/charts/context/divider 等
   // 平台不支持的块在这里被框架自动降级为纯文本块。
@@ -393,7 +401,7 @@ export function renderQQBotKeyboard(
     const rowButtons: KeyboardButton[] = [];
     for (const button of block.buttons) {
       if (buttonIndex >= MAX_BUTTONS) break;
-      const rendered = renderButton(button, buttonIndex, questionContext);
+      const rendered = renderButton(button, buttonIndex, questionContext, issue);
       buttonIndex += 1;
       if (!rendered.qq) continue; // 丢弃控件（文本已由 fallback 保留）
       rowButtons.push(rendered.qq);
@@ -422,6 +430,7 @@ export function renderQQBotKeyboard(
 export function countDroppedPresentationControls(
   presentation: MessagePresentation,
   questionContext?: QQQuestionContext,
+  issue?: IssueCallback,
 ): { dropped: number; reasons: Record<string, number> } {
   const adapted = adaptMessagePresentationForChannel({
     presentation,
@@ -433,15 +442,14 @@ export function countDroppedPresentationControls(
   for (const block of adapted.blocks) {
     if (block.type !== 'buttons') continue;
     for (const button of block.buttons) {
-      const rendered = renderButton(button, 0, questionContext);
+      const rendered = renderButton(button, 0, questionContext, issue ? () => '' : undefined);
       if (rendered.qq) continue;
       dropped += 1;
       const action = button.action;
       // 分桶口径：
       // - 有 action → 按 action.type 分桶（url / command / approval / question /
       //   web-app / model-picker / callback）
-      // - 无 action 但有 value → 框架的 `callback` 形态（按钮点了回传一个值，
-      //   QQ 无对应回流通道）→ 归为 callback
+      // - 无 action 但有 value → 归为 callback
       // - 无 action 无 value → url 非法（框架允许裸 url 字段）或未知
       const reason = action
         ? action.type

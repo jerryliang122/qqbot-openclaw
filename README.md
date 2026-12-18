@@ -1093,6 +1093,32 @@ In a QQ private chat, a file and its accompanying text must be sent as two separ
 
 ---
 
+### Check the connection in a DM
+
+In QQ mobile tests, dynamic Markdown displayed callback buttons while plain text did not. Enable Markdown and DM inline buttons. Include a text alternative. The original recipient can use the button once on the same bot account, for up to five minutes or until restart. A click replies with a confirmation without running a command or starting an agent turn. Groups retain the text only.
+
+```json
+{
+  "text": "Check the connection below or send hello.",
+  "presentation": {
+    "blocks": [
+      {
+        "type": "buttons",
+        "buttons": [
+          {
+            "label": "Check connection",
+            "action": {
+              "type": "callback",
+              "value": "qqbot:status"
+            }
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
 ## 📚 Documentation & Links
 
 - [Command Reference](docs/commands.md) — OpenClaw CLI commands
