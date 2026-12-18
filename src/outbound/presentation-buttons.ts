@@ -58,7 +58,7 @@ import {
   renderMessagePresentationFallbackText,
 } from 'openclaw/plugin-sdk/interactive-runtime';
 
-import { statusAction } from '../features/interactive-callback.js';
+import { choiceAction, statusAction } from '../features/interactive-callback.js';
 import type { InlineKeyboard, KeyboardButton } from '../types.js';
 import { KEYBOARD_PERMISSION_EVERYONE } from '../types.js';
 
@@ -252,7 +252,7 @@ function buildButtonId(index: number, kind: string): string {
  * @param index  同消息内序号（用于生成唯一 id）
  * @param questionContext ask_user 上下文（optionValue → 索引的映射）
  */
-type IssueCallback = (buttonId: string) => string;
+type IssueCallback = (buttonId: string, choiceLabel?: string) => string;
 
 function renderButton(
   button: MessagePresentationButton,
@@ -357,13 +357,20 @@ function renderButton(
   }
 
   const value = action?.type === 'callback' ? action.value : !action ? button.value : undefined;
-  // Only accept the exact read-only action, with or without the SDK ownership mark.
-  if (issue && (value === statusAction || value === stampAgentControlValue(statusAction))) {
+  const choice = value === choiceAction || value === stampAgentControlValue(choiceAction);
+  const status = value === statusAction || value === stampAgentControlValue(statusAction);
+  if (issue && (status || choice)) {
+    // Never bind hidden instructions or a longer value than the visible label.
+    if (choice && (button.disabled || button.reusable || label.length > MAX_LABEL_LENGTH - 3 ||
+        /^[／/]/u.test(label) || /[<>\[\]\x60\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(label))) {
+      return { dropped: true };
+    }
     const id = buildButtonId(index, 'cb');
     return { qq: {
       id,
+      ...(choice ? { group_id: 'choice' } : {}),
       render_data: { label: displayLabel, visited_label: '已点 ' + displayLabel.slice(0, MAX_LABEL_LENGTH - 3), style: 1 },
-      action: { type: QQ_ACTION_TYPE_CALLBACK, data: issue(id),
+      action: { type: QQ_ACTION_TYPE_CALLBACK, data: issue(id, choice ? label : undefined),
         permission: { type: KEYBOARD_PERMISSION_EVERYONE }, click_limit: 1 },
     } };
   }

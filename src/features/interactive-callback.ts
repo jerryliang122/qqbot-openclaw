@@ -12,20 +12,28 @@ type Context = {
   accountId: string;
   conversationId: string;
   senderId: string;
+  choiceLabel?: string;
   auth: { isAuthorizedSender: boolean };
   callback: { data: string; namespace: string; payload: string };
   respond: { reply: Reply };
 };
 
 export const statusAction = 'qqbot:status';
+export const choiceAction = 'qqbot:choice';
 export const registration = {
   channel: 'qqbot',
   namespace: 'qqbot',
   async handler(input: unknown) {
     const ctx = input as Context;
-    if (!ctx.auth.isAuthorizedSender || ctx.callback.data !== statusAction ||
+    if (!ctx.auth.isAuthorizedSender ||
         ctx.conversationId !== 'qqbot:c2c:' + ctx.senderId) return { handled: false };
-    await ctx.respond.reply('QQ 私聊按钮回调已收到，连接正常。');
+    if (ctx.callback.data === choiceAction && ctx.choiceLabel) {
+      await ctx.respond.reply('已选择「' + ctx.choiceLabel + '」。本次仅确认选择，不会执行操作。');
+    } else if (ctx.callback.data === statusAction) {
+      await ctx.respond.reply('QQ 私聊按钮回调已收到，连接正常。');
+    } else {
+      return { handled: false };
+    }
     return { handled: true };
   },
 };
@@ -39,6 +47,7 @@ const { pending, resolving, resolved } = sharedState('interactiveCallbacks', () 
     peer: string;
     buttonId: string;
     anchor?: string;
+    choice?: { label: string; card: { selected?: string } };
     expires: number;
   }>(),
   resolving: new Set<string>(),
@@ -61,11 +70,23 @@ export function callbackIssuer(cfg: OpenClawConfig, accountId: string, to?: stri
   if (!to || inferQQBotChatType(to) !== 'direct') return;
   const peer = parseTarget(to).targetId;
   const account = allowed(cfg, accountId, peer);
-  if (!account) return;
-  return (buttonId: string) => {
+  if (!account?.appId) return;
+  // One issuer per presentation, including choices spread over several rows.
+  // The status probe remains independent of the mutually exclusive choices.
+  const card: { selected?: string } = {};
+  const now = Date.now();
+  const expires = now + 300_000;
+  for (const [key, entry] of pending) {
+    if (entry.expires > now) break;
+    pending.delete(key);
+  }
+  return (buttonId: string, label?: string) => {
     const key = 'cb:' + randomUUID();
     if (pending.size >= 4096) pending.delete(pending.keys().next().value!);
-    pending.set(key, { accountId, appId: account.appId, peer, buttonId, expires: Date.now() + 300_000 });
+    pending.set(key, {
+      accountId, appId: account.appId, peer, buttonId, expires,
+      choice: label ? { label, card } : undefined,
+    });
     return key;
   };
 }
@@ -81,16 +102,23 @@ export async function dispatchCallback(cfg: OpenClawConfig, accountId: string, p
   const entry = pending.get(data);
   if (!entry || !interactionId || entry.accountId !== accountId || entry.peer !== peer ||
       entry.buttonId !== buttonId || entry.expires <= Date.now() ||
-      allowed(cfg, accountId, peer)?.appId !== entry.appId) return;
+      !entry.appId || allowed(cfg, accountId, peer)?.appId !== entry.appId) return;
   // Claim synchronously before import/dispatch, even if a retry has a new event ID.
-  pending.delete(data);
+  if (entry.choice) {
+    if (entry.choice.card.selected !== undefined) return;
+    entry.choice.card.selected = entry.choice.label;
+  } else {
+    pending.delete(data);
+  }
   const { createChannelInteractiveDispatcher } = await import('openclaw/plugin-sdk/plugin-runtime');
   const dispatch = createChannelInteractiveDispatcher<'qqbot', 'callback', Context>({
     channel: 'qqbot', interactiveKey: 'callback',
   });
   return dispatch({
-    data: statusAction, dedupeId: JSON.stringify([accountId, interactionId]),
+    data: entry.choice ? choiceAction : statusAction,
+    dedupeId: JSON.stringify([accountId, interactionId]),
     ctx: { accountId, conversationId: 'qqbot:c2c:' + peer, senderId: peer,
+      choiceLabel: entry.choice?.label,
       auth: { isAuthorizedSender: true }, callback: {} },
     respond: { reply: (text: string) => reply(text, entry.anchor) },
   });

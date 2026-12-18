@@ -20,7 +20,8 @@ import { resolveQQBotInlineButtonsScope } from './config.js';
 const QQ_INLINE_BUTTON_HINTS = [
   'QQ 支持原生内联按钮：message(action=send) 带 presentation={"blocks":[{"type":"buttons","buttons":[{"label":"…","action":{"type":"url","url":"https://…"}}]}]}。',
   'QQ 通常能落地 4 种按钮 action：url（跳转链接）、command（指令型）、approval（审批）、question（ask_user 选项）；url 的地址必须是 https/http 链接。',
-  '私聊还支持只读连接检查 callback（value 固定为 qqbot:status），正文请提示也可发送你好测试连接。其他 callback、web-app、model-picker 不可用。',
+  '私聊还支持只读连接检查 callback（value 固定为 qqbot:status），正文请提示也可发送你好测试连接。',
+  '私聊可用 message(action=send) 发单选按钮，示例 {"label":"简版","action":{"type":"callback","value":"qqbot:choice"}}。每个选项均用此固定值，选项内容取自简短的按钮文字。同卡五分钟内仅首次选择有效，点击只回显，不会通知模型或执行操作。需要等待答案请用 ask_user，审批用 approval。其他 callback、web-app、model-picker 不可用。',
   '因此按钮是锦上添花、不是依赖项：正文必须自成完整可读，删掉按钮后信息不能缺失；正文之外再给 1~3 个可点的选项。',
 ] as const;
 
@@ -137,7 +138,7 @@ export const qqbotAgentPromptAdapter = {
    * | `command` | ✅ `action.type=2` 指令型 |
    * | `approval` | ✅ `action.type=1`，复用 `approve:v2:` 解析 |
    * | `question` | ✅ `action.type=1`，复用 `qqbot:q:` 解析（需 ask_user 上下文） |
-   * | `callback` | 仅私聊 qqbot:status |
+   * | `callback` | 仅私聊 qqbot:status / qqbot:choice |
    * | `web-app` | ❌ 丢弃控件保留文本（QQ 无 web app） |
    * | `model-picker` | ❌ 丢弃控件保留文本（QQ 无模型选择器） |
    *

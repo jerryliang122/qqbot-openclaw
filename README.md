@@ -1093,6 +1093,24 @@ In a QQ private chat, a file and its accompanying text must be sent as two separ
 
 ---
 
+### Single-choice buttons in DMs
+
+With Markdown and DM inline buttons enabled, send this payload using `message(action=send)`. Give each option a short plain-text label and the same `qqbot:choice` action. Include the choices in the body so the recipient can type an answer if buttons are unavailable.
+
+```json
+{
+  "text": "Choose a preview style or reply Brief or Detailed.",
+  "presentation": {
+    "blocks": [{"type": "buttons", "buttons": [
+      {"label": "Brief", "action": {"type": "callback", "value": "qqbot:choice"}},
+      {"label": "Detailed", "action": {"type": "callback", "value": "qqbot:choice"}}
+    ]}]
+  }
+}
+```
+
+Only the first valid choice by the recipient is confirmed across all rows. Buttons expire after five minutes or on restart. The selection stays in memory and only produces a confirmation. It runs no commands and starts no AI turn. Use `ask_user` when the task must wait for an answer.
+
 ### Check the connection in a DM
 
 In QQ mobile tests, dynamic Markdown displayed callback buttons while plain text did not. Enable Markdown and DM inline buttons. Include a text alternative. The original recipient can use the button once on the same bot account, for up to five minutes or until restart. A click replies with a confirmation without running a command or starting an agent turn. Groups retain the text only.
