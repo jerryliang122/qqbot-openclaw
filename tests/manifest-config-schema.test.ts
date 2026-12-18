@@ -1020,6 +1020,7 @@ async function main() {
             roomEventRequireMessageTool: false,
             tools: { allow: ['message', 'web_search'], alsoAllow: ['tts'], deny: ['exec'] },
           },
+          AUTO: { mode: 'auto' },
           '*': { mode: 'mention', unmentionedInbound: 'user_request' },
         },
       },

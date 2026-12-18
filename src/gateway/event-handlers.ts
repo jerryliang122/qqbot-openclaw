@@ -861,9 +861,11 @@ function setGroupRequireMention(
     const entry = { ...groups[targetKey], requireMention };
     // QQ 面板切回 always 时，显式覆盖迁移后的 mention（包括通配继承）。
     const mode = entry.mode ?? (entry.unmentionedInbound ? undefined : groups['*']?.mode);
-    if (!requireMention && mode) {
+    if (requireMention && mode === 'auto') {
+      entry.mode = 'mention';
+    } else if (!requireMention && mode) {
       delete entry.mode;
-      entry.unmentionedInbound = mode === 'mention' ? 'user_request' : mode;
+      entry.unmentionedInbound = mode === 'room_event' ? 'room_event' : 'user_request';
     }
     groups[targetKey] = entry;
   }) ?? Promise.resolve();

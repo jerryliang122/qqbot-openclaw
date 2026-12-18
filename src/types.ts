@@ -100,8 +100,8 @@ export interface GroupConfig {
   name?: string;
   /** 群消息行为 PE（未配置时使用内置默认值） */
   prompt?: string;
-  /** mention 按唤醒组包，room_event 允许自主参与。同层优先于旧配置。 */
-  mode?: 'mention' | 'room_event';
+  /** auto 跟随 QQ 接收范围，mention 按唤醒组包，room_event 允许自主参与。同层优先于旧配置。 */
+  mode?: 'auto' | 'mention' | 'room_event';
   /** 群历史消息缓存条数（0 禁用，默认 100） */
   historyLimit?: number;
   /**

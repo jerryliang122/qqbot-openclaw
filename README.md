@@ -425,9 +425,17 @@ Duplicate names within a type, partial matches and potentially truncated names e
 
 The plugin provides flexible group chat controls, allowing you to customize trigger rules, tool permissions, and AI behavior per group.
 
-#### @Mention Trigger Mode (`requireMention`)
+#### Automatic group reception mode (default)
 
-By default, the bot **only responds when @mentioned** in a group. You can configure it to autonomously decide when to speak:
+For groups without an explicit policy, the plugin checks QQ's `bot_state.recv_msg_setting` after access checks. With full reception, ordinary messages reach the model as room events and the agent decides whether to speak. Both mention-only settings use mention mode. Administrator permissions do not affect this decision.
+
+**Upgrade note.** Full reception can increase model usage and add unmentioned messages to the session transcript. Set `groups["*"].mode` to `"mention"` before upgrading to keep wake-only behavior. Individual groups can override the wildcard with `mode: "auto"`. Existing manual modes, legacy gates and framework inbound policies remain effective.
+
+Each account gateway caches results per group for 60 seconds. A scope change event or reconnect invalidates the cache. Failed, timed-out or unknown responses use mention mode for 30 seconds. The next eligible message refreshes expired entries. QQ settings stay unchanged.
+
+#### Legacy mention gate (`requireMention`)
+
+These options apply to groups using the legacy gate. Prefer `mode` for new configurations.
 
 | Mode | Config Value | Behavior |
 |------|-------------|----------|
@@ -490,7 +498,7 @@ Besides `requireMention`, each group supports these settings:
 | `ignoreOtherMentions` | `boolean` | `false` | If enabled, messages that @mention others but not the bot are silently dropped (not recorded, no AI trigger) |
 | `toolPolicy` | `"full" \| "restricted" \| "none"` | `"restricted"` | Tool scope available to AI in this group. `full`=all tools; `restricted`=sensitive tools restricted (e.g., command execution, file ops); `none`=no tool calls allowed |
 | `prompt` | `string` | built-in default | Group-specific system prompt, appended after global systemPrompt |
-| `mode` | `"mention" \| "room_event"` | `"mention"` | On full-push groups, buffer chatter until a mention, name match or reply wakes the bot. Include up to 16,000 history characters, newest first in priority. Choose `room_event` for ambient inference. Group settings override `*`. At equal scope `mode` wins. Omit it to retain legacy settings and framework fallback. |
+| `mode` | `"auto" \| "mention" \| "room_event"` | `"auto"` | Follow QQ reception settings, wait for a wake trigger, or allow ambient participation. |
 | `historyLimit` | `number` | `100` | Cached group history message count (0 disables) |
 | `historyMode` | `"clear" \| "rolling"` | `"clear"` | `clear`: clear through the triggering message and retain later arrivals. `rolling`: bot outbounds are recorded too, and history is trimmed to after the bot's last message (AI sees what it last said) |
 | `unmentionedInbound` (legacy) | `"user_request" \| "room_event"` | `"user_request"` | `room_event`: read all messages like a group member; un-@'d traffic becomes passive room events (see [Room Events](#room-events-for-full-mode-groups-unmentionedinbound--opt-in); requires full-push-mode group) |
@@ -758,11 +766,11 @@ Control how group messages are queued and merged when they arrive in quick succe
 
 ---
 
-### Room Events for Full-Mode Groups (`unmentionedInbound`) — opt-in
+### Room Events for Full-Mode Groups (`unmentionedInbound`)
 
 > Requires the group owner to have set the group's push mode to **full message reception** (receive all messages). In AT-mode groups this setting has no observable effect (un-@'d messages never arrive).
 
-By default, un-@'d group messages only land in the history buffer. With `mode: "room_event"`, the bot **reads every message like a normal group member**:
+In mention mode, ordinary chatter stays in the history buffer. With automatic full reception or `mode: "room_event"`, the bot **reads every message like a normal group member**:
 
 ```json
 {
@@ -788,7 +796,7 @@ The setting resolves with the same precedence the framework uses for other chann
 channels.qqbot.groups.<id>.mode / unmentionedInbound    (per group — highest)
   > agents.entries.<id>.groupChat.unmentionedInbound    (per agent)
     > messages.groupChat.unmentionedInbound             (global)
-      > "user_request"                                   (default)
+      > auto (without legacy gates, unknown scope falls back to mention)
 ```
 
 Behavior once enabled:

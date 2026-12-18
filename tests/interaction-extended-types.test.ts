@@ -361,6 +361,27 @@ await test("data.type=2001 配置查询：仍先于类型路由处理（ack 带 
   assert.ok(calls[0]!.data?.claw_cfg, "ack 数据带 claw_cfg");
 });
 
+for (const value of ['always', 'mention']) {
+  await test('QQ 面板从通配 auto 切换为 ' + value, async () => {
+    const { log } = makeLogger();
+    const groups: Record<string, any> = { '*': { mode: 'auto' } };
+    const cfg = { channels: { qqbot: { groups } } };
+    const runtime = { config: {
+      current: () => cfg,
+      mutateConfigFile: async ({ mutate }: any) => mutate(cfg),
+    } } as any;
+    const event = makeEvent(11, {}, {
+      data: { type: 2002, resolved: { claw_cfg: { require_mention: value } } },
+      group_openid: 'GROUP1',
+    });
+    await handleInteraction(event, ACCOUNT, runtime, log, makeAck().ack);
+    assert.equal(cfg.channels.qqbot.groups['*'].mode, 'auto');
+    assert.deepEqual(cfg.channels.qqbot.groups.GROUP1, value === 'mention'
+      ? { requireMention: true, mode: 'mention' }
+      : { requireMention: false, unmentionedInbound: 'user_request' });
+  });
+}
+
 // ── 汇总 ──
 
 console.log(`\n${"=".repeat(50)}`);

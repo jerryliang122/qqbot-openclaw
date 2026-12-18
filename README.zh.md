@@ -417,9 +417,17 @@ openclaw message send --channel qqbot --target "#研发群" --message "测试" -
 
 插件提供灵活的群聊管控能力，支持按群定制触发规则、工具权限和 AI 行为策略。
 
-#### @提及触发模式（requireMention）
+#### 自动识别群消息范围（默认）
 
-默认情况下，群聊中**必须 @机器人**才会触发 AI 回复。你可以通过配置让 AI 自主判断是否需要发言：
+未指定响应策略时，插件会在群消息通过准入后查询 QQ 的 `bot_state.recv_msg_setting`。群主选择「获取群内全部消息」时，普通聊天会作为房间事件进入模型，由 AI 判断是否发言。仅接收 @ 或 @ 附带上下文时，插件按唤醒模式处理。管理员身份和权限不参与判断。
+
+**升级提示**　全量接收的群可能产生更多模型调用，未 @ 的发言也可能进入会话记录。想保留原先的唤醒方式，请在升级前设置 `groups["*"].mode` 为 `"mention"`，或按群单独指定。显式 `mode: "auto"` 可覆盖通配符模式。已有手动策略、旧门控和框架入站策略继续生效。
+
+每个账号的网关按群缓存结果 60 秒。收到范围变更事件或网关重连后，下次来消息时重新查询。查询失败、超时或字段未知时按唤醒模式处理，30 秒后可再次查询。插件不会改写 QQ 群设置。
+
+#### 旧版 @提及触发模式（requireMention）
+
+以下配置用于仍然使用旧门控的群。新配置建议使用 `mode`。
 
 | 模式 | 配置值 | 行为 |
 |------|--------|------|
@@ -480,7 +488,7 @@ openclaw message send --channel qqbot --target "#研发群" --message "测试" -
 | `ignoreOtherMentions` | `boolean` | `false` | 是否忽略 @了其他人但没 @机器人的消息。开启后这类消息直接丢弃，不记录历史、不触发 AI |
 | `toolPolicy` | `"full" \| "restricted" \| "none"` | `"restricted"` | 群聊中 AI 可使用的工具范围。`full`=全部可用；`restricted`=限制敏感工具（如命令执行、文件操作）；`none`=禁止所有工具调用 |
 | `prompt` | `string` | 内置默认提示词 | 该群专属的系统提示词，会追加到全局 systemPrompt 之后 |
-| `mode` | `"mention" \| "room_event"` | `"mention"` | 全量群按需响应，@、称呼或引用唤醒时一次带上历史。历史最多 16,000 字符，优先保留最新消息。普通聊天也要推理时选 `room_event`。具体群优先于 `*`，同层 `mode` 优先于旧设置。省略时沿用旧配置和框架回落。 |
+| `mode` | `"auto" \| "mention" \| "room_event"` | `"auto"` | 跟随 QQ 接收范围、只在唤醒时回复，或允许 AI 自主参与群聊。 |
 | `historyLimit` | `number` | `100` | 群历史消息缓存条数（0 禁用） |
 | `historyMode` | `"clear" \| "rolling"` | `"clear"` | `clear`：只清理到本次请求，保留处理期间收到的新消息。`rolling`：bot 自己的发言也计入历史，回复后裁剪到 bot 最后一条发言之后（AI 能看到自己上次说到哪） |
 | `unmentionedInbound` (legacy) | `"user_request" \| "room_event"` | `"user_request"` | `room_event`：像普通群成员一样读到所有消息，未 @ 的作为被动房间事件（详见下文；需群主开启全量推送模式）。也可在 `agents.entries.<id>.groupChat.unmentionedInbound`（按 agent）或 `messages.groupChat.unmentionedInbound`（全局）声明 |
@@ -490,7 +498,7 @@ openclaw message send --channel qqbot --target "#研发群" --message "测试" -
 
 **升级自动迁移**　升级后首次启动 QQBot 账号时，插件通过 OpenClaw 原子更新默认账号和命名账号的群配置，无需运行 Doctor。有效门控为开启时，旧的显式 `unmentionedInbound` 值 `user_request` 和 `room_event` 分别转换为 `mode: "mention"` 和 `mode: "room_event"`。已有 `mode`、仅配置门控、关闭门控或转换通配项会改变其他群响应方式时，保留原配置。写入失败会告警并继续读取旧配置，下次启动重试。
 
-全量推送群示例。默认按需响应，只有指定群允许自主发言。
+以下示例显式指定按需响应，只允许指定群自主发言。
 
 ```json
 {
@@ -581,7 +589,7 @@ Carol                          ← 气泡标签 = 载体（批次内最后一条
 >
 > **升级提示**：此前未显式配置队列防抖的用户，窗口由 1000ms 变为 500ms——消息更快进入同一轮，但连续消息的合并窗口变短。
 
-#### 房间事件模式（全量模式群，可选）
+#### 房间事件模式（全量接收群）
 
 > 前提：群主把该群的推送范围设为「接收所有消息」（全量模式）。AT 模式的群收不到未 @ 消息，此配置无效果。
 
@@ -597,7 +605,7 @@ Carol                          ← 气泡标签 = 载体（批次内最后一条
 channels.qqbot.groups.<id>.mode / unmentionedInbound    （群级，最高）
   > agents.entries.<id>.groupChat.unmentionedInbound    （按 agent）
     > messages.groupChat.unmentionedInbound             （全局）
-      > "user_request"                                   （默认）
+      > auto（没有旧门控时，未知范围回退到 mention）
 ```
 
 开启后的行为：

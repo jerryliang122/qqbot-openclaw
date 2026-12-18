@@ -118,6 +118,8 @@ export type ResolvedGroupConfig = Omit<Required<GroupConfig>, "mode" | "prompt" 
   coalesce: Required<GroupCoalesceConfig>;
   historyMode: 'clear' | 'rolling';
   unmentionedInbound: 'user_request' | 'room_event';
+  /** 显式 auto 高于框架配置，隐式 auto 仅在没有任何手动策略时生效。 */
+  autoScope?: 'explicit' | 'default';
   /**
    * 群级**显式**配置的 unmentionedInbound（未显式配置时为 undefined）。
    *
@@ -194,7 +196,11 @@ export function resolveGroupConfigFromAccount(account: ResolvedQQBotAccount, gro
 
   // 群级显式值（不含默认值）：入站策略回落链据此判断"用户是否显式配过"
   const mode = specificCfg.mode ?? (specificCfg.unmentionedInbound ? undefined : wildcardCfg.mode);
-  const unmentionedInboundExplicit = mode === 'mention' ? 'user_request'
+  const legacyGate = specificCfg.requireMention ?? wildcardCfg.requireMention ?? account.config?.defaultRequireMention;
+  const autoScope = mode === 'auto' ? 'explicit'
+    : !mode && legacyGate === undefined && !specificCfg.unmentionedInbound && !wildcardCfg.unmentionedInbound
+      ? 'default' : undefined;
+  const unmentionedInboundExplicit = mode === 'auto' ? undefined : mode === 'mention' ? 'user_request'
     : mode ?? specificCfg.unmentionedInbound ?? wildcardCfg.unmentionedInbound;
 
   return {
@@ -207,6 +213,7 @@ export function resolveGroupConfigFromAccount(account: ResolvedQQBotAccount, gro
     historyMode: specificCfg.historyMode ?? wildcardCfg.historyMode ?? DEFAULT_GROUP_CONFIG.historyMode,
     unmentionedInbound: unmentionedInboundExplicit ?? DEFAULT_GROUP_CONFIG.unmentionedInbound,
     unmentionedInboundExplicit,
+    autoScope,
     roomEventRequireMessageTool: specificCfg.roomEventRequireMessageTool ?? wildcardCfg.roomEventRequireMessageTool,
     coalesce,
   };

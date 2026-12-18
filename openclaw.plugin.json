@@ -140,8 +140,8 @@
                 },
                 "mode": {
                   "type": "string",
-                  "enum": ["mention", "room_event"],
-                  "description": "mention=缓存到唤醒（默认），room_event=允许参与闲聊。同层优先于旧配置。"
+                  "enum": ["auto", "mention", "room_event"],
+                  "description": "auto=跟随 QQ 接收范围（默认，全量群普通消息可触发推理），mention=缓存到唤醒，room_event=允许参与闲聊。同层优先于旧配置。"
                 },
                 "unmentionedInbound": {
                   "type": "string",
@@ -627,8 +627,8 @@
                       },
                       "mode": {
                         "type": "string",
-                        "enum": ["mention", "room_event"],
-                        "description": "mention=缓存到唤醒（默认），room_event=允许参与闲聊。同层优先于旧配置。"
+                        "enum": ["auto", "mention", "room_event"],
+                        "description": "auto=跟随 QQ 接收范围（默认，全量群普通消息可触发推理），mention=缓存到唤醒，room_event=允许参与闲聊。同层优先于旧配置。"
                       },
                       "unmentionedInbound": {
                         "type": "string",
@@ -992,7 +992,7 @@
         },
         "groups.*.mode": {
           "label": "群响应模式",
-          "help": "mention=唤醒时携带历史 | room_event=普通聊天也可触发推理"
+          "help": "auto=跟随 QQ 接收范围 | mention=唤醒时携带历史 | room_event=普通聊天也可触发推理"
         },
         "groups.*.unmentionedInbound": {
           "label": "未被 @ 消息的入站策略",
