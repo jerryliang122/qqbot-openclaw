@@ -38,6 +38,15 @@ export const registration = {
   },
 };
 
+interface ChoiceCard {
+  selected?: string;
+  interactionId?: string;
+  notified?: boolean;
+}
+const VALID_MS = 5 * 60_000;
+// Keep verified handles briefly for expiry feedback. Never reply to unknown data.
+const FEEDBACK_MS = 5 * 60_000;
+
 // Only opaque, single-use handles cross the wire. Restart or eviction fails closed.
 // Rendering and gateway dispatch can run in separate plugin module instances.
 const { pending, resolving, resolved } = sharedState('interactiveCallbacks', () => ({
@@ -48,7 +57,7 @@ const { pending, resolving, resolved } = sharedState('interactiveCallbacks', () 
     buttonId: string;
     anchor?: string;
     sessionKey?: string;
-    choice?: { label: string; card: { selected?: string } };
+    choice?: { label: string; card: ChoiceCard };
     expires: number;
   }>(),
   resolving: new Set<string>(),
@@ -74,11 +83,11 @@ export function callbackIssuer(cfg: OpenClawConfig, accountId: string, to?: stri
   if (!account?.appId) return;
   // One issuer per presentation, including choices spread over several rows.
   // The status probe remains independent of the mutually exclusive choices.
-  const card: { selected?: string } = {};
+  const card: ChoiceCard = {};
   const now = Date.now();
-  const expires = now + 300_000;
+  const expires = now + VALID_MS;
   for (const [key, entry] of pending) {
-    if (entry.expires > now) break;
+    if (entry.expires + FEEDBACK_MS > now) break;
     pending.delete(key);
   }
   return (buttonId: string, label?: string) => {
@@ -106,12 +115,27 @@ export async function dispatchCallback(cfg: OpenClawConfig, accountId: string, p
   submit?: (label: string, sessionKey: string, anchor?: string) => Promise<void>) {
   const entry = pending.get(data);
   if (!entry || !interactionId || entry.accountId !== accountId || entry.peer !== peer ||
-      entry.buttonId !== buttonId || entry.expires <= Date.now() ||
+      entry.buttonId !== buttonId ||
       !entry.appId || allowed(cfg, accountId, peer)?.appId !== entry.appId) return;
+  const card = entry.choice?.card;
+  if (card?.interactionId === interactionId || card?.notified) return;
+  const now = Date.now();
+  if (now >= entry.expires) {
+    pending.delete(data);
+    if (now >= entry.expires + FEEDBACK_MS) return;
+    if (card) card.notified = true;
+    await reply('按钮已过期，请直接回复文字或请求新的按钮。', entry.anchor);
+    return;
+  }
   // Claim synchronously before import/dispatch, even if a retry has a new event ID.
-  if (entry.choice) {
-    if (entry.choice.card.selected !== undefined) return;
-    entry.choice.card.selected = entry.choice.label;
+  if (card && entry.choice) {
+    if (card.selected !== undefined) {
+      card.notified = true;
+      await reply('这张卡片已选择「' + card.selected + '」，不会重复提交。如需更改，请直接回复文字。', entry.anchor);
+      return;
+    }
+    card.interactionId = interactionId;
+    card.selected = entry.choice.label;
   } else {
     pending.delete(data);
   }

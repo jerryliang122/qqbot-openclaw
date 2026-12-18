@@ -1111,6 +1111,10 @@ With Markdown and DM inline buttons enabled, send this payload using `message(ac
 
 Selecting Detailed sends `callback_data: Detailed` to the original DM session for an AI follow-up. OpenClaw queues the choice behind an active turn. Only the first valid choice by the recipient counts across all rows. Buttons expire after five minutes or on restart. If the session cannot be verified or a question is pending, follow the prompt to reply manually. Choices grant no command authority. Use `ask_user` to wait for answers and Approval to authorize actions.
 
+Before sending a card, text or media in the same DM, the plugin finishes the active typewriter message. Further text from that reply starts a new stream with only the remaining content. Cards and AI replies triggered by button clicks are non-streaming.
+
+Each card sends at most one reminder about a previous choice. Buttons expire after five minutes. The bot can report expiry for five more minutes. After a restart or cache eviction, clicks on unknown buttons are ignored.
+
 ### Check the connection in a DM
 
 In QQ mobile tests, dynamic Markdown displayed callback buttons while plain text did not. Enable Markdown and DM inline buttons. Include a text alternative. The original recipient can use the button once on the same bot account, for up to five minutes or until restart. A click replies with a confirmation without running a command or starting an agent turn. Groups retain the text only.

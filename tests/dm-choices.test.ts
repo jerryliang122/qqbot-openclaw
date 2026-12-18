@@ -41,9 +41,10 @@ async function main() {
   assert.notEqual(a.action.data, b.action.data);
   assert.equal(b.render_data.label, '详版');
   const replies: Array<[string, string | undefined]> = [];
+  const notices: string[] = [];
   const click = (button: KeyboardButton, id: string, peer = 'alice', account = 'default', config = cfg) =>
     dispatchCallback(config, account, peer, button.action.data, button.id, id,
-      async () => { assert.fail('unexpected fallback'); },
+      async text => { notices.push(text); },
       async (label, key, anchor) => {
         assert.equal(key, 'session');
         replies.push([label, anchor]);
@@ -54,7 +55,10 @@ async function main() {
   await click(a, 'revoked', 'alice', 'default', { channels: { qqbot: { appId: '123', allowFrom: ['bob'] } } });
   assert.equal(replies.length, 0);
   bindCallbackAnchor(b.action.data, 'default', 'qqbot:c2c:alice', 'msg1', 'session');
+  assert.deepEqual(notices, []);
   await Promise.all([click(b, 'first'), click(a, 'second'), click(b, 'first'), click(b, 'retry')]);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0], /已选择「详版」/);
   assert.equal(replies.length, 1);
   assert.equal(replies[0][0], '详版');
   assert.equal(replies[0][1], 'msg1');
@@ -62,11 +66,20 @@ async function main() {
   bindCallbackAnchor(fresh.action.data, 'default', 'qqbot:c2c:alice', undefined, 'session');
   await click(fresh, 'fresh');
   assert.equal(replies[1][0], '简版');
-  const [expired] = await render(labels);
+  const [expired, sibling] = await render(labels);
+  const [old] = await render(labels);
   const now = Date.now;
   try {
     Date.now = () => now() + 300001;
-    await click(expired, 'expired');
+    await render(labels); // pruning must retain the short feedback window
+    await click(expired, 'wrong', 'bob');
+    assert.equal(notices.length, 1);
+    await Promise.all([click(expired, 'expired'), click(sibling, 'expired2')]);
+    assert.equal(notices.length, 2);
+    assert.match(notices[1], /过期/);
+    Date.now = () => now() + 600001;
+    await click(old, 'too-late');
+    assert.equal(notices.length, 2);
   } finally {
     Date.now = now;
   }
