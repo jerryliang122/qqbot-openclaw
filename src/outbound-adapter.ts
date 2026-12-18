@@ -26,7 +26,7 @@ import { reservePassiveReplyQuota } from './features/passive-reserve.js';
 import type { PluginLogger } from './utils/plugin-logger.js';
 import type { InlineKeyboard, ResolvedQQBotAccount } from './types.js';
 import type { SendMediaParams, SendMediaResult } from './outbound/media-send.js';
-import { throwSendFailure } from './outbound/send-failure.js';
+import { isKeyboardFormatError, throwSendFailure } from './outbound/send-failure.js';
 import { formatMediaFailureNotice, resolveMediaUrls } from './outbound/deliver-pipeline.js';
 import type { MediaKind, SendResult } from './outbound/outbound-service.js';
 import type { OpenClawConfig } from 'openclaw/plugin-sdk';
@@ -191,7 +191,7 @@ export function createQQBotOutboundAdapter(params: QQBotOutboundAdapterParams): 
 
       // Passive sends already retry rejected keyboards in the gateway.
       if (!canReply && result.error && result.failure === 'not_dispatched' &&
-          keyboard?.content.rows.some(row => row.buttons.some(b => b.action?.data?.startsWith('cb:')))) {
+          isKeyboardFormatError(result.qqBizCode) && keyboard?.content.rows.some(row => row.buttons.some(b => b.action?.data?.startsWith('cb:')))) {
         result = await sendTextFn({ to, text, accountId: resolvedAccountId, account, quotaReserved: false });
       }
 

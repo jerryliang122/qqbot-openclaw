@@ -77,7 +77,7 @@ export interface SendMediaResult {
   fallback?: boolean;
   /**
    * 失败分类（issue #194）。语义见 `src/outbound/send-failure.ts`：
-   * - `not_dispatched` —— 明确没发出去（本地预检拒绝 / 平台明确拒绝），可重试；
+   * - `not_dispatched` —— 明确没发出去（本地预检拒绝 / 平台明确拒绝），由 permanent 控制重试；
    * - `dispatched` —— 明确已发出/已受理（平台已创建或已受理），不可重试；
    * - `unknown` —— 结果不明（网络/超时），不可重试。
    */

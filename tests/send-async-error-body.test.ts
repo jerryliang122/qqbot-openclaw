@@ -126,7 +126,7 @@ for (const status of [202, 503]) {
 }
 
 for (const [status, expected] of [[202, 'dispatched'], [503, 'unknown'], [400, 'not_dispatched']] as const) {
-  await test('语音仅在明确拒绝时降级文件 HTTP ' + status, async () => {
+  await test('语音平台错误不重发文件 HTTP ' + status, async () => {
     const gw = makeGateway(null);
     let files = 0;
     gw.sendVoice = async () => { throw new ApiError('voice', status, '/messages', 304080); };
@@ -137,9 +137,9 @@ for (const [status, expected] of [[202, 'dispatched'], [503, 'unknown'], [400, '
       const result = await sendMedia({
         accountId, to: 'qqbot:c2c:u', source: 'data:audio/wav;base64,UklGRg==', mediaKind: 'voice',
       });
-      assert.equal(files, Number(expected === 'not_dispatched'));
-      if (expected === 'not_dispatched') assert.equal(result.messageId, 'file');
-      else assert.equal(result.failure, expected);
+      assert.equal(files, 0);
+      assert.equal(result.failure, expected);
+      if (expected === 'not_dispatched') assert.equal(result.permanent, true);
     } finally {
       unregisterGateway(accountId);
     }

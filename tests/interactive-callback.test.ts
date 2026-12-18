@@ -65,7 +65,7 @@ async function main() {
   const outbound = createQQBotChannelOutbound({
     sendText: async ({ keyboard }) => {
       attempts.push(Boolean(keyboard));
-      return keyboard ? { error: 'rejected', failure: 'not_dispatched' } : { messageId: 'text' };
+      return keyboard ? { error: 'rejected', failure: 'not_dispatched', qqBizCode: 40034029 } : { messageId: 'text' };
     },
   });
   await (outbound.sendPayload as Function)({

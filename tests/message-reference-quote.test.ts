@@ -561,22 +561,17 @@ function makeFailingMediaGateway(sendError: () => Error) {
   return { gw, recorded, logs, sendAttempts: () => sendAttempts };
 }
 
-await test('媒体 + 引用被平台确定性拒收（not_dispatched）⇒ 去掉引用重发一次（媒体本体不丢）', async () => {
+await test('媒体业务拒绝不去掉引用重发', async () => {
   clearQuotaCache();
   const { ApiError } = await import('@tencent-connect/qqbot-nodejs');
-  const { gw, recorded } = makeFailingMediaGateway(
-    // 304061「消息内容无效」= 平台在业务层拒绝、消息未创建 ⇒ 可安全重试
-    () => new ApiError('rejected', 400, '/v2/groups/G1/messages', 304061, '消息内容无效'),
-  );
-
-  const result = await gw.sendMedia({ scope: 'group', targetId: 'G1' }, 'https://example.com/a.png', {
+  const err = new ApiError('rejected', 400, '/v2/groups/G1/messages', 40034105);
+  const { gw, recorded } = makeFailingMediaGateway(() => err);
+  await assert.rejects(gw.sendMedia({ scope: 'group', targetId: 'G1' }, 'https://example.com/a.png', {
     msgId: 'ANCHOR-GW-5',
     messageReference: { message_id: 'ANCHOR-GW-5' },
-  });
-
-  assert.equal(recorded.filter((r) => r.kind === 'send').length, 1, '只尝试一次带引用的发送');
-  assert.ok(recorded.some((r) => r.kind === 'sendMedia'), '拒收后降级为不带引用的重发');
-  assert.equal(result.id, 'media-ok', '降级重发成功即视为送达');
+  }), (e: unknown) => e === err);
+  assert.equal(recorded.filter(r => r.kind === 'send').length, 1);
+  assert.ok(!recorded.some(r => r.kind === 'sendMedia'));
 });
 
 await test('媒体 + 引用被平台判定已发出（dispatched）⇒ 不重发 + 明确错误日志', async () => {

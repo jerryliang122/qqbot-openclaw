@@ -2,7 +2,7 @@
  * 出站失败语义回归测试（issue #194）
  *
  * 背景：发送失败此前被吞成返回值再抛成裸 `Error`，core 无法区分
- * - 「确定没发出去（可安全重试）」
+ * - 「确定没发出去（禁止重试）」
  * - 「发出去了但结果不明（不可重试）」
  *
  * durable 投递路径一开，这个区分直接决定 core 的 durable 队列会���会
@@ -55,7 +55,7 @@ async function main() {
     const err = new ApiError('invalid markdown', 400, '/v2/users/u/messages', 40034011);
     const verdict = classifySendFailure(err);
     assert.strictEqual(verdict.failure, 'not_dispatched');
-    assert.strictEqual(verdict.permanent, false, '平台业务拒绝不是「本地永久拒绝」——平台可能只是临时限流');
+    assert.strictEqual(verdict.permanent, true, '平台拒绝后禁止重放');
     assert.strictEqual(verdict.cause, err, '原始 cause 必须保留');
   });
 
@@ -115,7 +115,7 @@ async function main() {
     assert.strictEqual(verdict.failure, 'dispatched');
   });
 
-  await test('安全打击码（40034006 消息内容违规）⇒ 明确没发出去（可安全重试）', () => {
+  await test('安全打击码（40034006 消息内容违规）⇒ 明确没发出去（禁止重试）', () => {
     const verdict = classifySendFailure(new ApiError('content violation', 400, '/v2/users/u/messages', 40034006));
     assert.strictEqual(verdict.failure, 'not_dispatched', '消息被拦截、未创建 ⇒ 重试不会重复投递');
   });
@@ -177,14 +177,12 @@ async function main() {
     assert.ok((caught as PlatformMessageNotDispatchedError).cause instanceof Error, '原始 cause 必须保留');
   });
 
-  await test('确定没发出去（平台业务拒绝）⇒ PlatformMessageNotDispatchedError(retryable:true)', async () => {
+  await test('确定没发出去（平台业务拒绝）⇒ PlatformMessageNotDispatchedError(retryable:false)', async () => {
     const bizErr = new ApiError('invalid markdown', 400, '/v2/users/u/messages', 40034011);
     const outbound = createQQBotChannelOutbound({
       sendText: async () => ({
         error: bizErr.message,
-        failure: 'not_dispatched' as const,
-        permanent: false,
-        cause: bizErr,
+        ...classifySendFailure(bizErr),
       }),
     });
     let caught: unknown;
@@ -196,8 +194,8 @@ async function main() {
     assert.ok(caught instanceof PlatformMessageNotDispatchedError);
     assert.strictEqual(
       (caught as PlatformMessageNotDispatchedError).retryable,
-      true,
-      '平台业务拒绝 ≠ 本地永久拒绝 ⇒ 仍可重试',
+      false,
+      '平台拒绝后禁止重放',
     );
     assert.strictEqual((caught as PlatformMessageNotDispatchedError).cause, bizErr, 'cause 必须是原始 ApiError');
   });

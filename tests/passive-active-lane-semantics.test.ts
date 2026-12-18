@@ -182,7 +182,7 @@ for (const shape of FAILURE_SHAPES) {
   await test(`${shape.name} ⇒ classifySendFailure = ${shape.failure}`, () => {
     const classified = classifySendFailure(shape.make());
     assert.equal(classified.failure, shape.failure);
-    assert.equal(classified.permanent, false, '平台侧失败不是永久性本地拒绝');
+    assert.equal(classified.permanent, shape.failure === 'not_dispatched');
   });
 }
 
@@ -355,7 +355,7 @@ await test('被动车道撞死锚点 ⇒ 兜底重发计入每日主动预算（
 
 group('对照表：失败分类上抛形态（issue #194）');
 
-await test('被动车道：平台业务拒绝 ⇒ not_dispatched（可重试）', async () => {
+await test('被动车道：平台业务拒绝 ⇒ not_dispatched（禁止重试）', async () => {
   clearQuotaCache();
   const gw: any = {
     sendText: async () => {
@@ -371,7 +371,7 @@ await test('被动车道：平台业务拒绝 ⇒ not_dispatched（可重试）'
       account: { accountId: 'lane-svc3' } as any,
     });
     assert.equal(result.failure, 'not_dispatched');
-    assert.equal(result.permanent, false);
+    assert.equal(result.permanent, true);
   } finally {
     unregisterGateway('lane-svc3', gw);
   }
@@ -410,7 +410,7 @@ await test('两车道共同：账号未运行 ⇒ 本地预检永久拒绝（not
 
 group('对照表：框架侧错误类型');
 
-await test('not_dispatched ⇒ PlatformMessageNotDispatchedError（可重试）', async () => {
+await test('not_dispatched ⇒ PlatformMessageNotDispatchedError（禁止重试）', async () => {
   const classified = classifySendFailure(apiError(40054007, 400));
   assert.equal(classified.failure, 'not_dispatched');
   // 抛错形态在 throwSendFailure 里统一转换（此处只钉分类口径）

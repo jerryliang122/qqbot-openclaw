@@ -207,7 +207,7 @@ export interface SendResult {
   qqBizCode?: number;
   /**
    * 失败分类（issue #194）。语义见 `src/outbound/send-failure.ts`：
-   * - `not_dispatched` —— 明确没发出去，框架可安全重试；
+   * - `not_dispatched` —— 明确没发出去，是否重试由 permanent 决定；
    * - `dispatched` —— 明确已发出/已受理，框架不得重试（重试＝用户收到两条）；
    * - `unknown` —— 结果不明，框架不得重试（重试可能给用户发两份）。
    *
@@ -215,8 +215,7 @@ export interface SendResult {
    */
   failure?: SendFailureKind;
   /**
-   * 永久性本地预检拒绝（issue #194）⇒ 框架不重试。
-   * 只用于「本地就注定失败」的拒绝（账号未运行 / 被动配额耗尽）。
+   * 平台业务拒绝或本地预检失败时标记，禁止框架重投。
    */
   permanent?: boolean;
   /** 原始错误对象（保留 cause；不再被 `formatError` 吞掉） */
