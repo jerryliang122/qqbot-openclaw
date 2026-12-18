@@ -1,3 +1,4 @@
+import { normalizeMessagePresentation, renderPresentationForDelivery, stampAgentControls } from 'openclaw/plugin-sdk/interactive-runtime';
 import assert from 'node:assert/strict';
 import { registerPluginInteractiveHandler } from 'openclaw/plugin-sdk/plugin-runtime';
 import { decideOnce, dispatchCallback, registration } from '../src/features/interactive-callback.js';
@@ -38,7 +39,28 @@ async function main() {
   for (const value of ['approve:v2:x', 'qqbot:q:x', '/exec', 'other:status']) {
     assert.equal(render(undefined, cfg, value), undefined);
   }
-  const button = render();
+  // Mirror the message(action=send) control stamping and normalization before delivery.
+  async function fromMessageTool(value: string, to = 'qqbot:c2c:alice') {
+    const stamped = stampAgentControls({ presentation: { blocks: [
+      { type: 'buttons', buttons: [{ label: '检查连接', action: { type: 'callback', value } }] },
+    ] } });
+    const result = await renderPresentationForDelivery({
+      presentationCapabilities: qqbotChannelOutbound.presentationCapabilities,
+      renderPresentation: (payload, presentation) => (qqbotChannelOutbound.renderPresentation as Function)({
+        payload, presentation, ctx: { cfg, to, accountId: 'default' },
+      }),
+    }, { text: '检查连接', presentation: normalizeMessagePresentation(stamped.presentation) });
+    assert.equal(result.text, '检查连接');
+    return (result.channelData as any)?.qqbot?.keyboard.content.rows[0].buttons[0];
+  }
+  assert.equal(await fromMessageTool('qqbot:status', 'qqbot:group:alice'), undefined);
+  for (const value of ['::qqbot:status', 'qqbot:status:extra', '/exec', 'approve:v2:x', 'qqbot:q:x']) {
+    assert.equal(await fromMessageTool(value), undefined);
+  }
+  assert.ok(render(), 'direct, unstamped presentations still work');
+  const button = await fromMessageTool('qqbot:status');
+  assert.ok(button, 'stamped status action must reach the QQ keyboard');
+
   const attempts: boolean[] = [];
   const outbound = createQQBotChannelOutbound({
     sendText: async ({ keyboard }) => {
