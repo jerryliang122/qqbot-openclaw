@@ -23,7 +23,7 @@ import type { ResolvedQQBotAccount } from '../types.js';
 import { attachmentProcessor } from '../middleware/attachment.js';
 import { assembleBody } from '../dispatch/body-assembler.js';
 import { getPersistedRefIndexStore, isQuoteOfBotMessage } from '../features/ref-index-store.js';
-import { createPolicyInjector } from '../middleware/policy-injector.js';
+import { createAccessInjector, createPolicyInjector } from '../middleware/policy-injector.js';
 import { historyBuffer } from '../features/history-store.js';
 import { directoryFor, observeContacts } from '../features/directory-store.js';
 import { groupNameLookup } from '../features/group-name-cache.js';
@@ -36,6 +36,7 @@ import { shortId } from '../utils/redaction.js';
 export interface MiddlewareSetupOptions {
   /** 获取 runtime */
   getRuntime: () => any;
+  receivesAll?: (groupId: string) => Promise<boolean>;
 }
 
 /**
@@ -84,10 +85,13 @@ export function setupMiddlewares(bot: QQBot, account: ResolvedQQBotAccount, opts
   //     三个检查都打 INFO 日志留痕；详见 src/middleware/inbound-guard.ts
   bot.use(inboundGuard({ accountId: account.accountId }));
 
-  // 3. 动态策略注入 — 每条消息注入 ctx.state.policy
-  //    后续 dynamicAccessControl / mentionGate / historyBuffer 自动读取
-  //    同时裁决 room_event 入站策略（门控放行与否必须与 dispatch 分类同源）
-  bot.use(createPolicyInjector(account, { getRuntime: opts.getRuntime }));
+  // 3. 先做本地准入，再查询 QQ 接收范围。拒绝的消息不进入历史和模型。
+  bot.use(createAccessInjector(account));
+  bot.use(dynamicAccessControl({
+    accountId: account.accountId,
+    getRuntime: opts.getRuntime,
+  }));
+  bot.use(createPolicyInjector(account, opts));
 
   // 4. 群历史缓冲 — 放在门控之前，确保所有消息（含未 @bot）都计入上下文
   //    limit 从 ctx.state.policy.group.historyLimit 读取，key 带 accountId 前缀隔离多账号；
@@ -97,12 +101,6 @@ export function setupMiddlewares(bot: QQBot, account: ResolvedQQBotAccount, opts
   //    与 dispatch 的入站分类同源：只看群级配置会漏掉「per-agent / 全局配置
   //    开启 room_event」的群，导致该群同时有 transcript 与历史快照两份上下文。
   bot.use(historyBuffer(account.accountId));
-
-  // 5. 动态访问控制 — 从 ctx.state.policy 动态读取，支持 pairing
-  bot.use(dynamicAccessControl({
-    accountId: account.accountId,
-    getRuntime: opts.getRuntime,
-  }));
 
   // 在 @ 门控前预热，未触发回复的已准入群消息也可更新群名。
   const directory = directoryFor(account);

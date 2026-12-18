@@ -25,9 +25,27 @@ import { resolveGroupConfigFromAccount } from '../config.js';
 import { resolveGroupRoomEventPolicy, type RoomEventPolicy } from '../features/room-event.js';
 import { resolveQqbotAccessPolicy } from './access-policy.js';
 
+function accessFields(account: ResolvedQQBotAccount, scope: string): Record<string, unknown> {
+  const access = resolveQqbotAccessPolicy(account);
+  return {
+    scope, accountId: account.accountId,
+    c2cMode: access.dmMode, groupMode: access.groupMode,
+    allowFrom: access.dmAllowFrom, groupAllowFrom: access.groupAllowFrom,
+  };
+}
+
+// 准入前只读取本地名单，避免因被拒绝的消息向 QQ 查询群状态。
+export function createAccessInjector(account: ResolvedQQBotAccount): Middleware {
+  return async (ctx, next) => {
+    ctx.state.policy = accessFields(account, ctx.message.kind);
+    await next();
+  };
+}
+
 export interface PolicyInjectorOptions {
   /** 获取 runtime（用于读配置快照与解析 agent 路由） */
   getRuntime?: () => any;
+  receivesAll?: (groupId: string) => Promise<boolean>;
 }
 
 /**
@@ -63,27 +81,18 @@ export function createPolicyInjector(
     if (msg.senderName !== undefined) msg.senderName = cleanDisplayName(msg.senderName);
     const scope = msg.kind as 'c2c' | 'group' | 'dm' | 'channel';
 
-    // 准入策略结论统一来自 resolveQqbotAccessPolicy（issue #135 单一事实源）：
-    // security 适配器（src/channel.ts security.dm）读同一函数给 core 供数，
-    // 两侧各算各的必然漂移。字段口径（含 ?? 'allowlist' 兜底）见 access-policy.ts。
-    const accessPolicy = resolveQqbotAccessPolicy(account);
-
-    const policy: Record<string, unknown> = {
-      scope,
-      accountId: account.accountId,
-      // 访问控制：dmPolicy（c2c） / groupPolicy（group），默认 allowlist
-      c2cMode: accessPolicy.dmMode,
-      groupMode: accessPolicy.groupMode,
-      allowFrom: accessPolicy.dmAllowFrom,
-      groupAllowFrom: accessPolicy.groupAllowFrom,
-    };
+    const policy = (ctx.state.policy as Record<string, unknown> | undefined) ?? accessFields(account, scope);
 
     if (scope === 'group') {
       const groupOpenid = msg.groupOpenid ?? '';
       const groupCfg = resolveGroupConfigFromAccount(account, groupOpenid);
 
       // 入站策略裁决（群级 > per-agent > 全局 > 默认）+ message 工具守卫
-      const resolved = resolveGroupRoomEventPolicy(account, groupOpenid, opts.getRuntime);
+      let resolved = resolveGroupRoomEventPolicy(account, groupOpenid, opts.getRuntime);
+      if (groupCfg.autoScope && (resolved.policy.source === 'auto' || resolved.policy.source === 'default')
+        && await opts.receivesAll?.(groupOpenid)) {
+        resolved = resolveGroupRoomEventPolicy(account, groupOpenid, opts.getRuntime, true);
+      }
 
       // room_event 群：门控放行全部消息（mentionGate 以 requireMention=false
       // 通过并保留 wasMentioned 标记），未被 @/称呼/引用的消息在 dispatch 侧

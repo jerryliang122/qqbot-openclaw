@@ -57,7 +57,7 @@ export type UnmentionedInbound = 'user_request' | 'room_event';
 export type VisibleRepliesMode = 'automatic' | 'message_tool';
 
 /** 入站策略的来源（用于日志与排障） */
-export type UnmentionedInboundSource = 'group' | 'agent' | 'global' | 'default';
+export type UnmentionedInboundSource = 'group' | 'agent' | 'global' | 'default' | 'auto';
 
 export interface UnmentionedInboundResolution {
   /** 生效的入站策略 */
@@ -322,6 +322,7 @@ export function resolveGroupRoomEventPolicy(
   account: ResolvedQQBotAccount,
   groupOpenid: string,
   getRuntime?: () => any,
+  receivesAll = false,
 ): { policy: RoomEventPolicy; agentId?: string; mentionPatterns: string[] } {
   let cfg: any = {};
   let agentId: string | undefined;
@@ -343,7 +344,7 @@ export function resolveGroupRoomEventPolicy(
     // 配置/路由不可用时按"无框架配置"处理：只认群级配置，不阻断消息流
   }
 
-  const policy = resolveRoomEventPolicy({ cfg, account, groupOpenid, agentId });
+  const policy = resolveRoomEventPolicy({ cfg, account, groupOpenid, agentId, receivesAll });
   return { policy, agentId, mentionPatterns: resolveMentionPatterns(cfg, agentId) };
 }
 
@@ -360,14 +361,20 @@ export function resolveRoomEventPolicy(params: {
   account: ResolvedQQBotAccount;
   groupOpenid: string;
   agentId?: string;
+  receivesAll?: boolean;
 }): RoomEventPolicy {
   const groupCfg = resolveGroupConfigFromAccount(params.account, params.groupOpenid);
-  const resolution = resolveUnmentionedInboundMode({
+  const configured = resolveUnmentionedInboundMode({
     cfg: params.cfg,
     agentId: params.agentId,
     groupMode: groupCfg.unmentionedInboundExplicit,
   });
 
+  const auto = groupCfg.autoScope === 'explicit'
+    || (groupCfg.autoScope === 'default' && configured.source === 'default');
+  const resolution: UnmentionedInboundResolution = auto && params.receivesAll
+    ? { mode: 'room_event', source: 'auto' }
+    : groupCfg.autoScope === 'explicit' ? { mode: 'user_request', source: 'auto' } : configured;
   if (resolution.mode !== 'room_event') {
     return {
       ...resolution,

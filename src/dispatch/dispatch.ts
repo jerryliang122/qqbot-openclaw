@@ -94,7 +94,8 @@ function resolveDispatchRoomEventPolicy(params: {
     ?.roomEventPolicy;
   if (
     stored &&
-    stored.agentId === params.agentId &&
+    // 没有预解析到 agent 的已放行闲聊也必须保持为房间事件，不能变成普通请求。
+    (stored.agentId === params.agentId || (stored.source === 'auto' && stored.effectiveMode === 'room_event')) &&
     stored.groupOpenid === params.groupOpenid
   ) {
     return stored;

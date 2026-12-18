@@ -50,6 +50,7 @@ import { evictMsgId } from '../features/msgid-cache.js';
 import { reservePassiveReplyQuota } from '../features/passive-reserve.js';
 import { PlatformMessageNotDispatchedError } from 'openclaw/plugin-sdk/error-runtime';
 import { directoryFor } from '../features/directory-store.js';
+import { GroupReceiveScope } from '../features/group-receive-scope.js';
 import { forgetGroupName } from '../features/group-name-cache.js';
 import { classifySendFailure, isKeyboardFormatError, SsrfBlockedError } from '../outbound/send-failure.js';
 import { notifyOutboundMessageSent } from '../features/typing-refresh.js';
@@ -169,6 +170,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
 }
 
 export class QQBotGateway {
+  private readonly groupScope = new GroupReceiveScope(path => this.bot.api.get(path));
   readonly bot: QQBot;
   private readonly account: ResolvedQQBotAccount;
   private readonly runtime: PluginRuntime;
@@ -219,12 +221,14 @@ export class QQBotGateway {
     // 所有消息都直接走完中间件链，由 bot.on('message') 处理转发
     // 并发控制由 OpenClaw 框架的 session lane 机制处理
     setupMiddlewares(this.bot, account, {
+      receivesAll: id => this.groupScope.receivesAll(id),
       getRuntime: () => runtime,
     });
   }
 
   async start(callbacks?: GatewayCallbacks, signal?: AbortSignal): Promise<void> {
     const handleReady = () => {
+      this.groupScope.clear();
       this.log.info(`Gateway ready`);
       callbacks?.onReady?.();
     };
@@ -271,6 +275,10 @@ export class QQBotGateway {
     // （入群申请、好友变动、reaction、media_upload_finish、未来新增类型）
     // 都走这里 —— 此前被静默丢弃，是入站诊断的主要盲区
     this.bot.on('rawEvent', (evt: { eventType?: string; data?: unknown }) => {
+      if (evt.eventType === 'GROUP_BOT_RECV_SCOPE_CHANGE') {
+        this.groupScope.invalidate(evt.data);
+        return;
+      }
       let preview = '{}';
       try {
         preview = JSON.stringify(evt?.data ?? {});
@@ -767,7 +775,7 @@ export class QQBotGateway {
    */
   private isRoomEventGroup(groupOpenid: string): boolean {
     try {
-      const { policy } = resolveGroupRoomEventPolicy(this.account, groupOpenid, () => this.runtime);
+      const { policy } = resolveGroupRoomEventPolicy(this.account, groupOpenid, () => this.runtime, this.groupScope?.peek(groupOpenid));
       return policy.effectiveMode === 'room_event';
     } catch {
       // 裁决失败时按"非 room_event"处理：多记一份历史快照不会破坏功能，
