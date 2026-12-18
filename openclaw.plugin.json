@@ -5,6 +5,7 @@
   "channels": [
     "qqbot"
   ],
+  "contracts": { "tools": ["qqbot_group_admin"] },
   "capabilities": {
     "proactiveMessaging": true,
     "cronJobs": true

@@ -100,6 +100,8 @@ declare module "openclaw/plugin-sdk" {
     nativeChannelId?: string;
     /** 当前入站 turn 的发送者 ID（运行时提供，非工具参数） */
     requesterSenderId?: string;
+    assertInvocationCurrent?: () => void;
+    assertInputCommitAllowed?: () => void;
     [key: string]: unknown;
   }
 
