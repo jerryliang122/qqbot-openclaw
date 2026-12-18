@@ -73,15 +73,22 @@ export async function startAccountWithCredentialRecovery(ctx: StartAccountContex
   const gw = new QQBotGateway(account, runtime, log);
   registerGateway(account.accountId, gw);
 
+  ctx.setStatus({
+    ...ctx.getStatus(),
+    mode: account.config.transport === 'webhook' ? 'webhook' : 'websocket',
+    heartbeat: 'unknown',
+  });
   await gw.start(
     {
+      onActivity: (field) => ctx.setStatus({ ...ctx.getStatus(), [field]: Date.now() }),
       onReady: () => {
         ctx.setStatus({
           ...ctx.getStatus(),
           running: true,
           connected: true,
+          lastError: null,
           lastConnectedAt: Date.now(),
-            });
+        });
 
         // ── Features 初始化（gateway ready 后触发）──
         initFeatures(account, ctx, log).catch((e) => {
@@ -90,7 +97,7 @@ export async function startAccountWithCredentialRecovery(ctx: StartAccountContex
       },
       onError: (error) => {
         log?.error(`[qqbot:${account.accountId}] Gateway error: ${error.message}`);
-        ctx.setStatus({ ...ctx.getStatus(), lastError: error.message });
+        ctx.setStatus({ ...ctx.getStatus(), lastError: "QQ gateway error. Check gateway logs." });
       },
       // 断线即置未连接（`ready`/`resumed` 会再置 true）——复用现有 status 口径，
       // 不新增状态位。`willReconnect=false` 的终态失败由 start() 的 reject 路径

@@ -681,6 +681,7 @@ const REQUIRED_SHARED_KEYS: Array<[string, string]> = [
   ['src/adapter/webhook.ts', 'webhook.routeUnregisters'],
   // src/ 根
   ['src/bot-instance.ts', 'botInstance.openclawVersion'],
+  ['src/health-probe.ts', 'health.probes'],
   ['src/runtime.ts', 'runtime'],
   ['src/runtime.ts', 'runtime.flags'],
   // src/dispatch

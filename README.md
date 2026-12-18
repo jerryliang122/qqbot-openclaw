@@ -1187,3 +1187,20 @@ This is a forked version. For contributors to the official version, see [tencent
 [![Star History Chart](https://api.star-history.com/svg?repos=jerryliang122/qqbot-openclaw&type=date&legend=top-left)](https://www.star-history.com/#jerryliang122/qqbot-openclaw&type=date&legend=top-left)
 
 </div>
+
+## Troubleshooting a bot that does not reply
+
+Run these commands using the profile connected to your gateway. Match each entry in `channelAccounts.qqbot` by `accountId`.
+
+```sh
+openclaw channels status
+openclaw channels status --probe --json
+openclaw doctor
+openclaw security audit
+```
+
+Plain status reads a snapshot. With `--probe`, the plugin exchanges the configured credentials for a token and calls `GET /users/@me` without sending messages. Check `probe.authenticated`, `apiReachable`, `elapsedMs` and `identity`. For example, a successful token exchange can still leave identity `unverified` if the endpoint is unavailable. For 401 check the account and secret source, for 403 check API permissions, and for 429 wait before retrying. Check DNS, proxy and connectivity on timeout.
+
+If the probe succeeds but replies are missing, check for a disconnected WebSocket or a Webhook in `listener-ready` state. That state confirms local registration only. Verify the public callback URL separately. Compare `lastInboundAt` (message observed) and `lastOutboundAt` (send returned a message ID). API reachability does not prove delivery. Without heartbeat evidence, `heartbeat` stays `unknown`.
+
+Doctor and security audit flag open access, group tool permissions, legacy settings and conflicting secret sources. Group allowlists contain group IDs. An empty list allows access in the plugin. Review the findings before running `openclaw doctor --fix`. The plugin only removes exact duplicate allowlist entries. OpenClaw may apply additional repairs. For a dedicated test bot, use only the read-only commands above. After building, developers can run `node scripts/check-health-cli.mjs` with a temporary HOME and loopback mock services.

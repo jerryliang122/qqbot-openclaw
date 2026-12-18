@@ -57,6 +57,7 @@ import { notifyOutboundMessageSent } from '../features/typing-refresh.js';
 import { installWebhookDispatchTracking, makeTrackedListener } from '../features/webhook-dispatch-tracker.js';
 
 export interface GatewayCallbacks {
+  onActivity?: (field: "lastInboundAt" | "lastOutboundAt") => void;
   onReady?: () => void;
   onError?: (error: Error) => void;
   /**
@@ -207,6 +208,7 @@ export class QQBotGateway {
     }
   }
 
+  private onActivity?: GatewayCallbacks["onActivity"];
   readonly bot: QQBot;
   private readonly account: ResolvedQQBotAccount;
   private readonly runtime: PluginRuntime;
@@ -263,6 +265,7 @@ export class QQBotGateway {
   }
 
   async start(callbacks?: GatewayCallbacks, signal?: AbortSignal): Promise<void> {
+    this.onActivity = callbacks?.onActivity;
     const handleReady = () => {
       this.groupScope.clear();
       this.invalidateAdminChecks();
@@ -294,6 +297,7 @@ export class QQBotGateway {
     const gatewayLog = this.log.child('gateway');
 
     this.bot.on('message', async (ctx: MiddlewareContext, msg: QQBotInboundMessage) => {
+      this.onActivity?.("lastInboundAt");
       gatewayLog.debug(`message msgId=${msg.messageId}`);
       try {
         await handleMessage(ctx, msg, this.account, this.runtime, this.log);
@@ -843,6 +847,7 @@ export class QQBotGateway {
       msg: { id?: string },
       contentLen?: number,
     ): void => {
+      if (msg.id) this.onActivity?.("lastOutboundAt");
       this.log.info(
         `[tx] sent kind=${kind} scope=${target.scope ?? '?'} target=${target.targetId ?? '?'}`
         + ` msgId=${msg.id || '-'} passive=${target.msgId ? 'true' : 'false'}`

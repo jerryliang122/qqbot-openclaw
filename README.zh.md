@@ -946,3 +946,20 @@ channels.qqbot.groups.<id>.mode / unmentionedInbound    （群级，最高）
 [![Star History Chart](https://api.star-history.com/svg?repos=jerryliang122/qqbot-openclaw&type=date&legend=top-left)](https://www.star-history.com/#jerryliang122/qqbot-openclaw&type=date&legend=top-left)
 
 </div>
+
+## 机器人不回复时的排查步骤
+
+在连接到目标网关的同一配置环境里运行以下命令。多账号时，按 `channelAccounts.qqbot[].accountId` 查看各账号。
+
+```sh
+openclaw channels status
+openclaw channels status --probe --json
+openclaw doctor
+openclaw security audit
+```
+
+普通状态只读快照。加上 `--probe` 会用当前凭据换取令牌，再只读请求 `GET /users/@me`，不发测试消息。查看 `probe.authenticated`、`apiReachable`、`elapsedMs` 和 `identity`。例如，令牌有效但身份接口不可用时，身份仍为 `unverified`。遇到 401 核对账号和密钥来源，403 检查接口权限，429 等待限流解除，超时则检查代理、DNS 和网络。
+
+如果探测成功但仍无回复，检查 WebSocket 是否断开，或 Webhook 是否显示 `listener-ready`。后者只说明本地路由就绪，还需核对公网回调地址。比较 `lastInboundAt` 和 `lastOutboundAt`，前者表示插件收到消息，后者表示发送接口返回消息 ID。API 可达不保证用户收到消息。没有可靠心跳证据时 `heartbeat` 为 `unknown`。
+
+Doctor 和安全审计会提示白名单、群工具权限、旧配置和凭据冲突。群白名单填写群 ID，空名单在插件内会放行。检查建议后可运行 `openclaw doctor --fix`。本插件只移除完全重复的白名单项，宿主可能另做其他修复。用独立测试机器人验收时只运行上面的只读命令。开发环境可在构建后运行 `node scripts/check-health-cli.mjs`，使用临时 HOME 和本机模拟服务。

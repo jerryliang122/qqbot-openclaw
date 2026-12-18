@@ -27,6 +27,7 @@
     "!src/**/README.md"
   ],
   "openclaw": {
+    "setupEntry": "./dist/src/setup-entry.cjs",
     "id": "qqbot",
     "extensions": [
       "./preload.cjs"

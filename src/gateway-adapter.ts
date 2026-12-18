@@ -25,7 +25,12 @@ export const qqbotGatewayAdapter = {
     getStatus: () => Record<string, unknown>;
     setStatus: (status: any) => void;
   }) => {
-    return startAccountWithCredentialRecovery(ctx);
+    try {
+      return await startAccountWithCredentialRecovery(ctx);
+    } catch {
+      // Core copies the rejection message into its read-only runtime snapshot.
+      throw new Error("QQ gateway startup failed. Check credentials and gateway logs.");
+    }
   },
 
   stopAccount: async (ctx: { accountId: string; log?: any }) => {

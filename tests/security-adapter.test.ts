@@ -126,8 +126,8 @@ const readSrc = (rel: string) =>
 
 /** security 适配器定义块（测试「代码层面单源」的扫描范围） */
 const securityAdapterBlock = () => {
-  const src = readSrc('../src/channel.ts');
-  return src.slice(src.indexOf('const qqbotSecurityAdapter'), src.indexOf('const qqbotPlugin'));
+  const src = readSrc('../src/channel-config.ts');
+  return src.slice(src.indexOf('const qqbotSecurityAdapter'));
 };
 
 /** 递归收集对象里出现过的所有键名 */
