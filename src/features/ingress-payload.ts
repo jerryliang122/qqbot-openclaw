@@ -32,6 +32,7 @@ import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import type { AssembledBody } from '../dispatch/body-assembler.js';
 import type { ProcessedAttachments } from '../middleware/attachment.js';
 import { isBypassGroupItem } from './group-inbound-shared.js';
+import { groupAuthor, type MemberRole } from './room-moderation.js';
 import type { RoomEventPolicy } from './room-event.js';
 
 /** 载荷版本。**不认识的版本一律判为不可重试**（避免无限重投打转） */
@@ -51,6 +52,8 @@ export interface QQBotIngressPayload {
   senderId: string;
   /** 发送者昵称 */
   senderName?: string;
+  memberRole?: MemberRole;
+  senderIsBot?: boolean;
   /** 平台原始事件类型 */
   rawEventType: string;
   /** 清洗后的正文（对应 `ctx.message.content`） */
@@ -125,6 +128,7 @@ export function buildIngressPayload(params: {
     messageId: msg.messageId,
     senderId: msg.senderId,
     senderName: msg.senderName,
+    ...groupAuthor(msg),
     rawEventType: String(msgView.rawEventType ?? ''),
     content: String((ctx.message as { content?: unknown } | undefined)?.content ?? ''),
     rawContent: String(msgView.content ?? ''),
@@ -234,6 +238,8 @@ export function rebuildIngressMember(params: {
     messageId: payload.messageId,
     senderId: payload.senderId,
     senderName: payload.senderName,
+    senderIsBot: payload.senderIsBot,
+    raw: { author: { member_openid: payload.senderId, member_role: payload.memberRole, bot: payload.senderIsBot } },
     timestamp: payload.platformTimestamp,
     rawEventType: payload.rawEventType,
     mentions: payload.mentions,

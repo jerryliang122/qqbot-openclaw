@@ -6,6 +6,7 @@
  * 作用域内的所有异步代码（包括 AI agent 调用、tool execute）
  * 都能通过 getRequestContext() 安全地拿到当前请求的上下文。
  */
+import type { MemberRole } from './features/room-moderation.js';
 import { sharedState } from './utils/shared-state.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 
@@ -48,6 +49,9 @@ export interface GroupAdminTurn {
   senderId: string;
   sessionKey: string;
   signal?: AbortSignal;
+  roomEvent?: boolean;
+  role?: MemberRole;
+  sentAt?: number;
 }
 
 export async function withGroupAdminTurn<T>(turn: GroupAdminTurn | undefined, run: () => Promise<T>): Promise<T> {

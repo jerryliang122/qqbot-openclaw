@@ -5,6 +5,7 @@
  * 将 SDK 消息数据转换为 OpenClaw 框架标准的入站上下文。
  */
 import type { MiddlewareContext, QQBotInboundMessage } from '@tencent-connect/qqbot-nodejs';
+import { groupAuthor } from '../features/room-moderation.js';
 import { toInboundMediaFacts } from 'openclaw/plugin-sdk/channel-inbound';
 import type { ResolvedQQBotAccount } from '../types.js';
 import type { AssembledBody } from './body-assembler.js';
@@ -93,7 +94,9 @@ export function buildCtxPayload(params: CtxPayloadParams): any {
 
   // 群成员角色（平台 member_role：admin/owner）→ sender.roles，
   // 供框架群权限/工具策略分级使用；c2c / 未标注为空
-  const memberRole = (msg as { raw?: { author?: { member_role?: string } } }).raw?.author?.member_role;
+  const author = groupAuthor(msg);
+  const memberRole = groupId && !ctx.state.ingressParticipants && !author.senderIsBot
+    ? author.memberRole : undefined;
   const senderRoles = memberRole === 'admin' || memberRole === 'owner' ? [memberRole] : undefined;
 
   return adapters.buildInboundContext?.({

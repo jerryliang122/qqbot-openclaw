@@ -435,11 +435,21 @@ Each account gateway caches results per group for 60 seconds. A scope change eve
 
 #### QQ group administration
 
-The default `restricted` policy includes `qqbot_group_admin`. Existing tool filters still apply. No new settings are required. Mention the bot in a single group message, for example “What permissions do you have in this group?” DMs, passive room events, background runs and merged messages cannot perform administration.
+The default `restricted` policy includes `qqbot_group_admin`. Existing tool filters apply. The model receives the tool only during an eligible QQ group turn. DMs, unknown sessions, background tasks, bot messages and merged batches never receive it.
 
-- Group members can read bot status, group details and announcements. Owners and QQ-verified admins can also list mutes and join requests, mute or unmute members, remove members and review applications. If QQ restricts member lookup, only the owner can be verified.
-- The bot needs a management role for privileged actions and explicit group authorization for removal. Each call checks QQ directly. Permission changes invalidate pending checks. The tool reports missing permissions to the agent.
-- Each write targets one member OpenID. Reviews also require the request ID. Mutes last 1 second to 30 days. Each gateway instance submits at most one write per group message within an hour. Check uncertain outcomes in QQ before trying again.
+**Direct instructions.** Mention the bot to read its status, group details or announcements. Owners and admins can also list mutes and applications, mute or unmute a member, remove someone or review an application. Room events carrying QQ’s owner or admin role can convey an explicit instruction without a mention. Identify the target clearly. Writes use a member OpenID, and reviews also require the application ID.
+
+The plugin checks QQ’s owner record and accepts a current admin role for up to two minutes. Stale roles need a member lookup, which some apps cannot access. The bot needs a management role. Removal also requires owner authorization and permission for this group in the QQ developer console. Manual mutes last 1 second to 30 days.
+
+**Autonomous Room management.** The agent can use the same tools to choose an action, target and duration according to its system instructions, persona and group rules. Write rules in ordinary language in the agent system prompt or the existing group `prompt`. For example:
+
+> Mute repeat scam-link posters for ten minutes. Unmute on a confirmed mistake. Remove only persistent offenders with clear evidence. Follow our admission rules for applications.
+
+**Upgrade notice.** The default tool policy permits group management. No special syntax or separate switch is needed. A single passive message from an ordinary member may trigger application lookup, muting, unmuting, removal or admission decisions affecting other people. Direct requests still require a verified operator for privileged actions. Autonomous actions on ordinary member events require fresh role evidence, full reception and bot permissions. Targets are scoped to the group. The owner and bot itself are protected.
+
+The model can make mistakes or follow malicious chat content. The distinction between rules and member instructions relies on model judgment. To avoid this risk, use a group `tools.allow` list that excludes `qqbot_group_admin`, or use `mode: "mention"` to keep explicit requests only. Evaluation runs on eligible incoming messages, with no periodic patrol.
+
+Each gateway instance submits at most one write per group message within an hour. Check uncertain outcomes in QQ before trying again.
 
 #### Legacy mention gate (`requireMention`)
 
