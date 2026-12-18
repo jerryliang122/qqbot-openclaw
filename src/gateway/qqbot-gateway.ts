@@ -16,6 +16,7 @@ import {
   type StreamSession,
   type GatewayDisconnect,
 } from '@tencent-connect/qqbot-nodejs';
+import { PrivateDelivery } from './private-delivery.js';
 // `getNextMsgSeq` 是 SDK 的 **无状态伪随机** msg_seq 生成器
 // （`(Date.now()%1e8 ^ random) % 65536`，`_msgId` 形参未被使用）——不是
 // 「共享计数器」。取它只是为了与 SDK 内部媒体/文本路径用**同一份实现**，
@@ -296,7 +297,18 @@ export class QQBotGateway {
     await this.bot.stop();
   }
 
+  private dmDelivery?: PrivateDelivery;
+
+  private get privateDelivery() {
+    return this.dmDelivery ??= new PrivateDelivery();
+  }
+
   async sendText(target: ReplyTarget, text: string, opts?: SendOptions): Promise<MessageResponse> {
+    const send = () => this.sendTextNow(target, text, opts);
+    return target.scope === 'c2c' ? this.privateDelivery.send(target.targetId, send) : send();
+  }
+
+  private async sendTextNow(target: ReplyTarget, text: string, opts?: SendOptions): Promise<MessageResponse> {
     const { target: resolved, msgSeq, rollback } = this.resolveOutboundAnchor(target, opts);
     if (!resolved.msgId) recordProactiveSend(this.account.accountId);
     const keyboard = opts?.keyboard;
@@ -650,6 +662,16 @@ export class QQBotGateway {
     label: string,
     send: (dst: ReplyTarget) => Promise<{ message?: MessageResponse }>,
   ): Promise<MessageResponse> {
+    const deliver = () => this.sendMediaNow(target, opts, label, send);
+    return target.scope === 'c2c' ? this.privateDelivery.send(target.targetId, deliver) : deliver();
+  }
+
+  private async sendMediaNow(
+    target: ReplyTarget,
+    opts: SendOptions | undefined,
+    label: string,
+    send: (dst: ReplyTarget) => Promise<{ message?: MessageResponse }>,
+  ): Promise<MessageResponse> {
     const { target: resolvedTarget, rollback } = this.resolveOutboundAnchor(target, opts);
     if (!resolvedTarget.msgId) recordProactiveSend(this.account.accountId);
     // sendMedia 原有的超时标签不区分首发与重试。
@@ -689,8 +711,10 @@ export class QQBotGateway {
   }
 
   openStream(target: ReplyTarget, msgId: string): StreamSession {
-    return this.bot.openStream({
-      target: { ...target, msgId },
+    const open = () => this.bot.openStream({ target: { ...target, msgId } });
+    if (target.scope !== 'c2c') return open();
+    return this.privateDelivery.stream(target.targetId, open, () => {
+      this.log.warn('[stream] DONE failed before another message, old stream detached');
     });
   }
 

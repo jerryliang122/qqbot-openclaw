@@ -74,9 +74,11 @@ assert.ok(registerPluginInteractiveHandler('qqbot', registration).ok);
 registerGateway('default', gateway as never);
 try {
   const tap = await card();
-  await Promise.all([tap('one'), tap('one'), tap('retry')]);
-  assert.equal(acks, 3);
+  await Promise.all([tap('one'), tap('one')]);
   assert.deepEqual(sent, ['详情如下']);
+  await tap('retry');
+  assert.equal(acks, 3);
+  assert.match(sent.at(-1)!, /不会重复提交/);
   await (await card(''))('missing');
   assert.match(sent.at(-1)!, /原会话/);
   const old = await card();

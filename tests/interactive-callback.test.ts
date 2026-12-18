@@ -96,7 +96,8 @@ async function main() {
   } finally {
     Date.now = now;
   }
-  assert.equal(replies.length, 1);
+  assert.equal(replies.length, 2);
+  assert.match(replies.pop()!, /过期/);
   const { handleInteraction } = await import('../src/gateway/event-handlers.js');
   const fresh = render();
   const event = { type: 11, id: 'gate', user_openid: 'alice', scene: 'c2c', version: 1,
