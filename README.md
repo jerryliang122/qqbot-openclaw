@@ -433,6 +433,14 @@ For groups without an explicit policy, the plugin checks QQ's `bot_state.recv_ms
 
 Each account gateway caches results per group for 60 seconds. A scope change event or reconnect invalidates the cache. Failed, timed-out or unknown responses use mention mode for 30 seconds. The next eligible message refreshes expired entries. QQ settings stay unchanged.
 
+#### QQ group administration
+
+The default `restricted` policy includes `qqbot_group_admin`. Existing tool filters still apply. No new settings are required. Mention the bot in a single group message, for example “What permissions do you have in this group?” DMs, passive room events, background runs and merged messages cannot perform administration.
+
+- Group members can read bot status, group details and announcements. Owners and QQ-verified admins can also list mutes and join requests, mute or unmute members, remove members and review applications. If QQ restricts member lookup, only the owner can be verified.
+- The bot needs a management role for privileged actions and explicit group authorization for removal. Each call checks QQ directly. Permission changes invalidate pending checks. The tool reports missing permissions to the agent.
+- Each write targets one member OpenID. Reviews also require the request ID. Mutes last 1 second to 30 days. Each gateway instance submits at most one write per group message within an hour. Check uncertain outcomes in QQ before trying again.
+
 #### Legacy mention gate (`requireMention`)
 
 These options apply to groups using the legacy gate. Prefer `mode` for new configurations.

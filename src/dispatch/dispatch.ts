@@ -9,6 +9,7 @@
  * - 所有 runtime.channel.* 访问均通过 runtime-adapter 隔离
  * - log: 前缀由 PluginLogger + 框架自动注入，消息体不重复 accountId
  */
+import { withGroupAdminTurn } from '../request-context.js';
 import type { MiddlewareContext, QQBotInboundMessage } from '@tencent-connect/qqbot-nodejs';
 import type { PluginRuntime } from 'openclaw/plugin-sdk';
 import { bindIngressLifecycleToReplyOptions } from 'openclaw/plugin-sdk/channel-outbound';
@@ -759,7 +760,14 @@ export async function dispatchToOpenClaw(
     // （对齐 telegram 的 ctxPayload.InboundEventKind 约定）
     ctxPayload.InboundEventKind = inboundEventKind;
 
-    await adapters.inboundRun!({
+    // 合批可能含其他人的指令，不能把载体发送者的权限借给整批。
+    const adminTurn = isGroup && envelope.groupId && inboundEventKind === 'user_request'
+      && !stashedParticipants && !msg.senderIsBot && routeAccountId === account.accountId
+      ? { groupId: envelope.groupId, accountId: routeAccountId, appId: account.appId,
+          senderId: msg.senderId, messageId: msg.messageId, sessionKey: route.sessionKey,
+          signal: combinedAbortSignal }
+      : undefined;
+    await withGroupAdminTurn(adminTurn, () => adapters.inboundRun!({
       channel: 'qqbot',
       // 归一 accountId：inboundRun / resolveTurn 与 ctxPayload / evidence 同源
       // （评审：route 缺 accountId 时 core 会拿到 undefined 的账号归属）
@@ -846,7 +854,7 @@ export async function dispatchToOpenClaw(
           },
         }),
       },
-    });
+    }));
   } catch (err) {
     dispatchError = err;
     dlog?.error(`dispatch failed: ${err instanceof Error ? err.message : String(err)}`);
