@@ -269,7 +269,7 @@ async function main() {
     }
   });
 
-  await test('messageToolHints 说明 QQ 只落地 4 种 action（不含 callback）', () => {
+  await test('messageToolHints 说明 QQ 四种常规 action 和私聊连接检查', () => {
     const hints = qqbotAgentPromptAdapter.messageToolHints({ cfg: undefined, accountId: null });
     const joined = hints.join('\n');
 
@@ -290,8 +290,8 @@ async function main() {
     );
 
     assert.ok(
-      joined.includes('callback') && joined.includes('不可用'),
-      '指导里必须写明 callback 不可用——否则模型仍会生成点了没反应的按钮',
+      joined.includes('qqbot:status') && joined.includes('不可用'),
+      '指导里必须写明 callback 限制',
     );
   });
 
