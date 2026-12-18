@@ -54,9 +54,11 @@ import type {
 } from 'openclaw/plugin-sdk/interactive-runtime';
 import {
   adaptMessagePresentationForChannel,
+  stampAgentControlValue,
   renderMessagePresentationFallbackText,
 } from 'openclaw/plugin-sdk/interactive-runtime';
 
+import { statusAction } from '../features/interactive-callback.js';
 import type { InlineKeyboard, KeyboardButton } from '../types.js';
 import { KEYBOARD_PERMISSION_EVERYONE } from '../types.js';
 
@@ -355,7 +357,8 @@ function renderButton(
   }
 
   const value = action?.type === 'callback' ? action.value : !action ? button.value : undefined;
-  if (issue && value === 'qqbot:status') {
+  // Only accept the exact read-only action, with or without the SDK ownership mark.
+  if (issue && (value === statusAction || value === stampAgentControlValue(statusAction))) {
     const id = buildButtonId(index, 'cb');
     return { qq: {
       id,
