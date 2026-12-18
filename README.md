@@ -435,7 +435,7 @@ Each account gateway caches results per group for 60 seconds. A scope change eve
 
 #### QQ group administration
 
-The default `restricted` policy includes `qqbot_group_admin`. Existing tool filters apply. DMs, background tasks, bot messages and merged batches cannot perform management actions.
+The default `restricted` policy includes `qqbot_group_admin`. Existing tool filters apply. The model receives the tool only during an eligible QQ group turn. DMs, unknown sessions, background tasks, bot messages and merged batches never receive it.
 
 **Direct instructions.** Mention the bot to read its status, group details or announcements. Owners and admins can also list mutes and applications, mute or unmute a member, remove someone or review an application. Room events carrying QQ’s owner or admin role can convey an explicit instruction without a mention. Identify the target clearly. Writes use a member OpenID, and reviews also require the application ID.
 

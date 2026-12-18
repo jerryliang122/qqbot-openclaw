@@ -179,10 +179,9 @@ async function execute(ctx: PluginToolFactoryContext, input: unknown) {
 }
 
 export function groupAdminTool(ctx: PluginToolFactoryContext): AnyAgentTool | null {
-  if (ctx.backgroundRun || ctx.memoryFlush || (ctx.messageChannel && ctx.messageChannel !== 'qqbot')
-    || (ctx.deliveryContext?.channel && ctx.deliveryContext.channel !== 'qqbot')
-    || /^(?:qqbot:)?c2c:/i.test(ctx.deliveryContext?.to ?? '')) return null;
-  if (!ctx.messageChannel && !ctx.deliveryContext?.channel && !getRequestContext()?.adminTurn) return null;
+  // SDK 可在缺少投递地址时构建工具。只信任本轮入站派发，不能从渠道名或上次投递地址推断群聊。
+  const turn = getRequestContext()?.adminTurn;
+  if (!turn || !matches(ctx, turn) || !validId(turn.groupId) || !validId(turn.senderId)) return null;
   return {
     name: 'qqbot_group_admin',
     label: 'QQ 群管理',
@@ -197,6 +196,6 @@ export function groupAdminTool(ctx: PluginToolFactoryContext): AnyAgentTool | nu
         cursor: { type: 'string', description: '公告或入群申请的下一页游标' },
       },
     },
-    execute: (_id, input) => execute(ctx, input),
+    execute: (_id, input) => getRequestContext()?.adminTurn === turn ? execute(ctx, input) : expired(),
   };
 }

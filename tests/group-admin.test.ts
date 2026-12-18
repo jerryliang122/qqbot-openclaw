@@ -44,17 +44,39 @@ const gateway = Object.assign(Object.create(QQBotGateway.prototype), {
 });
 await gateway.start();
 registerGateway(turn.accountId, gateway);
-const tool = groupAdminTool({ messageChannel: 'qqbot' })!;
+const factory = () => groupAdminTool({ messageChannel: 'qqbot' });
+const inGroup = <T>(fn: () => Promise<T>) =>
+  runWithRequestContext({ ...turn, openId: 'A', target: 'qqbot:group:G' }, () =>
+    withGroupAdminTurn({ ...turn }, fn));
+const tool = await inGroup(async () => factory()!);
 const remove = { action: 'remove_member', memberId: 'B' };
 async function run(input: unknown, messageId = '1', senderId = 'A', target = 'qqbot:group:G') {
   return runWithRequestContext({ ...turn, messageId, openId: senderId, target }, () =>
     withGroupAdminTurn({ ...turn, messageId, senderId }, async () =>
-      (await tool.execute('call', input)).details as Record<string, unknown>));
+      (await factory()?.execute('call', input))?.details as Record<string, unknown>));
 }
 try {
+  assert.equal(factory(), null);
+  for (const to of [undefined, 'A', 'c2c:A', 'qqbot:c2c:A', 'qqbot:group:G']) {
+    const ctx = { messageChannel: 'qqbot', deliveryContext: { to } };
+    assert.equal(groupAdminTool(ctx), null);
+    assert.equal(runWithRequestContext({ target: 'qqbot:c2c:A' }, () => groupAdminTool(ctx)), null);
+  }
+  await inGroup(async () => {
+    assert.equal(factory()?.name, 'qqbot_group_admin');
+    for (const to of ['G', 'group:G', 'qqbot:group:G']) {
+      assert.ok(groupAdminTool({ deliveryContext: { channel: 'qqbot', to } }));
+    }
+    for (const ctx of [{ messageChannel: 'discord' }, { deliveryContext: { to: 'c2c:A' } },
+      { deliveryContext: { to: 'qqbot:group:H' } }, { sessionKey: 'other' },
+      { agentAccountId: 'other' }, { backgroundRun: {} }, { memoryFlush: {} }]) {
+      assert.equal(groupAdminTool(ctx), null);
+    }
+    assert.equal((await tool.execute('stale', remove)).details?.success, false);
+  });
   assert.equal(groupAdminTool({ messageChannel: 'discord' }), null);
   assert.equal((await tool.execute('call', remove)).details?.success, false);
-  assert.equal((await run(remove, '1', 'A', 'qqbot:group:H')).success, false);
+  assert.equal(await run(remove, '1', 'A', 'qqbot:group:H'), undefined);
   for (const action of ['info', 'status', 'announcements']) assert.equal((await run({ action })).success, true);
   for (const action of ['mute_list', 'join_requests']) assert.equal((await run({ action })).code, 'PERMISSION_DENIED');
   assert.equal((await run(remove)).code, 'PERMISSION_DENIED');
@@ -103,7 +125,7 @@ try {
   const room = (input: unknown, messageId: string, props: Record<string, unknown> = {}) =>
     runWithRequestContext({ ...turn, messageId, openId: 'A', target: 'qqbot:group:G' }, () =>
       withGroupAdminTurn({ ...turn, messageId, roomEvent: true, role: 'member', sentAt, ...props }, async () =>
-        (await tool.execute('call', input)).details as Record<string, unknown>));
+        (await factory()?.execute('call', input))?.details as Record<string, unknown>));
   const before = posts.length;
   const selfMute = { ...mute, memberId: 'A', duration: 7200 };
   assert.equal((await room(selfMute, '7', { roomEvent: false })).success, false);
