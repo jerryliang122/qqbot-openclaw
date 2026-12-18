@@ -1,3 +1,4 @@
+import { sharedState } from '../utils/shared-state.js';
 import { randomUUID } from 'node:crypto';
 import type { OpenClawConfig } from 'openclaw/plugin-sdk';
 import { resolveQQBotAccount, resolveQQBotInlineButtonsScope, isQQBotInlineButtonsEnabledForTarget } from '../config.js';
@@ -30,7 +31,20 @@ export const registration = {
 };
 
 // Only opaque, single-use handles cross the wire. Restart or eviction fails closed.
-const pending = new Map<string, { accountId: string; appId: string; peer: string; buttonId: string; anchor?: string; expires: number }>();
+// Rendering and gateway dispatch can run in separate plugin module instances.
+const { pending, resolving, resolved } = sharedState('interactiveCallbacks', () => ({
+  pending: new Map<string, {
+    accountId: string;
+    appId: string;
+    peer: string;
+    buttonId: string;
+    anchor?: string;
+    expires: number;
+  }>(),
+  resolving: new Set<string>(),
+  resolved: new Set<string>(),
+}));
+
 function allowed(cfg: OpenClawConfig, accountId: string, peer: string) {
   const account = resolveQQBotAccount(cfg, accountId);
   const scope = resolveQQBotInlineButtonsScope(cfg, accountId);
@@ -84,8 +98,6 @@ export async function dispatchCallback(cfg: OpenClawConfig, accountId: string, p
 
 // A decision belongs to the approval request, not to an individual button.
 // The gateway remains authoritative across restarts and multiple processes.
-const resolving = new Set<string>();
-const resolved = new Set<string>();
 export async function decideOnce(kind: string, id: string, decide: () => Promise<void>) {
   const key = JSON.stringify([kind, id]);
   if (resolving.has(key) || resolved.has(key)) return false;
