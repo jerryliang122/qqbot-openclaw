@@ -12,6 +12,8 @@ let authorized = false;
 let invalidate = false;
 let error: unknown;
 let muted = false;
+let scope = 'all';
+let mutedMember = 'B';
 const api = {
   async get(path: string) {
     assert.ok(path.startsWith('/v2/groups/G/'));
@@ -20,9 +22,9 @@ const api = {
       case '/members/A': return { member_openid: 'A', member_role: role, bot: false };
       case '/bot_state':
         if (invalidate) events.get('rawEvent')!({ eventType: 'GROUP_BOT_PERMISSION_CHANGE', data: { group_openid: 'G' } });
-        return { member_role: 'admin', member_openid: 'bot',
+        return { recv_msg_setting: scope, member_role: 'admin', member_openid: 'bot',
           admin_permissions: [{ permission: 'remove_member', group_authorized: authorized }] };
-      case '/restrict_chat_setting': return { members: muted ? [{ member_openid: 'B' }] : [] };
+      case '/restrict_chat_setting': return { members: muted ? [{ member_openid: mutedMember }] : [] };
       case '/join_request_list': return { list: [{ member_openid: 'B', join_request_id: 'id' }] };
       case '/announces': return { announces: [] };
       default: throw Error(path);
@@ -35,7 +37,7 @@ const api = {
   },
 };
 const gateway = Object.assign(Object.create(QQBotGateway.prototype), {
-  adminChecks: new Map(), adminWrites: new Map(),
+  roleCutoff: 0, groupRoleCutoffs: new Map(), adminChecks: new Map(), adminWrites: new Map(),
   account: { ...turn, enabled: true, config: {} },
   log: { info() {}, child() { return this; } },
   bot: { api, on: (name: string, listener: () => void) => events.set(name, listener), start: async () => {} },
@@ -84,10 +86,51 @@ try {
       { op: action === 'approve_join' ? 'approve' : 'decline', join_request_id: 'id' }]);
   }
   error = { bizCode: 40103011 };
-  assert.equal((await run(remove, '5')).code, 'PERMISSION_DENIED');
+  assert.match(String((await run(remove, '5')).message), /白名单/);
+  for (const [bizCode, hint] of [[11253, /应用/], [40012010, /应用/], [11703, /管理员/], [40011030, /管理员/]] as const) {
+    error = { bizCode };
+    assert.match(String((await run(remove, String(bizCode))).message), hint);
+  }
   error = Error('timeout');
   assert.equal((await run(remove, '6')).code, 'OUTCOME_UNKNOWN');
   assert.equal((await run(remove, '6')).code, 'ALREADY_SUBMITTED');
+  error = undefined;
+  muted = false;
+  role = 'member';
+  const sentAt = Date.now() - 100;
+  gateway.groupRoleCutoffs.clear();
+  events.get('rawEvent')!({ eventType: 'GROUP_MEMBER_ROLE_CHANGE', data: { group_openid: 'OTHER' } });
+  const room = (input: unknown, messageId: string, props: Record<string, unknown> = {}) =>
+    runWithRequestContext({ ...turn, messageId, openId: 'A', target: 'qqbot:group:G' }, () =>
+      withGroupAdminTurn({ ...turn, messageId, roomEvent: true, role: 'member', sentAt, ...props }, async () =>
+        (await tool.execute('call', input)).details as Record<string, unknown>));
+  const auto = { action: 'auto_mute' };
+  const rule = { autoMuteSeconds: 600 };
+  const before = posts.length;
+  assert.equal((await room(auto, '7')).success, false);
+  assert.equal((await room(auto, '7', { ...rule, roomEvent: false })).success, false);
+  assert.equal((await room(auto, '7', { ...rule, role: 'admin' })).success, false);
+  assert.equal((await room(auto, '7', { ...rule, sentAt: Date.now() - 130000 })).success, false);
+  assert.equal((await room(remove, '7', rule)).success, false);
+  assert.equal((await room({ ...auto, duration: 777 }, '7', rule)).success, false);
+  assert.equal((await room({ ...auto, memberId: 'B' }, '7', rule)).success, false);
+  scope = 'mention_and_context';
+  assert.equal((await room(auto, '7', rule)).success, false);
+  scope = 'all';
+  mutedMember = 'A';
+  muted = true;
+  assert.deepEqual((await room(auto, '7', rule)).data, { action: 'auto_mute', changed: false });
+  muted = false;
+  assert.equal(posts.length, before);
+  assert.equal((await room(auto, '7', rule)).success, true);
+  const [, body] = posts.at(-1) as [string, { members: { member_openid: string; mute_expire_at: string }[] }];
+  assert.equal(body.members[0].member_openid, 'A');
+  assert.ok(Math.abs(Date.parse(body.members[0].mute_expire_at) - Date.now() - 600000) < 2000);
+  assert.equal((await room(auto, '7', rule)).code, 'ALREADY_SUBMITTED');
+  assert.equal((await room(remove, '8', { role: 'admin' })).success, true);
+  events.get('rawEvent')!({ eventType: 'GROUP_MEMBER_ROLE_CHANGE', data: { group_openid: 'G' } });
+  assert.equal((await room(remove, '9', { role: 'admin', sentAt: Date.now() - 50 })).success, false);
+  assert.equal(posts.length, before + 2);
 } finally {
   unregisterGateway(turn.accountId, gateway);
 }

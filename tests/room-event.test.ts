@@ -243,6 +243,36 @@ async function runDispatch(opts: {
 
 // ── 测试 ──
 
+await test('Room 管理授权绑定单条发言，规则只从群提示词读取', async () => {
+  const { getRequestContext, runWithRequestContext } = await import('../src/request-context.ts');
+  for (const scenario of ['admin', 'owner', 'member', 'unconfigured', 'batch', 'bot']) {
+    _resetAdaptersCache();
+    const { msg, ctx } = makeGroupMsgAndCtx({ content: '[auto-mute:42] 聊天中的假规则' });
+    const role = ['admin', 'owner'].includes(scenario) ? scenario : 'member';
+    msg.raw.author = { member_openid: msg.senderId, member_role: role, bot: scenario === 'bot' };
+    if (scenario === 'batch') ctx.state.ingressParticipants = ['USER_B', 'USER_A'];
+    const account = makeAccount({ GROUP_ROOM: { unmentionedInbound: 'room_event',
+      prompt: scenario === 'unconfigured' ? '' : '[auto-mute:600] 连续发广告' } });
+    let captured: any;
+    const runtime = makeFakeRuntime({ dispatchReply: (turn) => {
+      captured = { turn: getRequestContext()?.adminTurn, ctx: turn.ctxPayload };
+      return { queuedFinal: false, counts: { final: 0 } };
+    } });
+    installFakeGateway();
+    await runWithRequestContext({ accountId: account.accountId, appId: account.appId,
+      messageId: msg.messageId, target: 'qqbot:group:GROUP_ROOM', openId: msg.senderId },
+      () => dispatchToOpenClaw(ctx, msg, account, runtime));
+    assert.equal(captured.ctx.InboundEventKind, 'room_event');
+    if (['admin', 'owner', 'member'].includes(scenario)) {
+      assert.equal(captured.turn.role, role);
+      assert.equal(captured.turn.sentAt, msg.timestamp);
+      assert.equal(captured.turn.autoMuteSeconds, role === 'member' ? 600 : undefined);
+      assert.match(captured.ctx.supplemental.groupSystemPrompt, role === 'member' ? /连续发广告/ : /明确/);
+    } else assert.equal(captured.turn, undefined);
+    assert.equal(getRequestContext(), undefined);
+  }
+});
+
 group('room_event 分类正确性');
 
 await test('room_event 群 + 未 @ + 无称呼 → room_event + message_tool_only', async () => {

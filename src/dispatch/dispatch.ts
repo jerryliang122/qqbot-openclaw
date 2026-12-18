@@ -9,6 +9,7 @@
  * - 所有 runtime.channel.* 访问均通过 runtime-adapter 隔离
  * - log: 前缀由 PluginLogger + 框架自动注入，消息体不重复 accountId
  */
+import { autoMuteRule, groupAuthor, roleTimestamp, roomInstruction } from '../features/room-moderation.js';
 import { withGroupAdminTurn } from '../request-context.js';
 import type { MiddlewareContext, QQBotInboundMessage } from '@tencent-connect/qqbot-nodejs';
 import type { PluginRuntime } from 'openclaw/plugin-sdk';
@@ -743,12 +744,25 @@ export async function dispatchToOpenClaw(
     // channelIngress evidence 结果在此取用（入口只启动 promise，见上不变量）。
     // ctxPayload 也在 try 内构建。
     const channelIngress = await evidencePromise;
+    // 合批不继承载体的角色。自主操作仅限带明确规则的普通成员单条房间事件。
+    const { memberRole: role, senderIsBot } = groupAuthor(msg);
+    const roomEvent = inboundEventKind === 'room_event';
+    const rule = roomEvent && role === 'member' ? autoMuteRule(groupCfg?.prompt ?? '') : undefined;
+    const adminTurn = isGroup && envelope.groupId && !stashedParticipants && !senderIsBot
+      && routeAccountId === account.accountId && msg.senderId === envelope.senderId && msg.messageId === envelope.messageId
+      && (!roomEvent || role === 'admin' || role === 'owner' || rule)
+      ? { groupId: envelope.groupId, accountId: routeAccountId, appId: account.appId,
+          senderId: msg.senderId, messageId: msg.messageId, sessionKey: route.sessionKey,
+          signal: combinedAbortSignal, roomEvent, role, sentAt: roleTimestamp(msg.timestamp),
+          autoMuteSeconds: rule?.seconds }
+      : undefined;
+    const instruction = adminTurn && roomEvent ? roomInstruction(role, rule) : undefined;
     const ctxPayload = buildCtxPayload({
       groupName: groupCfg && envelope.groupId
         ? groupCfg.name.trim() || cachedGroupName(account, envelope.groupId)
         : undefined,
       assembled,
-      envelope,
+      envelope: instruction ? { ...envelope, systemPrompt: [envelope.systemPrompt, instruction].filter(Boolean).join('\n') } : envelope,
       route: { ...route, accountId: routeAccountId },
       msg,
       ctx,
@@ -760,13 +774,6 @@ export async function dispatchToOpenClaw(
     // （对齐 telegram 的 ctxPayload.InboundEventKind 约定）
     ctxPayload.InboundEventKind = inboundEventKind;
 
-    // 合批可能含其他人的指令，不能把载体发送者的权限借给整批。
-    const adminTurn = isGroup && envelope.groupId && inboundEventKind === 'user_request'
-      && !stashedParticipants && !msg.senderIsBot && routeAccountId === account.accountId
-      ? { groupId: envelope.groupId, accountId: routeAccountId, appId: account.appId,
-          senderId: msg.senderId, messageId: msg.messageId, sessionKey: route.sessionKey,
-          signal: combinedAbortSignal }
-      : undefined;
     await withGroupAdminTurn(adminTurn, () => adapters.inboundRun!({
       channel: 'qqbot',
       // 归一 accountId：inboundRun / resolveTurn 与 ctxPayload / evidence 同源

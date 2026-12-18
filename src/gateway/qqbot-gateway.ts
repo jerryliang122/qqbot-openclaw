@@ -176,6 +176,10 @@ export class QQBotGateway {
   private readonly adminChecks = new Map<string, Set<AbortController>>();
   private readonly adminWrites = new Map<string, number>();
 
+  // 连接中断和角色变更后，排队中的旧发言不能再作为管理员凭据。
+  private roleCutoff = Date.now();
+  private readonly groupRoleCutoffs = new Map<string, number>();
+
   beginGroupAdminCheck(appId: string, groupId: string) {
     if (this.account.appId !== appId || !this.account.enabled || directoryFor(this.account).isUnavailable('group', groupId)) return;
     const checks = this.adminChecks.get(groupId) ?? new Set<AbortController>();
@@ -184,6 +188,11 @@ export class QQBotGateway {
     this.adminChecks.set(groupId, checks);
     return {
       signal: guard.signal,
+      freshRole: (sentAt?: number) => {
+        const now = Date.now();
+        const cutoff = this.groupRoleCutoffs.get(groupId) ?? this.roleCutoff;
+        return typeof sentAt === 'number' && sentAt > cutoff && sentAt <= now + 5000 && now - sentAt < 120_000;
+      },
       close: () => {
         checks.delete(guard);
         if (!checks.size) this.adminChecks.delete(groupId);
@@ -203,6 +212,18 @@ export class QQBotGateway {
   }
 
   private invalidateAdminChecks(id?: string) {
+    const now = Date.now();
+    if (id && this.groupRoleCutoffs) {
+      for (const [key, cutoff] of this.groupRoleCutoffs) {
+        if (cutoff >= now - 120_000) break;
+        this.groupRoleCutoffs.delete(key);
+      }
+      this.groupRoleCutoffs.delete(id);
+      this.groupRoleCutoffs.set(id, now);
+    } else {
+      this.roleCutoff = now;
+      this.groupRoleCutoffs?.clear();
+    }
     for (const [group, checks] of this.adminChecks ?? []) {
       if (!id || group === id) for (const check of checks) check.abort();
     }

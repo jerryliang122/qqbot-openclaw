@@ -435,11 +435,21 @@ Each account gateway caches results per group for 60 seconds. A scope change eve
 
 #### QQ group administration
 
-The default `restricted` policy includes `qqbot_group_admin`. Existing tool filters still apply. No new settings are required. Mention the bot in a single group message, for example “What permissions do you have in this group?” DMs, passive room events, background runs and merged messages cannot perform administration.
+The default `restricted` policy includes `qqbot_group_admin`. Existing tool filters apply. DMs, background tasks, bot messages and merged batches cannot perform management actions.
 
-- Group members can read bot status, group details and announcements. Owners and QQ-verified admins can also list mutes and join requests, mute or unmute members, remove members and review applications. If QQ restricts member lookup, only the owner can be verified.
-- The bot needs a management role for privileged actions and explicit group authorization for removal. Each call checks QQ directly. Permission changes invalidate pending checks. The tool reports missing permissions to the agent.
-- Each write targets one member OpenID. Reviews also require the request ID. Mutes last 1 second to 30 days. Each gateway instance submits at most one write per group message within an hour. Check uncertain outcomes in QQ before trying again.
+**Direct instructions.** Mention the bot to read its status, group details or announcements. Owners and admins can also list mutes and applications, mute or unmute a member, remove someone or review an application. Room events carrying QQ’s owner or admin role can convey an explicit instruction without a mention. Identify the target clearly. Writes use a member OpenID, and reviews also require the application ID.
+
+The plugin checks QQ’s owner record and accepts a current admin role for up to two minutes. Stale roles need a member lookup, which some apps cannot access. The bot needs a management role. Removal also requires owner authorization and permission for this group in the QQ developer console. Manual mutes last 1 second to 30 days.
+
+**Autonomous muting (off by default).** Add one standalone line to the existing `groups.<group OpenID>.prompt`, for example
+
+```text
+[auto-mute:600] The current post repeats the same promotional link as the sender’s previous two posts.
+```
+
+Use one rule with a duration of 1–3600 seconds. Remove it to disable. Prefer a specific group, since wildcard prompts can apply to multiple groups. Only a single ordinary member’s passive `room_event` in a full-reception group qualifies. The model judges violations and can make mistakes. The tool binds the target to that sender, fixes the duration and skips existing mutes. Chat messages cannot change the rule. Autonomous actions exclude removal and application review.
+
+Each gateway instance submits at most one write per group message within an hour. Check uncertain outcomes in QQ before trying again.
 
 #### Legacy mention gate (`requireMention`)
 
