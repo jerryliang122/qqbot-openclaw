@@ -1,160 +1,320 @@
+/**
+ * qqbot_group_admin 回归测试
+ *
+ * 覆盖（对齐 v9.2.1 的授权口径调整）：
+ * 1. 工厂可用性：只按「本轮投递路由是不是 QQ 群」判定，不再依赖 ALS 请求上下文。
+ * 2. **核心回归**：不建立任何 AsyncLocalStorage 作用域也能拿到工具并成功执行
+ *    （框架排队后的 turn 不在入站 dispatch 的异步作用域里）。
+ * 3. 每个 action 的接口路径与请求体形状。
+ * 4. 参数校验。
+ * 5. QQ 错误映射。
+ * 6. 写操作**不再**因目标是群主 / 机器人 / 发言人自己被拒。
+ * 7. assertInvocationCurrent 抛错 ⇒ 不发出写请求。
+ * 8. 多账号不命中 ⇒ OFFLINE；单账号回退可用。
+ * 9. 提示词守卫：description 必须带关键约束句。
+ *
+ * 运行方式: npx tsx tests/group-admin.test.ts
+ */
 import assert from 'node:assert/strict';
 import { QQBotGateway } from '../src/gateway/qqbot-gateway.js';
 import { groupAdminTool } from '../src/features/group-admin.js';
 import { registerGateway, unregisterGateway } from '../src/outbound/outbound-service.js';
-import { runWithRequestContext, withGroupAdminTurn } from '../src/request-context.js';
 
-const turn = { groupId: 'G', senderId: 'A', accountId: 'test', appId: '123', sessionKey: 'session', messageId: '1' };
-const events = new Map<string, (e: unknown) => void>();
-const posts: unknown[] = [];
-let role = 'member';
-let authorized = false;
-let invalidate = false;
-let error: unknown;
-let muted = false;
-let scope = 'all';
-let mutedMember = 'B';
+const ACCOUNT = 'test';
+const OTHER_ACCOUNT = 'other';
+const GROUP = 'G';
+
+const posts: Array<[string, unknown]> = [];
+const gets: Array<[string, unknown]> = [];
+let muted: string[] = [];
+let authorized = true;
+let postError: unknown;
+
 const api = {
-  async get(path: string) {
-    assert.ok(path.startsWith('/v2/groups/G/'));
-    switch (path.slice('/v2/groups/G'.length)) {
-      case '/info': return { group_openid: 'G', owner_openid: 'owner' };
-      case '/members/A': return { member_openid: 'A', member_role: role, bot: false };
-      case '/bot_state':
-        if (invalidate) events.get('rawEvent')!({ eventType: 'GROUP_BOT_PERMISSION_CHANGE', data: { group_openid: 'G' } });
-        return { recv_msg_setting: scope, member_role: 'admin', member_openid: 'bot',
-          admin_permissions: [{ permission: 'remove_member', group_authorized: authorized }] };
-      case '/restrict_chat_setting': return { members: muted ? [{ member_openid: mutedMember }] : [] };
-      case '/join_request_list': return { list: [{ member_openid: 'B', join_request_id: 'id' }] };
-      case '/announces': return { announces: [] };
-      default: throw Error(path);
+  async get(path: string, params?: unknown) {
+    gets.push([path, params]);
+    switch (path) {
+      case '/v2/groups/G/info':
+        return { group_openid: GROUP, owner_openid: 'OWNER', group_name: '群名' };
+      case '/v2/groups/G/bot_state':
+        return {
+          member_role: 'admin',
+          member_openid: 'BOT',
+          recv_msg_setting: 'all',
+          allow_proactive_msg: true,
+          admin_permissions: [{ permission: 'remove_member', group_authorized: authorized }],
+        };
+      case '/v2/groups/G/restrict_chat_setting':
+        return { members: muted.map(member_openid => ({ member_openid })) };
+      case '/v2/groups/G/join_request_list':
+        return { list: [{ member_openid: 'B', join_request_id: 'id', username: '申请者' }], next_cursor: 'c2' };
+      case '/v2/groups/G/announces':
+        return { announces: [{ content: '公告内容', publish_time: '2026-01-01' }], next_cursor: 'c1' };
+      default:
+        throw new Error(`unexpected GET ${path}`);
     }
   },
   async post(path: string, body: unknown) {
     posts.push([path, body]);
-    if (error) throw error;
+    if (postError) throw postError;
     return { remove_members_result: 'success' };
   },
 };
-const gateway = Object.assign(Object.create(QQBotGateway.prototype), {
-  roleCutoff: 0, groupRoleCutoffs: new Map(), adminChecks: new Map(), adminWrites: new Map(),
-  account: { ...turn, enabled: true, config: {} },
-  log: { info() {}, child() { return this; } },
-  bot: { api, on: (name: string, listener: () => void) => events.set(name, listener), start: async () => {} },
+
+function makeGateway() {
+  return Object.assign(Object.create(QQBotGateway.prototype), {
+    account: { accountId: ACCOUNT, appId: '123', enabled: true, config: {} },
+    log: { info() {}, child() { return this; } },
+    bot: { api },
+  }) as never;
+}
+
+const gateway = makeGateway();
+registerGateway(ACCOUNT, gateway);
+
+const groupCtx = () => ({
+  messageChannel: 'qqbot',
+  agentAccountId: ACCOUNT,
+  deliveryContext: { channel: 'qqbot', to: 'qqbot:group:' + GROUP, accountId: ACCOUNT },
 });
-await gateway.start();
-registerGateway(turn.accountId, gateway);
-const factory = () => groupAdminTool({ messageChannel: 'qqbot' });
-const inGroup = <T>(fn: () => Promise<T>) =>
-  runWithRequestContext({ ...turn, openId: 'A', target: 'qqbot:group:G' }, () =>
-    withGroupAdminTurn({ ...turn }, fn));
-const tool = await inGroup(async () => factory()!);
-const remove = { action: 'remove_member', memberId: 'B' };
-async function run(input: unknown, messageId = '1', senderId = 'A', target = 'qqbot:group:G') {
-  return runWithRequestContext({ ...turn, messageId, openId: senderId, target }, () =>
-    withGroupAdminTurn({ ...turn, messageId, senderId }, async () =>
-      (await factory()?.execute('call', input))?.details as Record<string, unknown>));
+
+async function run(input: unknown, ctx: unknown = groupCtx()) {
+  const tool = groupAdminTool(ctx as never);
+  assert.ok(tool, '工具应当可用');
+  return (await tool.execute('call', input)).details as Record<string, unknown>;
 }
-try {
-  assert.equal(factory(), null);
-  for (const to of [undefined, 'A', 'c2c:A', 'qqbot:c2c:A', 'qqbot:group:G']) {
-    const ctx = { messageChannel: 'qqbot', deliveryContext: { to } };
-    assert.equal(groupAdminTool(ctx), null);
-    assert.equal(runWithRequestContext({ target: 'qqbot:c2c:A' }, () => groupAdminTool(ctx)), null);
+
+let passed = 0;
+let failed = 0;
+const failedTests: string[] = [];
+
+async function test(name: string, fn: () => Promise<void> | void) {
+  try {
+    await fn();
+    console.log(`  ✓ ${name}`);
+    passed++;
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    console.error(`  ✗ ${name}\n    ${msg}`);
+    failed++;
+    failedTests.push(name);
   }
-  await inGroup(async () => {
-    assert.equal(factory()?.name, 'qqbot_group_admin');
-    for (const to of ['G', 'group:G', 'qqbot:group:G']) {
-      assert.ok(groupAdminTool({ deliveryContext: { channel: 'qqbot', to } }));
-    }
-    for (const ctx of [{ messageChannel: 'discord' }, { deliveryContext: { to: 'c2c:A' } },
-      { deliveryContext: { to: 'qqbot:group:H' } }, { sessionKey: 'other' },
-      { agentAccountId: 'other' }, { backgroundRun: {} }, { memoryFlush: {} }]) {
-      assert.equal(groupAdminTool(ctx), null);
-    }
-    assert.equal((await tool.execute('stale', remove)).details?.success, false);
-  });
-  assert.equal(groupAdminTool({ messageChannel: 'discord' }), null);
-  assert.equal((await tool.execute('call', remove)).details?.success, false);
-  assert.equal(await run(remove, '1', 'A', 'qqbot:group:H'), undefined);
-  for (const action of ['info', 'status', 'announcements']) assert.equal((await run({ action })).success, true);
-  for (const action of ['mute_list', 'join_requests']) assert.equal((await run({ action })).code, 'PERMISSION_DENIED');
-  assert.equal((await run(remove)).code, 'PERMISSION_DENIED');
-  role = 'admin';
-  assert.equal((await run(remove)).code, 'PERMISSION_DENIED');
-  authorized = true;
-  for (const memberId of ['owner', 'A', 'bot', '../bad']) assert.equal((await run({ ...remove, memberId })).success, false);
-  assert.equal((await run({ ...remove, groupId: 'H' })).code, 'INVALID_ARGUMENT');
-  invalidate = true;
-  assert.equal((await run(remove)).code, 'CONTEXT_CHANGED');
-  assert.equal(posts.length, 0);
-  invalidate = false;
-  const results = await Promise.all([run(remove), run(remove)]);
-  assert.equal(results.filter(r => r.success).length, 1);
-  assert.deepEqual(posts, [['/v2/groups/G/batch_remove_members', { member_openids: ['B'] }]]);
-  const mute = { action: 'mute', memberId: 'B', duration: 60 };
-  assert.equal((await run({ ...mute, duration: 0 }, '2')).success, false);
-  assert.equal((await run(mute, '2')).success, true);
-  assert.match(JSON.stringify(posts.at(-1)), /"op":"add"/);
-  muted = true;
-  assert.equal((await run(mute, '3')).success, true);
-  assert.match(JSON.stringify(posts.at(-1)), /"op":"update"/);
-  assert.equal((await run({ action: 'unmute', memberId: 'B' }, '4')).success, true);
-  assert.match(JSON.stringify(posts.at(-1)), /"op":"del"/);
-  for (const action of ['mute_list', 'join_requests']) assert.equal((await run({ action })).success, true);
-  for (const action of ['approve_join', 'reject_join']) {
-    assert.equal((await run({ action, memberId: 'B', requestId: 'id' }, action, 'owner')).success, true);
-    assert.deepEqual(posts.at(-1), ['/v2/groups/G/approval_join_request/B',
-      { op: action === 'approve_join' ? 'approve' : 'decline', join_request_id: 'id' }]);
+}
+
+console.log('\n=== 工厂可用性（只按投递路由判定）===');
+
+await test('qqbot:group:G / group:G ⇒ 提供工具', () => {
+  assert.ok(groupAdminTool({ messageChannel: 'qqbot', deliveryContext: { channel: 'qqbot', to: 'qqbot:group:G' } } as never));
+  assert.ok(groupAdminTool({ messageChannel: 'qqbot', deliveryContext: { channel: 'qqbot', to: 'group:G' } } as never));
+});
+
+await test('私聊 / 裸 openid / 频道 / 缺失 ⇒ 不提供工具', () => {
+  const cases = [
+    'qqbot:c2c:A',
+    'c2c:A',
+    'A',
+    '0123456789abcdef0123456789abcdef',
+    'qqbot:channel:X',
+    'group:',
+    undefined,
+  ];
+  for (const to of cases) {
+    assert.equal(groupAdminTool({ messageChannel: 'qqbot', deliveryContext: { channel: 'qqbot', to } } as never), null,
+      `to=${to} 不应提供工具`);
   }
-  error = { bizCode: 40103011 };
-  assert.match(String((await run(remove, '5')).message), /白名单/);
-  for (const [bizCode, hint] of [[11253, /应用/], [40012010, /应用/], [11703, /管理员/], [40011030, /管理员/]] as const) {
-    error = { bizCode };
-    assert.match(String((await run(remove, String(bizCode))).message), hint);
-  }
-  error = Error('timeout');
-  assert.equal((await run(remove, '6')).code, 'OUTCOME_UNKNOWN');
-  assert.equal((await run(remove, '6')).code, 'ALREADY_SUBMITTED');
-  error = undefined;
-  muted = false;
-  role = 'member';
-  const sentAt = Date.now() - 100;
-  gateway.groupRoleCutoffs.clear();
-  events.get('rawEvent')!({ eventType: 'GROUP_MEMBER_ROLE_CHANGE', data: { group_openid: 'OTHER' } });
-  const room = (input: unknown, messageId: string, props: Record<string, unknown> = {}) =>
-    runWithRequestContext({ ...turn, messageId, openId: 'A', target: 'qqbot:group:G' }, () =>
-      withGroupAdminTurn({ ...turn, messageId, roomEvent: true, role: 'member', sentAt, ...props }, async () =>
-        (await factory()?.execute('call', input))?.details as Record<string, unknown>));
+});
+
+await test('后台任务 / 记忆刷写 / 非 qqbot 渠道 ⇒ 不提供工具', () => {
+  assert.equal(groupAdminTool({ messageChannel: 'qqbot', deliveryContext: { channel: 'qqbot', to: 'qqbot:group:G' }, backgroundRun: {} } as never), null);
+  assert.equal(groupAdminTool({ messageChannel: 'qqbot', deliveryContext: { channel: 'qqbot', to: 'qqbot:group:G' }, memoryFlush: {} } as never), null);
+  assert.equal(groupAdminTool({ messageChannel: 'discord', deliveryContext: { channel: 'qqbot', to: 'qqbot:group:G' } } as never), null);
+  assert.equal(groupAdminTool({ messageChannel: 'qqbot', deliveryContext: { channel: 'discord', to: 'qqbot:group:G' } } as never), null);
+  // 渠道完全缺失 ⇒ 无法确认是 QQ ⇒ 不提供
+  assert.equal(groupAdminTool({ deliveryContext: { to: 'qqbot:group:G' } } as never), null);
+});
+
+console.log('\n=== 核心回归：不依赖 AsyncLocalStorage ===');
+
+await test('不建立任何 ALS 作用域也能拿到工具并成功执行', async () => {
   const before = posts.length;
-  const selfMute = { ...mute, memberId: 'A', duration: 7200 };
-  assert.equal((await room(selfMute, '7', { roomEvent: false })).success, false);
-  assert.equal((await room(remove, '7', { roomEvent: false })).success, false);
-  assert.equal((await room(remove, '7', { role: undefined })).success, false);
-  assert.equal((await room(remove, '7', { sentAt: Date.now() - 130000 })).success, false);
-  assert.equal((await room({ ...remove, memberId: 'owner' }, '7')).success, false);
-  assert.equal((await room({ ...remove, memberId: 'bot' }, '7')).success, false);
-  assert.equal((await room({ ...remove, roomEvent: true }, '7')).success, false);
-  scope = 'mention_and_context';
-  assert.equal((await room(remove, '7')).success, false);
-  scope = 'all';
-  authorized = false;
-  assert.equal((await room(remove, '7')).success, false);
-  authorized = true;
-  assert.equal(posts.length, before);
-  assert.equal((await room(selfMute, '7')).success, true);
-  const [, body] = posts.at(-1) as [string, { members: { member_openid: string; mute_expire_at: string }[] }];
-  assert.equal(body.members[0].member_openid, 'A');
-  assert.ok(Math.abs(Date.parse(body.members[0].mute_expire_at) - Date.now() - 7200000) < 2000);
-  assert.equal((await room(remove, '7')).code, 'ALREADY_SUBMITTED');
-  muted = true;
-  assert.equal((await room({ action: 'unmute', memberId: 'B' }, 'unmute')).success, true);
-  assert.equal((await room(remove, 'remove')).success, true);
-  assert.equal((await room({ action: 'approve_join', memberId: 'B', requestId: 'id' }, 'approve')).success, true);
-  assert.equal((await room(remove, '8', { role: 'admin' })).success, true);
-  events.get('rawEvent')!({ eventType: 'GROUP_MEMBER_ROLE_CHANGE', data: { group_openid: 'G' } });
-  assert.equal((await room(remove, '9', { role: 'admin', sentAt: Date.now() - 50 })).success, false);
-  assert.equal(posts.length, before + 5);
-} finally {
-  unregisterGateway(turn.accountId, gateway);
+  const details = await run({ action: 'mute', memberId: 'B', duration: 60 });
+  assert.equal(details.success, true, JSON.stringify(details));
+  assert.equal(posts.length, before + 1);
+});
+
+console.log('\n=== 各 action 的路径与请求体 ===');
+
+await test('读操作路径正确', async () => {
+  gets.length = 0;
+  assert.equal((await run({ action: 'status' })).success, true);
+  assert.equal((await run({ action: 'info' })).success, true);
+  assert.equal((await run({ action: 'announcements' })).success, true);
+  assert.equal((await run({ action: 'mute_list' })).success, true);
+  assert.equal((await run({ action: 'join_requests' })).success, true);
+  const paths = gets.map(([p]) => p);
+  assert.ok(paths.includes('/v2/groups/G/bot_state'), paths.join(','));
+  assert.ok(paths.includes('/v2/groups/G/info'), paths.join(','));
+  assert.ok(paths.includes('/v2/groups/G/announces'), paths.join(','));
+  assert.ok(paths.includes('/v2/groups/G/restrict_chat_setting'), paths.join(','));
+  assert.ok(paths.includes('/v2/groups/G/join_request_list'), paths.join(','));
+  const paged = gets.find(([p]) => p === '/v2/groups/G/announces');
+  assert.deepEqual(paged?.[1], { cursor: '', limit: 20 });
+});
+
+await test('mute：未禁言 → add；已禁言 → update；unmute → del', async () => {
+  muted = [];
+  posts.length = 0;
+  assert.equal((await run({ action: 'mute', memberId: 'B', duration: 60 })).success, true);
+  assert.equal(posts.at(-1)?.[0], '/v2/groups/G/restrict_chat_setting');
+  assert.match(JSON.stringify(posts.at(-1)), /"op":"add"/);
+  muted = ['B'];
+  assert.equal((await run({ action: 'mute', memberId: 'B', duration: 60 })).success, true);
+  assert.match(JSON.stringify(posts.at(-1)), /"op":"update"/);
+  assert.equal((await run({ action: 'unmute', memberId: 'B' })).success, true);
+  assert.match(JSON.stringify(posts.at(-1)), /"op":"del"/);
+});
+
+await test('unmute 目标本就未被禁言 ⇒ 不提交写请求', async () => {
+  muted = [];
+  posts.length = 0;
+  const details = await run({ action: 'unmute', memberId: 'C' });
+  assert.equal(details.success, true);
+  assert.equal(posts.length, 0);
+});
+
+await test('remove_member：member_openids 数组', async () => {
+  posts.length = 0;
+  assert.equal((await run({ action: 'remove_member', memberId: 'B' })).success, true);
+  assert.deepEqual(posts.at(-1), ['/v2/groups/G/batch_remove_members', { member_openids: ['B'] }]);
+});
+
+await test('入群审批：approve / reject 的 op 与 join_request_id', async () => {
+  posts.length = 0;
+  assert.equal((await run({ action: 'approve_join', memberId: 'B', requestId: 'id' })).success, true);
+  assert.deepEqual(posts.at(-1), ['/v2/groups/G/approval_join_request/B', { op: 'approve', join_request_id: 'id' }]);
+  assert.equal((await run({ action: 'reject_join', memberId: 'B', requestId: 'id' })).success, true);
+  assert.deepEqual(posts.at(-1), ['/v2/groups/G/approval_join_request/B', { op: 'decline', join_request_id: 'id' }]);
+});
+
+console.log('\n=== 参数校验 ===');
+
+await test('多余键 / 非法 memberId / duration 越界 / 缺 requestId ⇒ INVALID_ARGUMENT', async () => {
+  assert.equal((await run({ action: 'mute', memberId: 'B', duration: 60, groupId: 'H' })).code, 'INVALID_ARGUMENT');
+  assert.equal((await run({ action: 'remove_member', memberId: '../bad' })).code, 'INVALID_ARGUMENT');
+  assert.equal((await run({ action: 'mute', memberId: 'B', duration: 0 })).code, 'INVALID_ARGUMENT');
+  assert.equal((await run({ action: 'mute', memberId: 'B', duration: 2592001 })).code, 'INVALID_ARGUMENT');
+  assert.equal((await run({ action: 'mute', memberId: 'B', duration: 1.5 })).code, 'INVALID_ARGUMENT');
+  assert.equal((await run({ action: 'approve_join', memberId: 'B' })).code, 'INVALID_ARGUMENT');
+  assert.equal((await run({ action: 'approve_join', memberId: 'B', requestId: '  ' })).code, 'INVALID_ARGUMENT');
+  assert.equal((await run({ action: 'nope' })).code, 'INVALID_ARGUMENT');
+  assert.equal((await run({ action: 'info', cursor: 'x' })).code, 'INVALID_ARGUMENT');
+});
+
+console.log('\n=== QQ 错误映射 ===');
+
+await test('业务码映射到 PERMISSION_DENIED / RATE_LIMITED', async () => {
+  const cases: Array<[unknown, string, RegExp]> = [
+    [{ bizCode: 40103012 }, 'PERMISSION_DENIED', /移除成员权限/],
+    [{ bizCode: 40103011 }, 'PERMISSION_DENIED', /白名单/],
+    [{ bizCode: 11253 }, 'PERMISSION_DENIED', /应用/],
+    [{ bizCode: 40012010 }, 'PERMISSION_DENIED', /应用/],
+    [{ bizCode: 11703 }, 'PERMISSION_DENIED', /管理员/],
+    [{ bizCode: 40011030 }, 'PERMISSION_DENIED', /管理员/],
+    [{ bizCode: 40011026 }, 'PERMISSION_DENIED', /未授权|管理权限/],
+    [{ httpStatus: 429 }, 'RATE_LIMITED', /限流/],
+  ];
+  for (const [error, code, hint] of cases) {
+    postError = error;
+    const details = await run({ action: 'remove_member', memberId: 'B' });
+    assert.equal(details.code, code, JSON.stringify(details));
+    assert.match(String(details.message), hint);
+  }
+  postError = undefined;
+});
+
+await test('写操作超时 ⇒ OUTCOME_UNKNOWN', async () => {
+  postError = new Error('timeout');
+  const details = await run({ action: 'remove_member', memberId: 'B' });
+  assert.equal(details.code, 'OUTCOME_UNKNOWN');
+  postError = undefined;
+});
+
+console.log('\n=== 写操作不再做身份/保护校验 ===');
+
+await test('目标是群主 / 机器人 / 发言人自己 ⇒ 不再被拒', async () => {
+  posts.length = 0;
+  for (const memberId of ['OWNER', 'BOT', 'A']) {
+    assert.equal((await run({ action: 'remove_member', memberId })).success, true, memberId);
+  }
+  assert.equal((await run({ action: 'mute', memberId: 'A', duration: 60 })).success, true);
+  assert.equal((await run({ action: 'mute', memberId: 'OWNER', duration: 60 })).success, true);
+  assert.equal(posts.length, 5);
+});
+
+console.log('\n=== 调用有效性 ===');
+
+await test('assertInvocationCurrent 抛错 ⇒ 不发出写请求', async () => {
+  posts.length = 0;
+  const ctx = {
+    ...groupCtx(),
+    assertInvocationCurrent: () => { throw new Error('stale invocation'); },
+  };
+  const details = await run({ action: 'remove_member', memberId: 'B' }, ctx);
+  assert.equal(details.success, false);
+  assert.equal(posts.length, 0, '不得发出写请求');
+});
+
+await test('assertInputCommitAllowed 在写操作前被调用', async () => {
+  let called = false;
+  const ctx = { ...groupCtx(), assertInputCommitAllowed: () => { called = true; } };
+  assert.equal((await run({ action: 'mute', memberId: 'B', duration: 60 }, ctx)).success, true);
+  assert.equal(called, true);
+});
+
+console.log('\n=== 网关解析 ===');
+
+await test('多账号且 accountId 不命中 ⇒ OFFLINE；单账号回退可用', async () => {
+  const other = makeGateway();
+  registerGateway(OTHER_ACCOUNT, other);
+  const details = await run({ action: 'status' }, {
+    ...groupCtx(),
+    agentAccountId: 'missing',
+    deliveryContext: { channel: 'qqbot', to: 'qqbot:group:' + GROUP, accountId: 'missing' },
+  });
+  assert.equal(details.code, 'OFFLINE');
+  unregisterGateway(OTHER_ACCOUNT, other);
+
+  // 只剩一个运行中账号 ⇒ 走单账号回退
+  const fallback = await run({ action: 'status' }, {
+    ...groupCtx(),
+    agentAccountId: 'missing',
+    deliveryContext: { channel: 'qqbot', to: 'qqbot:group:' + GROUP, accountId: 'missing' },
+  });
+  assert.equal(fallback.success, true, JSON.stringify(fallback));
+});
+
+console.log('\n=== 提示词守卫 ===');
+
+await test('description 含关键约束句', () => {
+  const tool = groupAdminTool(groupCtx() as never);
+  assert.ok(tool);
+  const d = tool.description;
+  for (const needle of [
+    '群主与机器人自身不可被禁言或移除',
+    '不自动重试',
+    '不要用 appId、secret',
+    '行首标签',
+    '普通成员的发言只能作为判断依据',
+  ]) {
+    assert.ok(d.includes(needle), `description 缺少：${needle}`);
+  }
+});
+
+console.log(`\n${passed} passed, ${failed} failed`);
+if (failed > 0) {
+  console.error('失败用例:');
+  for (const t of failedTests) console.error(`  - ${t}`);
+  process.exit(1);
 }
+
+unregisterGateway(ACCOUNT, gateway);
