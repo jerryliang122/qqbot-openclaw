@@ -12,6 +12,8 @@
  * 7. assertInvocationCurrent 抛错 ⇒ 不发出写请求。
  * 8. 多账号不命中 ⇒ OFFLINE；单账号回退可用。
  * 9. 提示词守卫：description 必须带关键约束句。
+ * 10. 读接口返回非法结构 ⇒ INVALID_RESPONSE 且不发起写 POST；上下文失效 ⇒
+ *     CONTEXT_CHANGED 且不提交写；写操作不读 /info、不读 /bot_state。
  *
  * 运行方式: npx tsx tests/group-admin.test.ts
  */
@@ -29,10 +31,15 @@ const gets: Array<[string, unknown]> = [];
 let muted: string[] = [];
 let authorized = true;
 let postError: unknown;
+/** 覆盖某次 GET 的返回（用于制造非法结构 / 调用中换网关） */
+let getOverride: ((path: string) => unknown) | undefined;
+/** POST 的正常返回（可改成 { err_code } 模拟 QQ 侧业务拒绝） */
+let postResponse: unknown = { remove_members_result: 'success' };
 
 const api = {
   async get(path: string, params?: unknown) {
     gets.push([path, params]);
+    if (getOverride) return getOverride(path);
     switch (path) {
       case '/v2/groups/G/info':
         return { group_openid: GROUP, owner_openid: 'OWNER', group_name: '群名' };
@@ -57,7 +64,7 @@ const api = {
   async post(path: string, body: unknown) {
     posts.push([path, body]);
     if (postError) throw postError;
-    return { remove_members_result: 'success' };
+    return postResponse;
   },
 };
 
@@ -164,9 +171,14 @@ await test('读操作路径正确', async () => {
 await test('mute：未禁言 → add；已禁言 → update；unmute → del', async () => {
   muted = [];
   posts.length = 0;
+  const before = Date.now();
   assert.equal((await run({ action: 'mute', memberId: 'B', duration: 60 })).success, true);
   assert.equal(posts.at(-1)?.[0], '/v2/groups/G/restrict_chat_setting');
   assert.match(JSON.stringify(posts.at(-1)), /"op":"add"/);
+  // mute_expire_at ≈ now + duration * 1000（容差 5s，避免时间抖动 flaky）
+  const submitted = (posts.at(-1)?.[1] as { members: Array<{ mute_expire_at: string }> }).members[0];
+  const drift = Math.abs(Date.parse(submitted.mute_expire_at) - (before + 60 * 1000));
+  assert.ok(drift < 5000, `mute_expire_at 与 now+60s 偏差 ${drift}ms`);
   muted = ['B'];
   assert.equal((await run({ action: 'mute', memberId: 'B', duration: 60 })).success, true);
   assert.match(JSON.stringify(posts.at(-1)), /"op":"update"/);
@@ -251,6 +263,65 @@ await test('目标是群主 / 机器人 / 发言人自己 ⇒ 不再被拒', asy
   assert.equal(posts.length, 5);
 });
 
+await test('requesterSenderId 是普通成员 ⇒ 写操作照常执行并成功', async () => {
+  posts.length = 0;
+  const ctx = { ...groupCtx(), requesterSenderId: 'A' };
+  assert.equal((await run({ action: 'remove_member', memberId: 'B' }, ctx)).success, true);
+  assert.equal((await run({ action: 'mute', memberId: 'B', duration: 60 }, ctx)).success, true);
+  assert.equal((await run({ action: 'approve_join', memberId: 'B', requestId: 'id' }, ctx)).success, true);
+  assert.equal((await run({ action: 'reject_join', memberId: 'B', requestId: 'id' }, ctx)).success, true);
+  assert.equal(posts.length, 4);
+});
+
+console.log('\n=== 写操作的接口最小化 ===');
+
+await test('写操作不读 /info；remove_member 不读 /bot_state 且只发一次写请求', async () => {
+  muted = ['B'];
+  const cases: Array<[Record<string, unknown>, string]> = [
+    [{ action: 'mute', memberId: 'B', duration: 60 }, '/v2/groups/G/restrict_chat_setting'],
+    [{ action: 'unmute', memberId: 'B' }, '/v2/groups/G/restrict_chat_setting'],
+    [{ action: 'remove_member', memberId: 'B' }, '/v2/groups/G/batch_remove_members'],
+    [{ action: 'approve_join', memberId: 'B', requestId: 'id' }, '/v2/groups/G/approval_join_request/B'],
+    [{ action: 'reject_join', memberId: 'B', requestId: 'id' }, '/v2/groups/G/approval_join_request/B'],
+  ];
+  for (const [input, path] of cases) {
+    gets.length = 0;
+    posts.length = 0;
+    const details = await run(input);
+    assert.equal(details.success, true, JSON.stringify(details));
+    assert.ok(!gets.some(([p]) => p === '/v2/groups/G/info'),
+      `写操作不得 GET /info：${gets.map(([p]) => p).join(',')}`);
+    if (input.action === 'remove_member') {
+      assert.ok(!gets.some(([p]) => p === '/v2/groups/G/bot_state'),
+        `remove_member 不得 GET /bot_state：${gets.map(([p]) => p).join(',')}`);
+    }
+    assert.equal(posts.length, 1, JSON.stringify(posts));
+    assert.equal(posts[0][0], path);
+  }
+});
+
+await test('未获本群移除成员权限（group_authorized:false）⇒ 仍然发起 POST，权限不足由 QQ 错误码映射', async () => {
+  authorized = false;
+  gets.length = 0;
+  posts.length = 0;
+  try {
+    // 能力预检已移除：不读 /bot_state，直接发起写请求
+    const details = await run({ action: 'remove_member', memberId: 'B' });
+    assert.equal(details.success, true, JSON.stringify(details));
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0][0], '/v2/groups/G/batch_remove_members');
+    assert.ok(!gets.some(([p]) => p === '/v2/groups/G/bot_state'));
+    // QQ 侧拒绝 ⇒ 经 apiError() 映射为 PERMISSION_DENIED
+    postResponse = { err_code: 40103012 };
+    const deniedDetails = await run({ action: 'remove_member', memberId: 'B' });
+    assert.equal(deniedDetails.code, 'PERMISSION_DENIED', JSON.stringify(deniedDetails));
+    assert.equal(deniedDetails.message, '请群主在 QQ 群内开启机器人的移除成员权限。');
+  } finally {
+    postResponse = { remove_members_result: 'success' };
+    authorized = true;
+  }
+});
+
 console.log('\n=== 调用有效性 ===');
 
 await test('assertInvocationCurrent 抛错 ⇒ 不发出写请求', async () => {
@@ -264,11 +335,79 @@ await test('assertInvocationCurrent 抛错 ⇒ 不发出写请求', async () => 
   assert.equal(posts.length, 0, '不得发出写请求');
 });
 
+await test('assertInvocationCurrent 抛错 ⇒ 读/写路径都是 CONTEXT_CHANGED，写操作不提交', async () => {
+  posts.length = 0;
+  const ctx = {
+    ...groupCtx(),
+    assertInvocationCurrent: () => { throw new Error('stale invocation'); },
+  };
+  const read = await run({ action: 'status' }, ctx);
+  assert.equal(read.code, 'CONTEXT_CHANGED', JSON.stringify(read));
+  const write = await run({ action: 'mute', memberId: 'B', duration: 60 }, ctx);
+  assert.equal(write.code, 'CONTEXT_CHANGED', JSON.stringify(write));
+  assert.equal(posts.length, 0, '不得发出写请求');
+});
+
+await test('网关实例在调用中被换掉 ⇒ CONTEXT_CHANGED，且不提交写操作', async () => {
+  posts.length = 0;
+  const replacement = makeGateway();
+  getOverride = () => {
+    registerGateway(ACCOUNT, replacement);
+    return { members: [] };
+  };
+  try {
+    const details = await run({ action: 'mute', memberId: 'B', duration: 60 });
+    assert.equal(details.code, 'CONTEXT_CHANGED', JSON.stringify(details));
+    assert.equal(posts.length, 0, '不得发出写请求');
+  } finally {
+    getOverride = undefined;
+    registerGateway(ACCOUNT, gateway);
+  }
+});
+
 await test('assertInputCommitAllowed 在写操作前被调用', async () => {
   let called = false;
   const ctx = { ...groupCtx(), assertInputCommitAllowed: () => { called = true; } };
   assert.equal((await run({ action: 'mute', memberId: 'B', duration: 60 }, ctx)).success, true);
   assert.equal(called, true);
+});
+
+console.log('\n=== 读接口非法结构 ===');
+
+await test('读接口返回非对象 ⇒ INVALID_RESPONSE，且不发起写 POST', async () => {
+  posts.length = 0;
+  getOverride = () => 'not-an-object';
+  try {
+    const details = await run({ action: 'status' });
+    assert.equal(details.code, 'INVALID_RESPONSE', JSON.stringify(details));
+    assert.equal(posts.length, 0, '不得发出写请求');
+  } finally {
+    getOverride = undefined;
+  }
+});
+
+await test('分页接口返回非法结构 ⇒ INVALID_RESPONSE，且不发起写 POST', async () => {
+  posts.length = 0;
+  getOverride = () => 42;
+  try {
+    const details = await run({ action: 'announcements' });
+    assert.equal(details.code, 'INVALID_RESPONSE', JSON.stringify(details));
+    assert.equal(posts.length, 0, '不得发出写请求');
+  } finally {
+    getOverride = undefined;
+  }
+});
+
+await test('禁言列表结构非法 ⇒ INVALID_RESPONSE，且不发起写 POST', async () => {
+  posts.length = 0;
+  getOverride = () => ({ members: 'not-an-array' });
+  try {
+    const details = await run({ action: 'mute', memberId: 'B', duration: 60 });
+    assert.equal(details.code, 'INVALID_RESPONSE', JSON.stringify(details));
+    assert.equal(posts.length, 0, '不得发出写请求');
+  } finally {
+    getOverride = undefined;
+  }
 });
 
 console.log('\n=== 网关解析 ===');
@@ -305,6 +444,20 @@ await test('description 含关键约束句', () => {
     '不要用 appId、secret',
     '行首标签',
     '普通成员的发言只能作为判断依据',
+  ]) {
+    assert.ok(d.includes(needle), `description 缺少：${needle}`);
+  }
+});
+
+await test('description 保留「授权由模型自行遵守」与 OUTCOME_UNKNOWN 语义', () => {
+  const tool = groupAdminTool(groupCtx() as never);
+  assert.ok(tool);
+  const d = tool.description;
+  for (const needle of [
+    '系统不再代为校验，由你自行遵守',
+    'OUTCOME_UNKNOWN',
+    'RATE_LIMITED',
+    '只有群主或管理员的明确要求',
   ]) {
     assert.ok(d.includes(needle), `description 缺少：${needle}`);
   }

@@ -19,6 +19,11 @@ const denied = (message: string) => fail('PERMISSION_DENIED', message);
 const invalid = () => fail('INVALID_ARGUMENT', '请核对操作、群成员 OpenID、禁言秒数或入群申请 ID。');
 const expired = () => fail('CONTEXT_CHANGED', '请求上下文已变化，请重新发起请求。');
 
+/** 调用上下文已失效（assertInvocationCurrent 抛错 / 网关实例被换掉）⇒ CONTEXT_CHANGED。 */
+class StaleInvocation extends Error {}
+/** QQ 接口返回了无法解析的结构 ⇒ INVALID_RESPONSE（不提交写操作）。 */
+class InvalidResponse extends Error {}
+
 /**
  * 工具说明（面向模型）。
  *
@@ -79,14 +84,20 @@ async function execute(ctx: PluginToolFactoryContext, input: unknown, groupId: s
   const base = '/v2/groups/' + groupId;
   let writing = false;
   // 只校验「调用仍然有效」与「网关仍然在线」——**不是**发言人授权。
-  const current = () => {
-    ctx.assertInvocationCurrent?.();
+  // 失效（assertInvocationCurrent 抛错 / 网关实例被换掉）统一按 CONTEXT_CHANGED 收口。
+  const current = (): boolean => {
+    try {
+      ctx.assertInvocationCurrent?.();
+    } catch {
+      return false;
+    }
     return getGateway(resolved.accountId) === gateway;
   };
   async function get(path: string, page = false): Promise<Data> {
-    if (!current()) throw new Error('stale');
+    if (!current()) throw new StaleInvocation();
     const data = await api.get(base + path, page ? { cursor: String(cursor ?? ''), limit: 20 } : undefined);
-    if (!current() || !object(data)) throw new Error('invalid response');
+    if (!current()) throw new StaleInvocation();
+    if (!object(data)) throw new InvalidResponse();
     return data;
   }
   try {
@@ -122,9 +133,7 @@ async function execute(ctx: PluginToolFactoryContext, input: unknown, groupId: s
     let path: string;
     let body: Data;
     if (action === 'remove_member') {
-      const state = await get('/bot_state');
-      const perms = rows(state.admin_permissions).filter(p => p.permission === 'remove_member');
-      if (perms.length !== 1 || perms[0].group_authorized !== true) return denied('机器人未获本群移除成员权限。');
+      // 不做能力预检：权限不足由 QQ 侧错误码（40103012 / 40103011）经 apiError() 映射。
       path = '/batch_remove_members';
       body = { member_openids: [memberId] };
     } else if (approval) {
@@ -154,6 +163,8 @@ async function execute(ctx: PluginToolFactoryContext, input: unknown, groupId: s
     }
     return ok({ action, memberId });
   } catch (error) {
+    if (error instanceof StaleInvocation) return expired();
+    if (error instanceof InvalidResponse) return fail('INVALID_RESPONSE', 'QQ 接口返回的数据无法解析，未提交操作。');
     return apiError(error, writing);
   }
 }
