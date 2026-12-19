@@ -55,9 +55,8 @@ export function createQQBotPluginBase(params: QQBotPluginBaseParams = {}) {
       // 字段（不再依赖 SDK 在非 markdown 模式下的自动行为，markdown 模式
       // 即 `msg_type=2`、插件默认下同样下发）。
       //
-      // 引用字段的放行条件：框架自动挂的隐式锚点（message 工具路径）+
-      // 群聊目标 + 锚点可用。显式 `replyTo` 不带引用；文本与媒体同口径。
-      //
+      // 群聊显式指定有效回复目标时才显示引用，文本和媒体规则一致。
+      // 隐式锚点只用于被动发送，避免群合批时误引用最后一位发言人。
       // 真机实测（2026-12-13/14，群）：`msg_id` 决定「算不算被动回复」，
       // `message_reference` 只决定「渲不渲染引用 UI」，两者正交；单聊
       // 不带引用。

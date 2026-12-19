@@ -1,5 +1,5 @@
 /**
- * 引用回复（`message_reference`）—— message 工具路径专属（文本 + 媒体）
+ * 引用回复（`message_reference`）—— 群聊显式指定回复目标（文本 + 媒体）
  *
  * 背景（真机探针 2026-12）：QQ 的两个参数**正交**——
  * - `msg_id` —— 这条算**被动回复**（走被动窗口、不耗主动额度/频控）；
@@ -7,13 +7,13 @@
  *   客户端渲染为引用回复）。
  *
  * 本组锁定的契约：
- * 1. message 工具路径（core 隐式锚点 `replyToIdSource === 'implicit'`）
+ * 1. 群聊显式锚点（`replyToIdSource === 'explicit'`）
  *    + 锚点可用 ⇒ 出站请求带 `message_reference.message_id`，值 = 锚点 id；
  * 2. 锚点不可用（未知 id / 过期 / 死锚点）⇒ **不带** `message_reference`
  *    （不能引用一条不存在的消息），降级路径保持现状（主动、无引用）；
  * 3. 插件自己的主回复路径（内部 `sendTextWithQuota`）**不带**引用——
  *    锁死「不改变主回复现有行为」（主回复 = 被动回复但无引用 UI）；
- * 4. 媒体与文本同口径（同一个锚点就带）；显式锚点 / 私聊目标不带；
+ * 4. 媒体与文本同口径（同一个锚点就带）；隐式锚点 / 私聊目标不带；
  * 5. **媒体的降级三态**（网关层 `sendRichMedia`）：
  *    - `not_dispatched` ⇒ 去掉引用重发一次（媒体本体不丢）；
  *    - `dispatched` ⇒ **不重发**（可能已发出）+ 明确错误日志；
@@ -122,9 +122,9 @@ function registerLiveAnchor(msgId: string, scope: 'c2c' | 'group' = 'group'): vo
 
 // ── 1. message 工具路径 + 锚点可用 ⇒ 带引用 ──
 
-group('message 工具路径（隐式锚点）+ 锚点可用 ⇒ 带 message_reference');
+group('群聊显式锚点+ 锚点可用 ⇒ 带 message_reference');
 
-await test('隐式锚点 + 群目标 ⇒ 出站带 message_reference.message_id == 锚点 id', async () => {
+await test('显式锚点 + 群目标 ⇒ 出站带 message_reference.message_id == 锚点 id', async () => {
   clearQuotaCache();
   registerLiveAnchor('ANCHOR-1');
   const { outbound, textCalls } = makeAdapter();
@@ -133,19 +133,19 @@ await test('隐式锚点 + 群目标 ⇒ 出站带 message_reference.message_id 
     ...GROUP_CTX,
     text: '群里发言',
     replyToId: 'ANCHOR-1',
-    replyToIdSource: 'implicit',
+    replyToIdSource: 'explicit',
   });
 
   assert.equal(textCalls.length, 1);
   assert.deepEqual(
     textCalls[0]!.messageReference,
     { message_id: 'ANCHOR-1' },
-    '引用目标必须等于隐式锚点（= currentMessageId）',
+    '引用目标必须等于显式指定的消息 ID',
   );
   assert.equal(textCalls[0]!.replyToId, 'ANCHOR-1', '被动锚点仍照常透传（msg_id）');
 });
 
-await test('隐式锚点 + 群目标 ⇒ sendMedia 同样带引用（媒体与文本同口径）', async () => {
+await test('显式锚点 + 群目标 ⇒ sendMedia 同样带引用（媒体与文本同口径）', async () => {
   clearQuotaCache();
   registerLiveAnchor('ANCHOR-2');
   const { outbound, mediaCalls } = makeAdapter();
@@ -155,7 +155,7 @@ await test('隐式锚点 + 群目标 ⇒ sendMedia 同样带引用（媒体与�
     mediaUrl: 'https://example.com/a.png',
     text: '图',
     replyToId: 'ANCHOR-2',
-    replyToIdSource: 'implicit',
+    replyToIdSource: 'explicit',
   });
 
   assert.equal(mediaCalls.length, 1);
@@ -163,7 +163,7 @@ await test('隐式锚点 + 群目标 ⇒ sendMedia 同样带引用（媒体与�
   assert.equal(mediaCalls[0]!.replyToId, 'ANCHOR-2');
 });
 
-await test('隐式锚点 + 群目标 ⇒ sendPayload 的媒体与正文都带同一个引用', async () => {
+await test('显式锚点 + 群目标 ⇒ sendPayload 的媒体与正文都带同一个引用', async () => {
   clearQuotaCache();
   registerLiveAnchor('ANCHOR-3');
   const { outbound, textCalls, mediaCalls } = makeAdapter();
@@ -172,7 +172,7 @@ await test('隐式锚点 + 群目标 ⇒ sendPayload 的媒体与正文都带同
     ...GROUP_CTX,
     text: '正文',
     replyToId: 'ANCHOR-3',
-    replyToIdSource: 'implicit',
+    replyToIdSource: 'explicit',
     payload: {
       text: '正文',
       mediaUrls: ['https://example.com/a.png'],
@@ -197,7 +197,7 @@ await test('未知 id（未登记窗口）⇒ 无引用、无被动锚点', asyn
     ...GROUP_CTX,
     text: 'x',
     replyToId: 'UNKNOWN-ANCHOR',
-    replyToIdSource: 'implicit',
+    replyToIdSource: 'explicit',
   });
 
   assert.equal(textCalls.length, 1);
@@ -219,7 +219,7 @@ await test('过期锚点（TTL 窗口已过）⇒ 无引用', async () => {
     ...GROUP_CTX,
     text: 'x',
     replyToId: 'EXPIRED-ANCHOR',
-    replyToIdSource: 'implicit',
+    replyToIdSource: 'explicit',
   });
 
   assert.equal(textCalls[0]!.messageReference, undefined, '过期锚点 ⇒ 不得引用');
@@ -240,7 +240,7 @@ await test('死锚点（平台判死）⇒ 无引用', async () => {
     ...GROUP_CTX,
     text: 'x',
     replyToId: 'DEAD-ANCHOR',
-    replyToIdSource: 'implicit',
+    replyToIdSource: 'explicit',
   });
 
   assert.equal(textCalls[0]!.messageReference, undefined, '死锚点 ⇒ 不得引用');
@@ -255,34 +255,43 @@ await test('媒体路径：锚点不可用 ⇒ 媒体也不带引用', async () 
     ...GROUP_CTX,
     mediaUrl: 'https://example.com/a.png',
     replyToId: 'UNKNOWN-ANCHOR-2',
-    replyToIdSource: 'implicit',
+    replyToIdSource: 'explicit',
   });
 
   assert.equal(mediaCalls[0]!.messageReference, undefined);
 });
 
-// ── 3. 只加在 message 工具路径（隐式锚点）──
+group('隐式锚点 / 无来源 / 私聊 ⇒ 不带引用');
 
-group('非隐式锚点 ⇒ 不带引用（显式锚点 / 无锚点 / 私聊）');
-
-await test('显式锚点（replyToIdSource=explicit）⇒ 不带引用', async () => {
+await test('群合批后接前一人的话，末条隐式锚点只用于被动发送', async () => {
   clearQuotaCache();
-  registerLiveAnchor('EXPLICIT-ANCHOR');
-  const { outbound, textCalls } = makeAdapter();
-
-  await (outbound as any).sendText({
+  registerLiveAnchor('LI-HOTPOT');
+  registerLiveAnchor('WANG-LAST');
+  const { outbound, textCalls, mediaCalls } = makeAdapter();
+  const ctx = {
     ...GROUP_CTX,
-    text: 'x',
-    replyToId: 'EXPLICIT-ANCHOR',
-    replyToIdSource: 'explicit',
-  });
+    text: '我也觉得火锅不错！',
+    replyToId: 'WANG-LAST',
+    replyToIdSource: 'implicit',
+  } as const;
+  const mediaUrl = 'https://example.com/a.png';
+  await outbound.sendText(ctx);
+  await outbound.sendMedia({ ...ctx, mediaUrl });
+  await outbound.sendPayload({ ...ctx, payload: { text: ctx.text, mediaUrls: [mediaUrl] } });
+  assert.equal(textCalls.length, 2);
+  assert.equal(mediaCalls.length, 2);
+  for (const call of [...textCalls, ...mediaCalls]) {
+    assert.equal(call.replyToId, 'WANG-LAST');
+    assert.equal(call.messageReference, undefined);
+  }
 
-  assert.equal(textCalls[0]!.messageReference, undefined, '显式锚点不是 currentMessageId ⇒ 不带引用');
-  assert.equal(textCalls[0]!.replyToId, 'EXPLICIT-ANCHOR', '显式锚点仍照常透传');
+  await outbound.sendText({ ...ctx, replyToId: 'LI-HOTPOT', replyToIdSource: 'explicit' });
+  assert.deepEqual(textCalls[2]!.messageReference, { message_id: 'LI-HOTPOT' });
 });
 
 await test('无锚点来源（框架直发 / cron announce）⇒ 不带引用', async () => {
   clearQuotaCache();
+  registerLiveAnchor('SOME-ANCHOR');
   const { outbound, textCalls } = makeAdapter();
 
   await (outbound as any).sendText({
@@ -305,7 +314,7 @@ await test('单聊目标 ⇒ 不带引用（锚点可用时也不带；被动锚
     cfg: {} as any,
     text: 'x',
     replyToId: 'C2C-ANCHOR',
-    replyToIdSource: 'implicit',
+    replyToIdSource: 'explicit',
   });
 
   assert.equal(textCalls[0]!.messageReference, undefined, '单聊不加引用 UI（用户裁定）');
@@ -322,7 +331,7 @@ await test('单聊目标 + 锚点不可用 ⇒ 同样不带引用', async () => 
     cfg: {} as any,
     text: 'x',
     replyToId: 'C2C-UNKNOWN',
-    replyToIdSource: 'implicit',
+    replyToIdSource: 'explicit',
   });
 
   assert.equal(textCalls[0]!.messageReference, undefined);
