@@ -12,8 +12,6 @@
 
 > Read the [v9.2.1 upgrade notes](CHANGELOG.md#921---2026-12-19) before upgrading. The plugin no longer hard-checks group moderation authorization (it no longer verifies the group owner, admin roles, or the bot identity, and no longer protects the owner and the bot themselves) — put moderation rules into the Agent system prompt or the group `prompt` instead; group moderation tools are now offered purely by delivery routing, which fixes the tools disappearing for a whole turn after the framework queues a follow-up round.
 
-> Read the [v9.2.0 upgrade notes](CHANGELOG.md#920---2026-12-19) before upgrading. Full-reception groups may enter Room mode automatically. Unmentioned messages can trigger model calls and moderation. Set `groups["*"].mode` to `"mention"` first to keep wake-only behavior.
-
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![QQ Bot](https://img.shields.io/badge/QQ_Bot-API_v2-red)](https://bot.q.qq.com/wiki/)
 [![Platform](https://img.shields.io/badge/OpenClaw-%3E%3D2026.12.10-orange)](https://github.com/jerryliang122/qqbot-openclaw)

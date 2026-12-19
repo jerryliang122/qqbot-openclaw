@@ -17,8 +17,6 @@
 
 > 升级前请阅读 [v9.2.1 升级说明](CHANGELOG.md#921---2026-12-19)。插件不再对群管理做授权硬校验（不再核验群主 / 管理员 / 机器人身份，也不再保护群主与机器人自身），群管理规则请写进 Agent 系统提示词或群 `prompt`；群管理工具改为只按投递路由提供，修复了框架排队轮次时工具整轮消失的问题。
 
-> 升级前请阅读 [v9.2.0 升级说明](CHANGELOG.md#920---2026-12-19)。全量接收群可能自动进入 Room 模式，未 @ 的发言也能触发模型和群管理工具。要保留仅唤醒时处理，请先设置 `groups["*"].mode` 为 `"mention"`。
-
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![QQ Bot](https://img.shields.io/badge/QQ_Bot-API_v2-red)](https://bot.q.qq.com/wiki/)
 [![Platform](https://img.shields.io/badge/OpenClaw-%3E%3D2026.12.10-orange)](https://github.com/jerryliang122/qqbot-openclaw)
