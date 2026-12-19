@@ -10,10 +10,11 @@
  * 5. QQ 错误映射。
  * 6. 写操作**不再**因目标是群主 / 机器人 / 发言人自己被拒。
  * 7. assertInvocationCurrent 抛错 ⇒ 不发出写请求。
- * 8. 多账号不命中 ⇒ OFFLINE；单账号回退可用。
+ * 8. 多账号不命中 ⇒ OFFLINE；单账号回退可用；agentAccountId 为空串 ⇒ 回退投递路由账号。
  * 9. 提示词守卫：description 必须带关键约束句。
  * 10. 读接口返回非法结构 ⇒ INVALID_RESPONSE 且不发起写 POST；上下文失效 ⇒
  *     CONTEXT_CHANGED 且不提交写；写操作不读 /info、不读 /bot_state。
+ * 11. 写前守卫 assertInputCommitAllowed 的调用顺序与抛错行为。
  *
  * 运行方式: npx tsx tests/group-admin.test.ts
  */
@@ -28,6 +29,8 @@ const GROUP = 'G';
 
 const posts: Array<[string, unknown]> = [];
 const gets: Array<[string, unknown]> = [];
+/** 事件序列（写前守卫与写 POST 的先后） */
+const events: string[] = [];
 let muted: string[] = [];
 let authorized = true;
 let postError: unknown;
@@ -62,6 +65,7 @@ const api = {
     }
   },
   async post(path: string, body: unknown) {
+    events.push(`POST ${path}`);
     posts.push([path, body]);
     if (postError) throw postError;
     return postResponse;
@@ -275,7 +279,7 @@ await test('requesterSenderId 是普通成员 ⇒ 写操作照常执行并成功
 
 console.log('\n=== 写操作的接口最小化 ===');
 
-await test('写操作不读 /info；remove_member 不读 /bot_state 且只发一次写请求', async () => {
+await test('所有写操作不读 /info、不读 /bot_state，且各只发一次写请求', async () => {
   muted = ['B'];
   const cases: Array<[Record<string, unknown>, string]> = [
     [{ action: 'mute', memberId: 'B', duration: 60 }, '/v2/groups/G/restrict_chat_setting'],
@@ -290,11 +294,9 @@ await test('写操作不读 /info；remove_member 不读 /bot_state 且只发一
     const details = await run(input);
     assert.equal(details.success, true, JSON.stringify(details));
     assert.ok(!gets.some(([p]) => p === '/v2/groups/G/info'),
-      `写操作不得 GET /info：${gets.map(([p]) => p).join(',')}`);
-    if (input.action === 'remove_member') {
-      assert.ok(!gets.some(([p]) => p === '/v2/groups/G/bot_state'),
-        `remove_member 不得 GET /bot_state：${gets.map(([p]) => p).join(',')}`);
-    }
+      `${input.action} 不得 GET /info：${gets.map(([p]) => p).join(',')}`);
+    assert.ok(!gets.some(([p]) => p === '/v2/groups/G/bot_state'),
+      `${input.action} 不得 GET /bot_state：${gets.map(([p]) => p).join(',')}`);
     assert.equal(posts.length, 1, JSON.stringify(posts));
     assert.equal(posts[0][0], path);
   }
@@ -332,6 +334,7 @@ await test('assertInvocationCurrent 抛错 ⇒ 不发出写请求', async () => 
   };
   const details = await run({ action: 'remove_member', memberId: 'B' }, ctx);
   assert.equal(details.success, false);
+  assert.equal(details.code, 'CONTEXT_CHANGED', JSON.stringify(details));
   assert.equal(posts.length, 0, '不得发出写请求');
 });
 
@@ -366,10 +369,30 @@ await test('网关实例在调用中被换掉 ⇒ CONTEXT_CHANGED，且不提交
 });
 
 await test('assertInputCommitAllowed 在写操作前被调用', async () => {
-  let called = false;
-  const ctx = { ...groupCtx(), assertInputCommitAllowed: () => { called = true; } };
+  events.length = 0;
+  posts.length = 0;
+  const ctx = { ...groupCtx(), assertInputCommitAllowed: () => { events.push('assertInputCommitAllowed'); } };
   assert.equal((await run({ action: 'mute', memberId: 'B', duration: 60 }, ctx)).success, true);
-  assert.equal(called, true);
+  const guardAt = events.indexOf('assertInputCommitAllowed');
+  const postAt = events.findIndex(e => e.startsWith('POST '));
+  assert.ok(guardAt >= 0, `写前守卫未被调用：${events.join(' | ')}`);
+  assert.ok(postAt >= 0, `写 POST 未发生：${events.join(' | ')}`);
+  assert.ok(guardAt < postAt, `写前守卫必须早于写 POST：${events.join(' | ')}`);
+});
+
+await test('assertInputCommitAllowed 抛错 ⇒ 不发出写 POST', async () => {
+  events.length = 0;
+  posts.length = 0;
+  const ctx = {
+    ...groupCtx(),
+    assertInputCommitAllowed: () => { throw new Error('input commit rejected'); },
+  };
+  const details = await run({ action: 'mute', memberId: 'B', duration: 60 }, ctx);
+  assert.equal(details.success, false, JSON.stringify(details));
+  // 守卫抛错发生在 writing = true 之前 ⇒ 走 apiError(error, false) ⇒ QQ_API_ERROR
+  assert.equal(details.code, 'QQ_API_ERROR', JSON.stringify(details));
+  assert.equal(posts.length, 0, '不得发出写请求');
+  assert.ok(!events.some(e => e.startsWith('POST ')), `不得发起写 POST：${events.join(' | ')}`);
 });
 
 console.log('\n=== 读接口非法结构 ===');
@@ -430,6 +453,22 @@ await test('多账号且 accountId 不命中 ⇒ OFFLINE；单账号回退可用
     deliveryContext: { channel: 'qqbot', to: 'qqbot:group:' + GROUP, accountId: 'missing' },
   });
   assert.equal(fallback.success, true, JSON.stringify(fallback));
+});
+
+await test('agentAccountId 为空串 ⇒ 回退到 deliveryContext 的账号', async () => {
+  // 多账号场景：单账号回退不可用，必须靠 deliveryContext.accountId 精确命中
+  const other = makeGateway();
+  registerGateway(OTHER_ACCOUNT, other);
+  try {
+    const details = await run({ action: 'status' }, {
+      ...groupCtx(),
+      agentAccountId: '',
+      deliveryContext: { channel: 'qqbot', to: 'qqbot:group:' + GROUP, accountId: ACCOUNT },
+    });
+    assert.equal(details.success, true, JSON.stringify(details));
+  } finally {
+    unregisterGateway(OTHER_ACCOUNT, other);
+  }
 });
 
 console.log('\n=== 提示词守卫 ===');

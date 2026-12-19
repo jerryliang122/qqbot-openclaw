@@ -76,7 +76,9 @@ async function execute(ctx: PluginToolFactoryContext, input: unknown, groupId: s
   if (approval && (typeof requestId !== 'string' || !requestId.trim() || requestId.length > 2048)) return invalid();
   if (action === 'mute' && (typeof duration !== 'number' || !Number.isInteger(duration) || duration < 1 || duration > 2592000)) return invalid();
 
-  const accountId = ctx.agentAccountId ?? ctx.deliveryContext?.accountId ?? '';
+  // `||` 而非 `??`：宿主传空串 `agentAccountId: ''` 时也要回退到投递路由的账号，
+  // 否则多账号场景会落到 `resolveGatewayForSend('')` ⇒ OFFLINE。
+  const accountId = ctx.agentAccountId || ctx.deliveryContext?.accountId || '';
   const resolved = resolveGatewayForSend(accountId);
   if (!resolved) return fail('OFFLINE', '当前 QQ 机器人未连接。');
   const gateway = resolved.gw;

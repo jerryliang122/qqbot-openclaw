@@ -313,10 +313,14 @@ function buildGroupSenderLabel(msg: QQBotInboundMessage): string {
 }
 
 /**
- * 防伪造：用户正文**行首**若冒充本插件的行首标签语法，转成全角括号。
+ * 防伪造：文本**行首**若冒充本插件的行首标签语法，转成全角括号。
  *
- * 只处理插件自己会生成的两类片段（角色标签 / 合批分节头），其余正文一律不动
- * ——避免破坏正常 markdown 与斜杠命令直通。
+ * 只处理插件自己会生成的两类片段（角色标签 / 合批分节头），其余内容一律不动
+ * ——避免破坏正常 markdown。
+ *
+ * 覆盖面：群消息正文、斜杠命令直通、msg_elements 上下文文本。
+ * 引用块（buildQuotePart）不转义——它已被 `[Quoted message begins]…[Quoted message ends]`
+ * 包裹，且工具说明已声明引用内容不构成身份依据。
  */
 function neutralizeForgedTags(content: string): string {
   return content.replace(
@@ -381,7 +385,9 @@ function buildMsgElementsContext(msg: QQBotInboundMessage, skipFirstElement = fa
   for (let i = 0; i < elements.length; i++) {
     if (skipFirstElement && i === 0) continue;
     const el = elements[i]!;
-    const content = el.content?.trim();
+    const raw = el.content?.trim();
+    // 防伪造：元素文本行首冒充身份标签 / 分节头的片段转全角（与正文同一口径）
+    const content = raw ? neutralizeForgedTags(raw) : raw;
     const attachments = Array.isArray(el.attachments) ? el.attachments : [];
     if (!content && attachments.length === 0) continue;
     index += 1;
@@ -431,9 +437,9 @@ function buildAgentBody(input: {
 }): string {
   const { userContent, base, isGroup, wasMentioned, history } = input;
 
-  // 斜杠命令直通：去除一切装饰及首尾空白
+  // 斜杠命令直通：去除一切装饰及首尾空白（不套身份标签；行首伪造片段仍转全角）
   if (userContent.trim().startsWith('/')) {
-    return userContent;
+    return neutralizeForgedTags(userContent);
   }
 
   // 群被@ + 有历史 → 叠历史前缀
