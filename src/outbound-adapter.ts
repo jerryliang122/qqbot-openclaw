@@ -16,9 +16,7 @@
  *   "Channel is unavailable: qqbot"。
  *
  * 引用回复（`message_reference`）只在这一层解析（见 resolveMessageReference）：
- * 只有 core 的**隐式锚点**（message 工具路径）+ 群聊目标才带引用，锚点不可用
- * 时不带。文本与媒体同口径（同一个锚点就带）——媒体侧的引用字段转发见
- * `src/outbound/media-send.ts`。
+ * 群聊显式指定有效回复目标时才带引用，文本和媒体规则一致。
  */
 
 import { inferQQBotScope } from './features/quota-manager.js';
@@ -71,7 +69,7 @@ export type SendTextFn = (params: {
    * 引用回复（`body.message_reference`）——与 `replyToId` 正交：前者只影响
    * 客户端是否渲染「引用回复」UI，后者决定这条算不算被动回复。
    *
-   * 只有 message 工具路径的隐式锚点携带（见 resolveMessageReference）。
+   * 只有群聊显式锚点携带（见 resolveMessageReference）。
    */
   messageReference?: { message_id: string };
 }) => Promise<SendResult>;
@@ -419,47 +417,12 @@ function resolveExplicitReplyToId(explicitReplyToId?: string | null): string | u
 }
 
 /**
- * 引用回复（`body.message_reference`）目标解析 —— **只加在 message 工具路径**。
- *
- * 两个 QQ 参数正交（真机探针 2026-12）：
- * - `msg_id` —— 这条算**被动回复**（走被动窗口、不耗主动额度/频控）；
- * - `message_reference` —— 客户端**引用回复 UI**（两者同挂 → HTTP 200 且
- *   客户端渲染为引用回复）。
- *
- * 引用目标恒等于**被动锚点**（同一个 msg_id）：core 的隐式锚点就是
- * currentMessageId（插件 buildToolContext 不返回 currentMessageId ⇒ core 回落到
- * 入站消息的真实 msg_id；群批处理时即 carrier = 批次最后一条）。
- *
- * 门禁（三条同时满足才带引用）：
- * 1. `replyToIdSource === 'implicit'` —— core 的隐式锚点。显式锚点
- *    （`'explicit'`）与无锚点（框架直发 / cron announce）都**不带**：
- *    前者不是 currentMessageId，后者压根没有回复对象；
- * 2. 目标是**群聊**（scope 推导复用现有的 `inferQQBotScope`）—— 用户裁定：
- *    引用回复 UI 只对群（room_event）生效，**单聊不加**（平台侧支持与否
- *    不影响：单聊里做引用回复没有必要）。⚠️ 本门禁只收窄**引用 UI**，
- *    被动锚点（`msg_id`）的适用范围不变——群与单聊都照常带隐式锚点；
- * 3. 锚点**可用** —— 由上游配额闸门判定（`sendTextWithQuota` /
- *    `sendMediaWithQuota` 的 `canReply`）：闸门拒绝 / 过期 / 判死 /
- *    未知 id ⇒ 降级主动 ⇒ **不带引用**（不能引用一条不存在的消息）。
- *
- * ⚠️ **主回复为什么没有引用 UI**（不要写成「插件未声明 durable」——插件
- * **已**声明 durable-final 能力，见 `src/message-adapter.ts` 的
- * `qqbotDurableFinalCapabilities = { text, replyTo, messageSendingHooks }`，
- * core 的 `createChannelMessageAdapterFromOutbound` 也确实把 `durableFinal.send`
- * 桥接到了本契约入口）。真实原因有两条：
- * - QQ 走 core 的 **routed-delivery** 模式（`resolveTurn` 返回 `route` 且**没有**
- *   `runDispatch` ⇒ core 走 `dispatchRoutedChannelTurn`）：主回复由插件自己的
- *   `delivery.deliver`（`src/dispatch/dispatch.ts` 的 `deliverHandler` →
- *   `deliver-pipeline` → `outbound-service`）发出，**不经过本适配器** ⇒
- *   永远拿不到引用；
- * - room_event 下 final 文本按 `message_tool_only` **不自动投递**，发言必须
- *   走 message 工具——那正是唯一会带引用的路径。
- *
- * durable final 虽走契约入口，但它的锚点是**显式**的（durable 载荷自带
- * replyToId），不是 message 工具路径的隐式锚点 ⇒ 门禁第 ① 条不成立。
+ * 合批时隐式锚点是最后一条消息，不能据此判断 AI 在回复谁。
+ * 保留它作为被动发送的 msg_id，只有显式指定群消息才显示引用。
+ * 配额检查仍会在锚点失效时同时去掉 msg_id 和 message_reference。
  */
 function resolveMessageReference(ctx: ChannelOutboundSendContext): { message_id: string } | undefined {
-  if (ctx.replyToIdSource !== 'implicit') return undefined;
+  if (ctx.replyToIdSource !== 'explicit') return undefined;
   const replyToId = ctx.replyToId?.trim();
   if (!replyToId) return undefined;
   if (inferQQBotScope(ctx.to) !== 'group') return undefined;
