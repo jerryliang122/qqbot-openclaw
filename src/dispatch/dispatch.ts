@@ -9,8 +9,7 @@
  * - 所有 runtime.channel.* 访问均通过 runtime-adapter 隔离
  * - log: 前缀由 PluginLogger + 框架自动注入，消息体不重复 accountId
  */
-import { groupAuthor, roleTimestamp, roomInstruction } from '../features/room-moderation.js';
-import { withGroupAdminTurn } from '../request-context.js';
+import { groupAuthor, roomInstruction } from '../features/room-moderation.js';
 import type { MiddlewareContext, QQBotInboundMessage } from '@tencent-connect/qqbot-nodejs';
 import type { PluginRuntime } from 'openclaw/plugin-sdk';
 import { bindIngressLifecycleToReplyOptions } from 'openclaw/plugin-sdk/channel-outbound';
@@ -747,14 +746,8 @@ export async function dispatchToOpenClaw(
     // 合批不继承载体的角色。Room 仅信任当前发言的 QQ 角色。
     const { memberRole: role, senderIsBot } = groupAuthor(msg);
     const roomEvent = inboundEventKind === 'room_event';
-    const adminTurn = isGroup && envelope.groupId && !stashedParticipants && !senderIsBot
-      && routeAccountId === account.accountId && msg.senderId === envelope.senderId && msg.messageId === envelope.messageId
-      && (!roomEvent || role)
-      ? { groupId: envelope.groupId, accountId: routeAccountId, appId: account.appId,
-          senderId: msg.senderId, messageId: msg.messageId, sessionKey: route.sessionKey,
-          signal: combinedAbortSignal, roomEvent, role, sentAt: roleTimestamp(msg.timestamp) }
-      : undefined;
-    const instruction = adminTurn && roomEvent && role ? roomInstruction(role, msg.senderId) : undefined;
+    const instruction = roomEvent && role && !stashedParticipants && !senderIsBot
+      ? roomInstruction(role, msg.senderId) : undefined;
     const ctxPayload = buildCtxPayload({
       groupName: groupCfg && envelope.groupId
         ? groupCfg.name.trim() || cachedGroupName(account, envelope.groupId)
@@ -772,94 +765,94 @@ export async function dispatchToOpenClaw(
     // （对齐 telegram 的 ctxPayload.InboundEventKind 约定）
     ctxPayload.InboundEventKind = inboundEventKind;
 
-    await withGroupAdminTurn(adminTurn, () => adapters.inboundRun!({
-      channel: 'qqbot',
-      // 归一 accountId：inboundRun / resolveTurn 与 ctxPayload / evidence 同源
-      // （评审：route 缺 accountId 时 core 会拿到 undefined 的账号归属）
-      accountId: routeAccountId,
-      raw: envelope,
-      adapter: {
-        ingest: (raw: any) => ({
-          id: envelope.messageId,
-          rawText: assembled.rawBody,
-          textForAgent: assembled.agentBody,
-          textForCommands: assembled.rawBody,
-          raw,
-        }),
-        resolveTurn: (_input: unknown, _eventClass: unknown, _preflight: unknown) => ({
-          channel: 'qqbot',
-          accountId: routeAccountId,
-          cfg,
-          // routed 路径（issue #196）：core 见到 `route` 且结果里**没有**
-          // `runDispatch` ⇒ 走 dispatchRoutedChannelTurn（mode='routed-delivery'）
-          // ——core 独占 message_sending（hook 可取消整条 payload）、durable
-          // 分支与 delivery custody；插件只负责「把一条 payload 发出去」。
-          //
-          // `route.sessionKey` / `route.agentId` 同时决定 core 侧的
-          // routeSessionKey 与 storePath（core 用与插件同一套
-          // resolveSessionStorePathCore 口径算）⇒ agentId 必须与插件自己
-          // 算 storePath 时用的是同一个值（见上方 agentId 归一）。
-          route: { agentId, sessionKey: route.sessionKey },
-          ctxPayload,
-          record: {
-            onRecordError: (err: unknown) => {
-              dlog?.error(`Session record error: ${err}`);
+    await adapters.inboundRun!({
+    channel: 'qqbot',
+    // 归一 accountId：inboundRun / resolveTurn 与 ctxPayload / evidence 同源
+    // （评审：route 缺 accountId 时 core 会拿到 undefined 的账号归属）
+    accountId: routeAccountId,
+    raw: envelope,
+    adapter: {
+      ingest: (raw: any) => ({
+        id: envelope.messageId,
+        rawText: assembled.rawBody,
+        textForAgent: assembled.agentBody,
+        textForCommands: assembled.rawBody,
+        raw,
+      }),
+      resolveTurn: (_input: unknown, _eventClass: unknown, _preflight: unknown) => ({
+        channel: 'qqbot',
+        accountId: routeAccountId,
+        cfg,
+        // routed 路径（issue #196）：core 见到 `route` 且结果里**没有**
+        // `runDispatch` ⇒ 走 dispatchRoutedChannelTurn（mode='routed-delivery'）
+        // ——core 独占 message_sending（hook 可取消整条 payload）、durable
+        // 分支与 delivery custody；插件只负责「把一条 payload 发出去」。
+        //
+        // `route.sessionKey` / `route.agentId` 同时决定 core 侧的
+        // routeSessionKey 与 storePath（core 用与插件同一套
+        // resolveSessionStorePathCore 口径算）⇒ agentId 必须与插件自己
+        // 算 storePath 时用的是同一个值（见上方 agentId 归一）。
+        route: { agentId, sessionKey: route.sessionKey },
+        ctxPayload,
+        record: {
+          onRecordError: (err: unknown) => {
+            dlog?.error(`Session record error: ${err}`);
+          },
+        },
+        delivery: {
+          // core 在每次 deliver 调用前跑 message_sending hook；命中取消时
+          // 整条 payload 被抑制（`suppression: cancelled_by_message_sending_hook`），
+          // 插件的 deliver 不会被调用——插件**不要**自己再实现一遍该 hook。
+          deliver: replies.deliver,
+          onError: (err: unknown) => {
+            dlog?.error(`delivery error: ${err instanceof Error ? err.message : String(err)}`);
+          },
+        },
+        replyOptions: {
+      abortSignal: combinedAbortSignal,
+      runId: envelope.messageId,
+      turnAdoptionLifecycle,
+      ...(queueModeOverride ? { queueModeOverride } : {}),
+      // 可见回复模式（对齐框架 source-reply-delivery-mode 的裁决）：
+      // - room_event turn → 严格投递（message_tool_only）：最终文本不投递，
+      //   发言必须走 message 工具
+      // - user_request turn → 按 messages.groupChat.visibleReplies 走
+      //   （默认 automatic = 现状：最终文本自动投递）
+      // 传 undefined 时框架会按自己的配置裁决，这里显式传是为了让
+      // "房间静默"这件事在插件侧可断言、可观测。
+      ...(turnVisibleReplies === 'message_tool'
+        ? { sourceReplyDeliveryMode: 'message_tool_only' as const }
+        : {}),
+      ...streamingReplyOptions(streamingController, combinedAbortSignal),
+      ...(progressPublisher
+        ? {
+            // progress_card 卡片快照：每次步骤更新发一条独立消息
+            // （渲染/节流/配额语义见 progress-card-publisher.ts 头注释）
+            onPlanUpdate: async (p: {
+              phase?: string;
+              title?: string;
+              explanation?: string;
+              // 契约字段：note 形态（markdown-only）投影的 "plain"
+              // 标记——与 PlanUpdatePayload 保持一致，将来重构做字段
+              // 挑选时不静默丢字段（评审 #87-F3）
+              explanationFormat?: string;
+              source?: string;
+              steps?: Array<{ step?: unknown; status?: unknown }>;
+            }) => {
+              await progressPublisher.onPlanUpdate(p);
             },
-          },
-          delivery: {
-            // core 在每次 deliver 调用前跑 message_sending hook；命中取消时
-            // 整条 payload 被抑制（`suppression: cancelled_by_message_sending_hook`），
-            // 插件的 deliver 不会被调用——插件**不要**自己再实现一遍该 hook。
-            deliver: replies.deliver,
-            onError: (err: unknown) => {
-              dlog?.error(`delivery error: ${err instanceof Error ? err.message : String(err)}`);
-            },
-          },
-          replyOptions: {
-        abortSignal: combinedAbortSignal,
-        runId: envelope.messageId,
-        turnAdoptionLifecycle,
-        ...(queueModeOverride ? { queueModeOverride } : {}),
-        // 可见回复模式（对齐框架 source-reply-delivery-mode 的裁决）：
-        // - room_event turn → 严格投递（message_tool_only）：最终文本不投递，
-        //   发言必须走 message 工具
-        // - user_request turn → 按 messages.groupChat.visibleReplies 走
-        //   （默认 automatic = 现状：最终文本自动投递）
-        // 传 undefined 时框架会按自己的配置裁决，这里显式传是为了让
-        // "房间静默"这件事在插件侧可断言、可观测。
-        ...(turnVisibleReplies === 'message_tool'
-          ? { sourceReplyDeliveryMode: 'message_tool_only' as const }
-          : {}),
-        ...streamingReplyOptions(streamingController, combinedAbortSignal),
-        ...(progressPublisher
-          ? {
-              // progress_card 卡片快照：每次步骤更新发一条独立消息
-              // （渲染/节流/配额语义见 progress-card-publisher.ts 头注释）
-              onPlanUpdate: async (p: {
-                phase?: string;
-                title?: string;
-                explanation?: string;
-                // 契约字段：note 形态（markdown-only）投影的 "plain"
-                // 标记——与 PlanUpdatePayload 保持一致，将来重构做字段
-                // 挑选时不静默丢字段（评审 #87-F3）
-                explanationFormat?: string;
-                source?: string;
-                steps?: Array<{ step?: unknown; status?: unknown }>;
-              }) => {
-                await progressPublisher.onPlanUpdate(p);
-              },
-              // 解锁 verbose 关闭时的 plan 回调转发（quiet channel-owned
-              // progress 标志）。该标志本身不抑制任何框架行为——插件
-              // 未注册 onApprovalEvent/onPatchSummary，解锁对其是 no-op；
-              // 抑制框架默认计划状态消息的是另一个标志（刻意不传，
-              // verbose 用户的工具进度状态消息现状保持不变）。
-              suppressDefaultToolProgressMessages: true,
-            }
-          : {}),
-          },
-        }),
-      },
-    }));
+            // 解锁 verbose 关闭时的 plan 回调转发（quiet channel-owned
+            // progress 标志）。该标志本身不抑制任何框架行为——插件
+            // 未注册 onApprovalEvent/onPatchSummary，解锁对其是 no-op；
+            // 抑制框架默认计划状态消息的是另一个标志（刻意不传，
+            // verbose 用户的工具进度状态消息现状保持不变）。
+            suppressDefaultToolProgressMessages: true,
+          }
+        : {}),
+        },
+      }),
+    },
+    });
   } catch (err) {
     dispatchError = err;
     dlog?.error(`dispatch failed: ${err instanceof Error ? err.message : String(err)}`);

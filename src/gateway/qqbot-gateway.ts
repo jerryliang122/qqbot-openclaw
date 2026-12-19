@@ -172,62 +172,6 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
 
 export class QQBotGateway {
   private readonly groupScope = new GroupReceiveScope(path => this.bot.api.get(path));
-  // 管理权限不缓存。事件使正在校验的请求失效，下一次调用重新询问平台。
-  private readonly adminChecks = new Map<string, Set<AbortController>>();
-  private readonly adminWrites = new Map<string, number>();
-
-  // 连接中断和角色变更后，排队中的旧发言不能再作为管理员凭据。
-  private roleCutoff = Date.now();
-  private readonly groupRoleCutoffs = new Map<string, number>();
-
-  beginGroupAdminCheck(appId: string, groupId: string) {
-    if (this.account.appId !== appId || !this.account.enabled || directoryFor(this.account).isUnavailable('group', groupId)) return;
-    const checks = this.adminChecks.get(groupId) ?? new Set<AbortController>();
-    const guard = new AbortController();
-    checks.add(guard);
-    this.adminChecks.set(groupId, checks);
-    return {
-      signal: guard.signal,
-      freshRole: (sentAt?: number) => {
-        const now = Date.now();
-        const cutoff = this.groupRoleCutoffs.get(groupId) ?? this.roleCutoff;
-        return typeof sentAt === 'number' && sentAt > cutoff && sentAt <= now + 5000 && now - sentAt < 120_000;
-      },
-      close: () => {
-        checks.delete(guard);
-        if (!checks.size) this.adminChecks.delete(groupId);
-      },
-      claim: (messageId: string) => {
-        const key = JSON.stringify([groupId, messageId]);
-        const now = Date.now();
-        for (const [k, expiry] of this.adminWrites) {
-          if (expiry > now) break;
-          this.adminWrites.delete(k);
-        }
-        if (this.adminWrites.has(key) || this.adminWrites.size >= 4096) return false;
-        this.adminWrites.set(key, now + 3_600_000);
-        return true;
-      },
-    };
-  }
-
-  private invalidateAdminChecks(id?: string) {
-    const now = Date.now();
-    if (id && this.groupRoleCutoffs) {
-      for (const [key, cutoff] of this.groupRoleCutoffs) {
-        if (cutoff >= now - 120_000) break;
-        this.groupRoleCutoffs.delete(key);
-      }
-      this.groupRoleCutoffs.delete(id);
-      this.groupRoleCutoffs.set(id, now);
-    } else {
-      this.roleCutoff = now;
-      this.groupRoleCutoffs?.clear();
-    }
-    for (const [group, checks] of this.adminChecks ?? []) {
-      if (!id || group === id) for (const check of checks) check.abort();
-    }
-  }
 
   private onActivity?: GatewayCallbacks["onActivity"];
   readonly bot: QQBot;
@@ -289,7 +233,6 @@ export class QQBotGateway {
     this.onActivity = callbacks?.onActivity;
     const handleReady = () => {
       this.groupScope.clear();
-      this.invalidateAdminChecks();
       this.log.info(`Gateway ready`);
       callbacks?.onReady?.();
     };
@@ -307,7 +250,6 @@ export class QQBotGateway {
     // 不另起一套状态位。`willReconnect=false` 表示 SDK 不再恢复（重连预算耗尽 /
     // 不可重试关闭），此时 `bot.start()` 随之 reject，由下面的 catch 统一上报。
     this.bot.on('disconnected', (event: GatewayDisconnect) => {
-      this.invalidateAdminChecks();
       this.log.info(
         `Gateway disconnected: code=${event.code} reason=${event.reason}`
         + ` willReconnect=${event.willReconnect}`,
@@ -338,11 +280,7 @@ export class QQBotGateway {
     // （入群申请、好友变动、reaction、media_upload_finish、未来新增类型）
     // 都走这里 —— 此前被静默丢弃，是入站诊断的主要盲区
     this.bot.on('rawEvent', (evt: { eventType?: string; data?: unknown }) => {
-      if (evt.eventType === 'GROUP_BOT_PERMISSION_CHANGE' || evt.eventType === 'GROUP_MEMBER_ROLE_CHANGE'
-        || evt.eventType === 'GROUP_BOT_PROACTIVE_MSG_CHANGE' || evt.eventType === 'GROUP_BOT_RECV_SCOPE_CHANGE') {
-        const id = (evt.data as { group_openid?: unknown } | null)?.group_openid;
-        this.invalidateAdminChecks(typeof id === 'string' ? id : undefined);
-        if (evt.eventType !== 'GROUP_BOT_RECV_SCOPE_CHANGE') return;
+      if (evt.eventType === 'GROUP_BOT_RECV_SCOPE_CHANGE') {
         this.groupScope.invalidate(evt.data);
         return;
       }
@@ -372,7 +310,6 @@ export class QQBotGateway {
   }
 
   async stop(): Promise<void> {
-    this.invalidateAdminChecks();
     await this.bot.stop();
   }
 

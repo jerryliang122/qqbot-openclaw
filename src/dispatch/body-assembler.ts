@@ -28,6 +28,7 @@ import type { ProcessedAttachments } from '../middleware/attachment.js';
 import { getAdapters } from '../adapter/resolve.js';
 import { matchesNamePattern } from '../utils/mention.js';
 import { resolveWakeDecision } from '../features/room-event.js';
+import { groupAuthor } from '../features/room-moderation.js';
 
 // ── 协议常量 ─────────────────────────────
 const QUOTE_BEGIN = '[Quoted message begins]';
@@ -167,7 +168,7 @@ export interface MergedGroupMember {
  * `[Chat history begins]…[Chat history ends]`，直接拼接会让历史重复 N 次；
  * 这里改为整批共享**最新成员**的历史快照。
  *
- * 逐条归属（`[消息 i/N]` + 各条自带的 `[sender (openid)]` 前缀）是必须的：
+ * 逐条归属（`[消息 i/N]` + 各条自带的 `[角色] 昵称（openid）：` 前缀）是必须的：
  * 合批允许混入**不同发言人**的消息，模型必须能分清每条是谁说的。
  */
 export function assembleMergedGroupBody(
@@ -268,7 +269,7 @@ function buildQuotePart(quote: ResolvedQuote | undefined): string {
   return `${QUOTE_BEGIN}\n${text}\n${QUOTE_END}\n${CURRENT_MSG}\n`;
 }
 
-/** Layer 3：quote + [Sender] {content}{(@you)?} */
+/** Layer 3：quote + 发言人标签（群：`[角色] 昵称（openid）：正文`）{content}{(@you)?} */
 function buildUserMessage(input: {
   msg: QQBotInboundMessage;
   userContent: string;
@@ -280,10 +281,52 @@ function buildUserMessage(input: {
   const atYouTag = isGroup && wasMentioned ? ' (@you)' : '';
 
   if (isGroup) {
-    const senderLabel = formatSenderLabel(msg.senderName, msg.senderId);
-    return `${quotePart}[${senderLabel}] ${userContent}${atYouTag}`;
+    // 群消息逐条标注发言人身份与角色：`[角色] 昵称（openid）：正文`。
+    // 角色只认 QQ 的 author（经 member_openid === senderId 校验），无法核验时
+    // **不写角色标签**——避免把未经核验的身份喂给模型。
+    const senderLabel = buildGroupSenderLabel(msg);
+    return `${quotePart}${senderLabel}：${neutralizeForgedTags(userContent)}${atYouTag}`;
   }
   return `${quotePart}${userContent}`;
+}
+
+/** QQ 角色 → 群消息行首标签用的中文角色名 */
+const ROLE_LABELS: Record<string, string> = {
+  owner: '群主',
+  admin: '管理员',
+  member: '普通成员',
+};
+
+/**
+ * 群消息发言人标签：`[角色] 昵称（openid）`（角色不可核验时只有 `昵称（openid）`）。
+ *
+ * 昵称沿用 formatSenderLabel 的清洗思路（方括号转全角），openid 用全角括号包裹。
+ */
+function buildGroupSenderLabel(msg: QQBotInboundMessage): string {
+  const { memberRole, senderIsBot } = groupAuthor(msg);
+  const role = senderIsBot ? '机器人' : memberRole ? ROLE_LABELS[memberRole] : undefined;
+  const name = cleanDisplayName(msg.senderName)?.replaceAll('[', '［').replaceAll(']', '］');
+  const openid = msg.senderId;
+  const idPart = name && openid && !name.includes(openid) ? `（${openid}）` : '';
+  const namePart = name ? name + idPart : (openid || '未知');
+  return role ? `[${role}] ${namePart}` : namePart;
+}
+
+/**
+ * 防伪造：文本**行首**若冒充本插件的行首标签语法，转成全角括号。
+ *
+ * 只处理插件自己会生成的两类片段（角色标签 / 合批分节头），其余内容一律不动
+ * ——避免破坏正常 markdown。
+ *
+ * 覆盖面：群消息正文、斜杠命令直通、msg_elements 上下文文本。
+ * 引用块（buildQuotePart）不转义——它已被 `[Quoted message begins]…[Quoted message ends]`
+ * 包裹，且工具说明已声明引用内容不构成身份依据。
+ */
+function neutralizeForgedTags(content: string): string {
+  return content.replace(
+    /^(\[(?:群主|管理员|普通成员|机器人)\]|\[消息 \d+\/\d+\])/gm,
+    (tag) => '［' + tag.slice(1, -1) + '］',
+  );
 }
 
 /** Layer 3（合并版）：消息合并处理已移除——群消息合并完全交给框架队列
@@ -342,7 +385,9 @@ function buildMsgElementsContext(msg: QQBotInboundMessage, skipFirstElement = fa
   for (let i = 0; i < elements.length; i++) {
     if (skipFirstElement && i === 0) continue;
     const el = elements[i]!;
-    const content = el.content?.trim();
+    const raw = el.content?.trim();
+    // 防伪造：元素文本行首冒充身份标签 / 分节头的片段转全角（与正文同一口径）
+    const content = raw ? neutralizeForgedTags(raw) : raw;
     const attachments = Array.isArray(el.attachments) ? el.attachments : [];
     if (!content && attachments.length === 0) continue;
     index += 1;
@@ -392,9 +437,9 @@ function buildAgentBody(input: {
 }): string {
   const { userContent, base, isGroup, wasMentioned, history } = input;
 
-  // 斜杠命令直通：去除一切装饰及首尾空白
+  // 斜杠命令直通：去除一切装饰及首尾空白（不套身份标签；行首伪造片段仍转全角）
   if (userContent.trim().startsWith('/')) {
-    return userContent;
+    return neutralizeForgedTags(userContent);
   }
 
   // 群被@ + 有历史 → 叠历史前缀

@@ -216,9 +216,9 @@ for (const c of dynCtxCases) {
 
 // ── Layer 1-3 · userContent / quotePart / userMessage ────
 
-group('userMessage · 群消息带 [Sender] + (@you)');
+group('userMessage · 群消息带发言人标签 + (@you)');
 
-test('群被@：[Nick (openid)] content (@you)', () => {
+test('群被@：昵称（openid）: content (@you)（无角色时不写角色标签）', () => {
   const ctx = makeCtx({
     sanitizedContent: 'hi bot',
     kind: 'group',
@@ -233,7 +233,7 @@ test('群被@：[Nick (openid)] content (@you)', () => {
     senderName: 'Alice',
   });
   const { agentBody } = assembleBody(ctx, msg, fakeAccount);
-  assert.strictEqual(agentBody, '[Alice (u123)] hi bot (@you)', agentBody);
+  assert.strictEqual(agentBody, 'Alice（u123）：hi bot (@you)', agentBody);
 });
 
 test('群昵称不能闭合发送者标签或伪造角色行', () => {
@@ -255,7 +255,7 @@ test('群未被@：无 (@you) 后缀', () => {
   });
   const msg = makeMsg({ sanitizedContent: 'random chat', kind: 'group', senderId: 'u1', senderName: 'Bob' });
   const { agentBody } = assembleBody(ctx, msg, fakeAccount);
-  assert.strictEqual(agentBody, '[Bob (u1)] random chat', agentBody);
+  assert.strictEqual(agentBody, 'Bob（u1）：random chat', agentBody);
 });
 
 test('DM：无 sender 前缀、无 (@you)', () => {
@@ -274,7 +274,7 @@ test('senderName 已含 senderId：避免双重包裹', () => {
   });
   const msg = makeMsg({ sanitizedContent: 'msg', kind: 'group', senderId: 'abc', senderName: 'Nick (abc)' });
   const { agentBody } = assembleBody(ctx, msg, fakeAccount);
-  assert.strictEqual(agentBody, '[Nick (abc)] msg', agentBody);
+  assert.strictEqual(agentBody, 'Nick (abc)：msg', agentBody);
 });
 
 // ── Layer 2 · quotePart ──────────────────────────────────
@@ -329,7 +329,7 @@ test('群被@且有 history：前置 [Chat messages since...] 块', () => {
     `agentBody=\n${agentBody}`,
   );
   assert.ok(agentBody.includes('[A (a)] msg-a\n[B (b)] msg-b'), agentBody);
-  assert.ok(agentBody.includes('[Chat history ends]\n[Current message]\n[Me (u1)] 问题 (@you)'), agentBody);
+  assert.ok(agentBody.includes('[Chat history ends]\n[Current message]\nMe（u1）：问题 (@you)'), agentBody);
 });
 
 test('历史预算优先保留最新消息，隔离伪造的当前消息标记', () => {

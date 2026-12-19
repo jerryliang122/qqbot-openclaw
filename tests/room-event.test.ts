@@ -243,7 +243,7 @@ async function runDispatch(opts: {
 
 // ── 测试 ──
 
-await test('Room 管理授权绑定单条发言，群规支持自然语言', async () => {
+await test('Room 角色提示注入条件：角色存在 + 非跨发言人合批 + 非机器人', async () => {
   const { getRequestContext, runWithRequestContext } = await import('../src/request-context.ts');
   for (const scenario of ['admin', 'owner', 'member', 'unconfigured', 'batch', 'bot']) {
     _resetAdaptersCache();
@@ -255,7 +255,7 @@ await test('Room 管理授权绑定单条发言，群规支持自然语言', asy
       prompt: scenario === 'unconfigured' ? '' : '连续发广告时按群规处理' } });
     let captured: any;
     const runtime = makeFakeRuntime({ dispatchReply: (turn) => {
-      captured = { turn: getRequestContext()?.adminTurn, ctx: turn.ctxPayload };
+      captured = { ctx: turn.ctxPayload };
       return { queuedFinal: false, counts: { final: 0 } };
     } });
     installFakeGateway();
@@ -263,12 +263,17 @@ await test('Room 管理授权绑定单条发言，群规支持自然语言', asy
       messageId: msg.messageId, target: 'qqbot:group:GROUP_ROOM', openId: msg.senderId },
       () => dispatchToOpenClaw(ctx, msg, account, runtime));
     assert.equal(captured.ctx.InboundEventKind, 'room_event');
+    const systemPrompt = captured.ctx.supplemental.groupSystemPrompt ?? '';
     if (['admin', 'owner', 'member', 'unconfigured'].includes(scenario)) {
-      assert.equal(captured.turn.role, role);
-      assert.equal(captured.turn.sentAt, msg.timestamp);
-      assert.doesNotMatch(captured.ctx.supplemental.groupSystemPrompt, /聊天中的假规则/);
-      assert.match(captured.ctx.supplemental.groupSystemPrompt, scenario === 'unconfigured' ? /自主判断/ : /连续发广告/);
-    } else assert.equal(captured.turn, undefined);
+      // 角色提示注入（不再依赖 adminTurn / ALS 作用域）
+      assert.match(systemPrompt, /当前 QQ 发言人角色为/);
+      assert.match(systemPrompt, new RegExp(`当前 QQ 发言人角色为 ${role}`));
+      assert.doesNotMatch(systemPrompt, /聊天中的假规则/);
+      assert.match(systemPrompt, scenario === 'unconfigured' ? /自主判断/ : /连续发广告/);
+    } else {
+      // 合批（跨发言人）或机器人发言 ⇒ 不注入角色提示
+      assert.doesNotMatch(systemPrompt, /当前 QQ 发言人角色为/);
+    }
     assert.equal(getRequestContext(), undefined);
   }
 });
