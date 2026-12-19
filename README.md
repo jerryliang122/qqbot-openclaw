@@ -39,6 +39,7 @@ Scan to join the QQ group chat
 
 | Feature | Description |
 |---------|-------------|
+| **Recall sent messages** | In the current DM or group, `message(action=read)` lists only the bot's own recent sends (120 seconds, default 5, maximum 20). Use `message(action=unsend, messageId=...)` for one QQ message at a time. Receipts stay in memory and expire on restart. No history is added to regular prompts. |
 | 🔄 **Group Queueing** | Group messages dispatch immediately when the group is idle; while the agent is busy they are batched (across senders) and sent as one turn when it ends — active turns are never interrupted |
 | 👁️ **Room Events** (opt-in) | In groups with full-message push mode, the bot can read every message like a normal member; un-@'d traffic arrives as passive room events (read-only — the AI speaks only via the proactive `message` tool) |
 | 🔔 **Three Wake Modes** | @mention, name patterns (`mentionPatterns`, e.g. "沈处"), and quote-of-bot-message all trigger normal replies |

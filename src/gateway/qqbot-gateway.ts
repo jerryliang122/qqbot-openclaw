@@ -36,6 +36,8 @@ import { getQQBotDataDir } from '../utils/platform.js';
 import { buildUserAgent } from '../bot-instance.js';
 import { createPluginWebhookAdapter } from '../adapter/webhook.js';
 import { getPersistedRefIndexStore } from '../features/ref-index-store.js';
+import { recordRecall } from '../features/recall-store.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { recordOutboundMessageId } from '../features/outbound-echo-store.js';
 import { recordOutboundToGroupHistory } from '../features/history-store.js';
 import { resolveGroupConfigFromAccount } from '../config.js';
@@ -231,6 +233,24 @@ export class QQBotGateway {
 
   private onActivity?: GatewayCallbacks["onActivity"];
   readonly bot: QQBot;
+
+  get recallAppId() { return this.account.appId; }
+
+  // SDK 1.1.0 parses even an empty DELETE response as JSON. Its debug callback
+  // sees the raw body before parsing. Keep only an invocation-local boolean.
+  private readonly recallResponse = new AsyncLocalStorage<{ empty: boolean }>();
+
+  async recallMessage(target: ReplyTarget, messageId: string): Promise<void> {
+    const response = { empty: false };
+    try {
+      await this.recallResponse.run(response, () => this.bot.recallMessage(target, messageId));
+    } catch (err) {
+      const path = `/v2/${target.scope === 'group' ? 'groups' : 'users'}/${target.targetId}/messages/${messageId}`;
+      if (response.empty && err instanceof ApiError && err.httpStatus === 200 && err.path === path
+          && err.message.startsWith('开放平台响应格式异常')) return;
+      throw err;
+    }
+  }
   private readonly account: ResolvedQQBotAccount;
   private readonly runtime: PluginRuntime;
   readonly log: PluginLogger;
@@ -263,7 +283,18 @@ export class QQBotGateway {
         accountId: account.accountId,
       }),
       tokenPrefetch: 'sync',
-      logger: this.log,
+      logger: {
+        info: (message, meta) => this.log.info(message, meta),
+        warn: (message, meta) => this.log.warn(message, meta),
+        error: (message, meta) => this.log.error(message, meta),
+        debug: (message, meta) => {
+          const response = this.recallResponse.getStore();
+          if (response && message.startsWith('[qqbot:api] <<< Body: ')) {
+            response.empty = message === '[qqbot:api] <<< Body: ';
+          }
+          this.log.debug(message, meta);
+        },
+      },
       // SDK 1.1.0 默认无限重连 → 显式给回有限预算（见 RECONNECT_MAX_ATTEMPTS）
       reconnect: { maxAttempts: RECONNECT_MAX_ATTEMPTS },
     });
@@ -876,7 +907,7 @@ export class QQBotGateway {
       );
     };
 
-    const storeEntry = (msg: MessageResponse, content: string, target: { scope: string; targetId?: string }, mediaKind?: string): void => {
+    const storeEntry = (msg: MessageResponse, content: string, target: { scope: string; targetId?: string }, mediaKind?: string, recallType = mediaKind ?? 'text'): void => {
       // 出站 id 先登记回声表（不依赖 ext_info.ref_idx 是否返回），
       // 供 inboundGuard 识别平台回投的 bot 自身消息
       recordOutboundMessageId(accountId, msg.id);
@@ -890,6 +921,8 @@ export class QQBotGateway {
           : mediaKind === 'file' ? '[文件]'
           : `[${mediaKind}]`;
       }
+
+      recordRecall(accountId, appId, target, msg.id, finalContent, recallType);
 
       // rolling 历史模式：群出站记入 historyBuffer（isBot 标记，
       // 供"裁剪到最后一条 bot 发言"定位；historyLimit=0 或 room_event 群
@@ -944,7 +977,7 @@ export class QQBotGateway {
         // 与 sendMedia 路径同等对待——漏登记会让 bot 自己的媒体消息被
         // inboundGuard 当成用户来信。
         logTx('media', opts.target, result);
-        storeEntry(result, '', opts.target);
+        storeEntry(result, '', opts.target, undefined, 'media');
         return result;
       }
       if (opts.content !== undefined || opts.markdown) {
@@ -962,7 +995,8 @@ export class QQBotGateway {
       const msg = (result as any).message as MessageResponse | undefined;
       if (msg) {
         logTx(MEDIA_KIND_BY_TYPE.get(params.fileType) ?? 'media', params.target ?? {}, msg);
-        storeEntry(msg, '', params.target ?? { scope: '' }, params.mediaKind);
+        const kind = MEDIA_KIND_BY_TYPE.get(params.fileType) ?? 'media';
+        storeEntry(msg, '', params.target ?? { scope: '' }, params.mediaKind, kind);
       }
       return result;
     };
@@ -981,6 +1015,7 @@ export class QQBotGateway {
       session.complete = async (): Promise<any> => {
         const result = await this.withContact(opts.target, () => origComplete());
         recordOutboundMessageId(accountId, result?.id);
+        recordRecall(accountId, appId, opts.target, result?.id, lastContent, 'text');
         if (result?.ext_info?.ref_idx) {
           getPersistedRefIndexStore(accountId).set(result.ext_info.ref_idx, {
             messageId: result.id, content: lastContent, senderId: appId, senderName,

@@ -297,12 +297,14 @@ async function main() {
 
   // ── 内联按钮作用域（capabilities.inlineButtons）────────────────────
 
-  await test('按钮关闭时 messageToolHints 返回 []（上游明确要求）', () => {
+  await test('按钮关闭时只保留撤回提示', () => {
     const cfg = {
       channels: { qqbot: { capabilities: { inlineButtons: 'off' } } },
     };
     const hints = qqbotAgentPromptAdapter.messageToolHints({ cfg: cfg as never, accountId: null });
-    assert.deepStrictEqual(hints, [], '按钮关闭时不得给任何按钮指导');
+    assert.equal(hints.length, 1);
+    assert.match(hints[0], /unsend/);
+    assert.doesNotMatch(hints[0], /button/i);
   });
 
   await test('按钮关闭时 messageToolCapabilities 不再声明 inlineButtons', () => {
