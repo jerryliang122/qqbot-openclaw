@@ -12,6 +12,7 @@ import { qqbotDoctor } from './diagnostics.js';
 import { qqbotSetupWizard } from './setup/surface.js';
 import { qqbotLogin } from './setup/login.js';
 import { createQQBotPluginBase } from './plugin-base.js';
+import { qqbotMessageActions } from './message-actions.js';
 import { qqbotMessageAdapter } from './message-adapter.js';
 import { qqbotDirectoryAdapter } from './directory-adapter.js';
 import { qqbotResolverAdapter } from './resolver-adapter.js';
@@ -173,6 +174,7 @@ export const qqbotPlugin = createChatChannelPlugin({
     config: qqbotConfigAdapter,
 
     message: qqbotMessageAdapter,
+    actions: qqbotMessageActions,
     messaging: qqbotMessagingAdapter,
     directory: qqbotDirectoryAdapter,
     resolver: qqbotResolverAdapter,

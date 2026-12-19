@@ -707,6 +707,8 @@ const REQUIRED_SHARED_KEYS: Array<[string, string]> = [
   ['src/features/ingress-queue.ts', 'ingressQueue.initRetryStates'],
   ['src/features/ingress-queue.ts', 'ingressQueue.handlers'],
   ['src/features/msgid-cache.ts', 'msgidCache.cache'],
+  ['src/features/recall-store.ts', 'recall.entries'],
+  ['src/features/recall-store.ts', 'recall.pending'],
   ['src/features/outbound-echo-store.ts', 'outboundEchoStore.seen'],
   ['src/features/proactive-budget.ts', 'proactiveBudget.counters'],
   ['src/features/proactive.ts', 'proactiveKnownUsers.ledger'],

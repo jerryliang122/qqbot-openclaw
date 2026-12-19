@@ -105,7 +105,7 @@ export const qqbotAgentPromptAdapter = {
    * core 把返回值原样追加到 system prompt 的 `### message tool` 段末尾
    * （`resolveChannelMessageToolHints` → `normalizeStringEntries`）。
    *
-   * ⚠️ **账号关闭按钮时必须返回 `[]`**（上游明确要求）——否则模型会拿到
+   * ⚠️ **账号关闭按钮时必须省略按钮指导**（上游明确要求）——否则模型会拿到
    * 「可以用按钮」的指导，却发不出按钮。按钮是否关闭的判据是
    * **账号级配置** `capabilities.inlineButtons`（见
    * `resolveQQBotInlineButtonsScope`），与出站渲染侧**同一份结论**。
@@ -115,11 +115,12 @@ export const qqbotAgentPromptAdapter = {
    * 会话级收窄由出站渲染侧（`renderPresentation`）执行。
    */
   messageToolHints: ({ cfg, accountId }: { cfg?: OpenClawConfig; accountId?: string | null }) => {
+    const recall = 'QQ: unsend only your own message by platform messageId in this chat. If needed, read returns the target and your recent sends (120s) only.';
     if (resolveQQBotInlineButtonsScope(cfg as OpenClawConfig, accountId) === 'off') {
       // 按钮已关闭 ⇒ 不给任何按钮指导（上游要求）
-      return [];
+      return [recall];
     }
-    return [...QQ_INLINE_BUTTON_HINTS];
+    return [...QQ_INLINE_BUTTON_HINTS, recall];
   },
 
   /**
@@ -147,7 +148,7 @@ export const qqbotAgentPromptAdapter = {
    * **大体可用但非全支持**，模型应把按钮当作锦上添花而非依赖项。
    *
    * 账号把按钮关掉（`capabilities.inlineButtons: "off"`）时**不声明**该能力——
-   * 与 `messageToolHints` 的 `[]` 同源，避免「提示词说有按钮、发不出去」。
+   * 与 `messageToolHints` 的按钮开关同源，避免「提示词说有按钮、发不出去」。
    *
    */
   messageToolCapabilities: ({ cfg, accountId }: { cfg?: OpenClawConfig; accountId?: string | null }) => {
