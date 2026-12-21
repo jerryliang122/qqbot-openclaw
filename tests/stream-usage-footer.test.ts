@@ -401,7 +401,7 @@ async function runDispatch(opts: {
   } as any;
 
   const gw = installFakeGateway({ failSendText: opts.failSendText, failSecondUpdate: opts.failSecondUpdate });
-  await dispatchToOpenClaw(ctx, msg, account, runtime);
+  await dispatchToOpenClaw(ctx, msg, account, runtime, undefined, { legacyProgress: true });
   return gw;
 }
 

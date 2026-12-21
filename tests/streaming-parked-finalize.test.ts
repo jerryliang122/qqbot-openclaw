@@ -385,6 +385,7 @@ function installFakeGateway(opts: { failFirstTextSend?: boolean; failFirstMediaS
  * 返回 captured 供 dispatch 返回后继续模拟框架投递（issue #80 场景的关键）。
  */
 async function runDispatch(opts: {
+  nativeProgress?: boolean;
   streaming: false | { mode: string; sendMode?: 'static' };
   simulate: (captured: CapturedDispatch) => Promise<void>;
   ctxSignal?: AbortSignal;
@@ -437,6 +438,7 @@ async function runDispatch(opts: {
     config: {
       deliverDebounce: { enabled: false },
       streaming: opts.streaming,
+      ...(opts.nativeProgress ? { replyMode: 'progress' } : {}),
     },
   } as any;
 
@@ -444,11 +446,64 @@ async function runDispatch(opts: {
     failFirstTextSend: opts.failFirstTextSend,
     failFirstMediaSend: opts.failFirstMediaSend,
   });
-  await dispatchToOpenClaw(ctx, msg, account, runtime);
+  await dispatchToOpenClaw(ctx, msg, account, runtime, undefined, { legacyProgress: !opts.nativeProgress });
   return { sentTexts, sentMedia, botCardTexts, streamSessions, events, captured };
 }
 
 group('Part 2: dispatch 层（端到端）');
+
+await test('native progress: deduplicate commentary and deliver final without a stream', async () => {
+  const { sentTexts, streamSessions } = await runDispatch({
+    nativeProgress: true, streaming: false,
+    simulate: async ({ replyOptions, delivery }) => {
+      assert.equal(replyOptions?.onPartialReply, undefined);
+      assert.equal(replyOptions?.commentaryPayloadsEnabled, true);
+      assert.equal(replyOptions?.disableBlockStreaming, true);
+      for (const text of ['first', 'first', 'second']) {
+        await delivery?.deliver?.({ text, isCommentary: true }, { kind: 'block' });
+      }
+      await delivery?.deliver?.({ text: 'answer' }, { kind: 'final' });
+    },
+  });
+  assert.deepEqual(sentTexts, ['first', 'second', 'answer']);
+  assert.equal(streamSessions.length, 0);
+});
+
+await test('native progress: failed commentary does not suppress final', async () => {
+  const { sentTexts } = await runDispatch({
+    nativeProgress: true, streaming: false, failFirstTextSend: true,
+    simulate: async ({ delivery }) => {
+      await delivery?.deliver?.({ text: 'answer', isCommentary: true }, { kind: 'block' });
+      await delivery?.deliver?.({ text: 'answer' }, { kind: 'final' });
+    },
+  });
+  assert.deepEqual(sentTexts, ['answer']);
+});
+
+await test('native progress: cancellation drops late commentary', async () => {
+  const ac = new AbortController();
+  const { sentTexts } = await runDispatch({
+    nativeProgress: true, streaming: false, ctxSignal: ac.signal,
+    simulate: async ({ delivery }) => {
+      ac.abort();
+      await delivery?.deliver?.({ text: 'late', isCommentary: true }, { kind: 'block' });
+    },
+  });
+  assert.deepEqual(sentTexts, []);
+});
+
+await test('native progress: commentary receipt and repeated final', async () => {
+  const { sentTexts } = await runDispatch({
+    nativeProgress: true, streaming: false,
+    simulate: async ({ delivery }) => {
+      const receipt = await delivery?.deliver?.({ text: 'same', isCommentary: true }, { kind: 'block' });
+      assert.equal(receipt?.visibleReplySent, true);
+      assert.ok(receipt?.messageIds?.length);
+      await delivery?.deliver?.({ text: 'same' }, { kind: 'final' });
+    },
+  });
+  assert.deepEqual(sentTexts, ['same']);
+});
 
 await test('issue #80 复现：提前收尾后长跑投递 → 前置消息与终稿全部送达', async () => {
   const { sentTexts, captured } = await runDispatch({

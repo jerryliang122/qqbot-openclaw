@@ -12,6 +12,7 @@ import { DeliverDebouncer } from '../outbound/debounce.js';
 import { deliverAskUser } from '../features/question-flow.js';
 
 interface ReplyDeliveryOptions {
+  commentaryEnabled?: boolean;
   account: ResolvedQQBotAccount;
   qualifiedTarget: string;
   replyToId: string;
@@ -147,7 +148,36 @@ export function createReplyDelivery(options: ReplyDeliveryOptions) {
     return result;
   };
 
+  // Commentary has its own receipt. It must not close progress cards, debounce
+  // into a final, or count as successful final delivery in the failure fallback.
+  const commentarySeen = new Set<string>();
+  const deliverCommentary = async (payload: DeliverPayload, info?: DeliverInfo): Promise<DeliveryResult | undefined> => {
+    const text = payload.text?.trim();
+    if (!options.commentaryEnabled || combinedAbortSignal.aborted || !text || commentarySeen.has(text)) {
+      return { visibleReplySent: false, suppression: { reason: 'no_visible_result' } };
+    }
+    commentarySeen.add(text);
+    const scope = createSyncDeliveryScope({
+      ...deliverCtx,
+      debouncer: undefined,
+      sendText: (to, body) => sendText({ to, text: body, accountId: account.accountId, replyToId, account }),
+    });
+    try {
+      await deliverReply({ text }, info, scope.ctx);
+      const result = scope.resolve();
+      if (result?.visibleReplySent) deliveredTexts.add(text);
+      else dlog?.warn('commentary delivery unconfirmed');
+      return result;
+    } catch {
+      dlog?.warn('commentary delivery failed');
+      return scope.resolve();
+    }
+  };
+
   const deliverHandler = async (payload: DeliverPayload, info?: DeliverInfo): Promise<DeliveryResult | undefined> => {
+    if (payload.isCommentary && !payload.isError && !payload.audioAsVoice && !resolveMediaUrls(payload).length) {
+      return deliverCommentary(payload, info);
+    }
     const delivery = createSyncDeliveryScope(deliverCtx);
     try {
       await deliverPayloadOnce(payload, info, delivery);
