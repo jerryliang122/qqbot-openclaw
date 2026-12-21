@@ -1,3 +1,4 @@
+import { planReplyMigration } from './reply-mode.js';
 import type { OpenClawConfig } from 'openclaw/plugin-sdk/config-contracts';
 import { DEFAULT_ACCOUNT_ID, listQQBotAccountIds, resolveQQBotAccount, resolveGroupConfigFromAccount, resolveGroupToolPolicyConfig } from './config.js';
 import { foldQqbotDmPolicy, resolveQqbotAccessPolicy } from './middleware/access-policy.js';
@@ -70,6 +71,15 @@ export const qqbotDoctor = {
     if (c && (!ids.size || c.clientSecret || c.clientSecretFile)) ids.add(DEFAULT_ACCOUNT_ID);
     const warnings = [...ids].flatMap(accountId =>
       accountWarnings({ cfg, accountId }).map(note => 'channels.qqbot (' + accountId + '): ' + note));
+    function preview(account: QQBotAccountConfig, path: string) {
+      const mode = planReplyMigration(account);
+      if (mode === undefined) return;
+      warnings.push(mode === null
+        ? path + '.streaming: unknown settings, review manually.'
+        : path + '.streaming is deprecated. Run openclaw doctor --fix to use replyMode=' + mode);
+    }
+    if (c) preview(c, 'channels.qqbot');
+    for (const [id, account] of Object.entries(c?.accounts ?? {})) preview(account, 'channels.qqbot.accounts.' + id);
     const legacy = cfg.plugins?.entries?.qqbot?.config;
     if (legacy?.appId || legacy?.clientSecret) warnings.push('Move ignored plugins.entries.qqbot.config credentials to channels.qqbot.');
     return warnings;
@@ -81,6 +91,12 @@ export const qqbotDoctor = {
     // Never drop the final entry, even if blank. Empty lists admit everyone.
     function repair(account: QQBotAccountConfig, path: string) {
       const next = { ...account };
+      const mode = planReplyMigration(account);
+      if (mode) {
+        next.replyMode = mode;
+        delete next.streaming;
+        changes.push(path + '.streaming migrated to replyMode=' + mode);
+      }
       for (const key of ['allowFrom', 'groupAllowFrom'] as const) {
         const entries = account[key];
         if (Array.isArray(entries) && new Set(entries).size < entries.length) {

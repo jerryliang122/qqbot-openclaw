@@ -1005,30 +1005,19 @@ The whole `channels.qqbot.stt` block is **deprecated and ignored** (legacy crede
 - Set `enabled: false` to disable (default: `true`)
 - When configured, AI can generate and send voice messages
 
-#### Streaming Replies — C2C private chat only
+#### Private chat reply modes
 
-The bot can stream its reply progressively (typewriter effect) via QQ's streaming API. Group chats do not support streaming (platform constraint). Disabled unless configured.
+Set `"replyMode": "progress"` in `channels.qqbot` or the relevant `accounts.<id>`.
 
-```json
-{
-  "channels": {
-    "qqbot": {
-      "streaming": {
-        "mode": "partial",
-        "sendMode": "stream"
-      }
-    }
-  }
-}
-```
+| replyMode | What appears in QQ |
+|---|---|
+| `stream` | Live typewriter updates for each segment |
+| `progress` | Complete progress messages followed by the final reply |
+| `final` | Only the final answer |
 
-| Field | Default | Description |
-|-------|---------|-------------|
-| `mode` | *(unset = off)* | `"partial"` enables streaming reception; `"off"` disables |
-| `sendMode` | `"stream"` | `"stream"` — QQ streaming printer (typewriter; **one segment = one message**: every assistant message the model produces in a turn — pre-tool text, post-tool answer — is delivered as its own message, verbatim, never spliced mid-text; a tool call ends the current segment but not the turn). `"static"` — accumulate while the model generates, then send one complete message at the end (no typewriter) |
+Manual configuration defaults to `final`. Setup selects `stream` for new accounts and preserves existing choices. Group chats keep ordinary delivery.
 
-- Streaming replies (`session.update` frames) still consume the passive-reply quota of the triggering message
-- On stream errors the controller falls back to a single static message automatically
+Legacy `streaming` settings still work. Run `openclaw doctor` to review warnings and `openclaw doctor --fix` to apply migration and other recommended repairs. Disabled streaming maps to `final`. Enabled streaming maps to `progress` for `sendMode: "static"` and to `stream` otherwise. An explicit `replyMode` takes precedence.
 
 #### Progress Card (进度卡片) — checklist snapshots in chat
 

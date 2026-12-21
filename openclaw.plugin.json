@@ -395,10 +395,15 @@
               }
             }
           },
+          "replyMode": {
+            "type": "string",
+            "enum": ["stream", "progress", "final"],
+            "description": "私聊回复方式：stream 打字机，progress 过程说明和最终回复，final 仅最终回复"
+          },
           "streaming": {
             "type": "object",
             "additionalProperties": false,
-            "description": "流式消息配置（仅 C2C 私聊支持流式 API）",
+            "description": "已弃用，请使用 replyMode",
             "properties": {
               "mode": {
                 "type": "string",
@@ -861,10 +866,15 @@
                     }
                   }
                 },
+                "replyMode": {
+                  "type": "string",
+                  "enum": ["stream", "progress", "final"],
+                  "description": "私聊回复方式：stream 打字机，progress 过程说明和最终回复，final 仅最终回复"
+                },
                 "streaming": {
                   "type": "object",
                   "additionalProperties": false,
-                  "description": "流式消息配置（仅 C2C 私聊支持流式 API）",
+                  "description": "已弃用，请使用 replyMode",
                   "properties": {
                     "mode": {
                       "type": "string",
@@ -1019,9 +1029,13 @@
           "label": "支持 Markdown",
           "help": "默认 true。关闭后按纯文本（msg_type=0）发送，同时消息引用改为带引用原文的引用块。"
         },
+        "replyMode": {
+          "label": "私聊回复方式",
+          "help": "stream 打字机，progress 过程说明和最终回复，final 仅最终回复"
+        },
         "streaming": {
-          "label": "流式消息",
-          "help": "仅 C2C 私聊支持 QQ 流式 API。mode=partial 开启打字机效果；sendMode=static 则结束时整条发送。"
+          "label": "旧版流式配置（已弃用）",
+          "help": "请使用 replyMode，可运行 openclaw doctor --fix 迁移。"
         },
         "progressCard": {
           "label": "进度卡片",
