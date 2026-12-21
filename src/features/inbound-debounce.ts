@@ -86,9 +86,10 @@
  * 不在入队时返回，而是等到该项所在 batch 的 dispatch 完成才 resolve——
  * SDK 的 handleInboundMessage 并发执行（onMessage 不 await），held-open
  * 的中间件链不会阻塞其他消息；typing 中间件的续期 timer 恰好活到 turn
- * 结束（与防抖前行为一致）。非载体项在 flush 开始时先 resolve（它们的
- * typing 实例立即退场，只留载体一个续期源，避免 N 条消息 N 个 typing
- * 推送烧配额）。deferred 在 onError / onCancel 也必须 resolve，否则
+ * 结束。框架防抖链继承首个入队项的异步上下文，提前完成该项会释放
+ * webhook 根任务，令会话准入抛出 GatewayDrainingError。合并只停止
+ * 非载体的 typing 续期，所有项都等到 dispatch 完成。
+ * deferred 在 onError / onCancel 也必须 resolve，否则
  * handleMessage 永久挂起。
  *
  * per-message 记账（msgid-cache 被动锚点登记、recordKnownUser、群模式
@@ -373,14 +374,16 @@ function getOrCreateDebouncer(item: C2CInboundDebounceItem, initialDebounceMs: n
       //    捕获，issue #156；平台 timestamp 是 RFC3339、官方示例精度只到秒且不保证投递顺序，
       //    仅作最后回落），
       //    与群路径同源共用 `arrival-stamp.ts`。
-      // 3. 非载体项的完成信号立即 resolve——它们的 typing 中间件实例
-      //    退场，只留载体一个续期源（Sourcery 意见 6）。
       const entry = entryHolder.current;
       for (const i of rawItems) entry?.keys.delete(buildC2CDebounceKey(i));
       const items = rawItems.length > 1
         ? [...rawItems].sort((a, b) => localArrivalMs(a) - localArrivalMs(b))
         : rawItems;
-      if (items.length > 1) settleItems(items.slice(0, -1));
+      // 到达顺序与入队顺序可能不同。只让最后一条续期，保留所有入站根任务。
+      for (let i = 0; i < items.length - 1; i++) {
+        const stopTyping = items[i]!.ctx.state.stopC2CTyping;
+        if (typeof stopTyping === 'function') stopTyping('merged into another message');
+      }
 
       // admission（放行）与 completion（typing 续命）解耦（2026-10-16 修复）：
       // 框架 debouncer 的同 key 任务链持有到 onFlush 返回的 admission settle
@@ -431,7 +434,7 @@ function getOrCreateDebouncer(item: C2CInboundDebounceItem, initialDebounceMs: n
           );
           await dispatchItem({ ...last, ctx: buildMergedCarrier(items) }, { onTurnSubmitted: admit });
         } finally {
-          // 载体项在 dispatch 完成后 resolve：其 typing 链活到 turn 结束
+          // 派发结束后统一释放所有消息，包括防抖链继承的根任务
           settleItems(items);
           admit();
         }

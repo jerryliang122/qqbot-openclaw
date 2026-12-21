@@ -450,6 +450,36 @@ await test('窗口内「文件 + 文字」→ 单次 dispatch，合并 body，�
   assert.equal(ctxPayload.media[0].kind, 'document');
 });
 
+await test('文件 + 文本合并只停止首条 typing，两个 webhook 根任务均保留到派发结束', async () => {
+  const { runDetachedWebhookWork } = await import('openclaw/plugin-sdk/webhook-request-guards');
+  const gate = Promise.withResolvers<void>();
+  const scenario = setupScenario({ debounceMs: W }, gate.promise);
+  const file = makeC2CMsgAndCtx({
+    assembledBody: { webBody: '[文件]', agentBody: '[文件]', rawBody: '' },
+  });
+  const text = makeC2CMsgAndCtx({
+    content: '总结', assembledBody: { webBody: '总结', agentBody: '总结', rawBody: '总结' },
+  });
+  const stopped: number[] = [];
+  const released: number[] = [];
+  const tasks = [file, text].map((item, index) => {
+    item.ctx.state.stopC2CTyping = () => stopped.push(index);
+    return runDetachedWebhookWork(async () => {
+      await fire(scenario, item);
+    }).finally(() => released.push(index));
+  });
+  try {
+    await keepAlive(sleep(W + 100));
+    assert.equal(scenario.captured.length, 1);
+    assert.deepEqual(released, [], '提前释放首条 webhook 根会触发 GatewayDrainingError');
+    assert.deepEqual(stopped, [0]);
+  } finally {
+    gate.resolve();
+    await keepAlive(Promise.all(tasks));
+  }
+  assert.deepEqual(released.sort(), [0, 1]);
+});
+
 await test('单条消息 → 原样直发（无分节头，body 不变）', async () => {
   const scenario = setupScenario({ debounceMs: W });
   const one = makeC2CMsgAndCtx({
