@@ -235,26 +235,10 @@ export interface QQBotAccountConfig {
    * 文件与伴随文字组成一个 turn。
    */
   inboundDebounce?: InboundDebounceConfig;
-  /**
-   * 是否启用流式消息（默认 false）
-   * 启用后，AI 的回复会以流式形式逐步显示在 QQ 聊天中，
-   * 用户可以看到文字逐字出现的打字机效果。
-   *
-   * 兼容布尔值和对象格式，对齐框架 schema：
-   *   - true / false         旧版布尔格式（自动转换为对象）
-   *   - { mode: "partial" }  开启（对齐 StreamingMode.partial）
-   *   - { mode: "off" }      关闭
-   *
-   * 注意：仅 C2C（私聊）支持流式消息 API。
-   *
-   * sendMode 控制文本下发通道（仅 mode="partial" 时生效）：
-   *   - "stream"  QQ 流式打印机（默认）：同一条消息内容不断变长，打字机效果
-   *   - "static"  流结束时用一条普通 sendText 发送完整文本：无打字机，
-   *               partial 接收逻辑（状态机/串行/去重）保持不变，仅替换下发通道。
-   *               适合不想要打字机效果、只想收到一条完整回复的场景。
-   */
+  replyMode?: import('./reply-mode.js').QQBotReplyMode;
+  /** @deprecated Use replyMode. */
   streaming?: {
-    mode: 'partial' | 'off';
+    mode?: 'partial' | 'off';
     sendMode?: 'stream' | 'static';
   };
   /**

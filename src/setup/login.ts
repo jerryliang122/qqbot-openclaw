@@ -166,7 +166,7 @@ export async function qqbotLogin({
       clientSecret: parsed.clientSecret,
     });
     Object.assign(cfg, result);
-    // 对齐 setup：写入默认 streaming/dmPolicy
+    // 对齐 setup：写入默认 replyMode/dmPolicy
     const withDefaults = applyAccountDefaults(cfg as any, key);
     Object.assign(cfg, withDefaults);
     await persistAuthConfig(runtime, cfg, 'restart');
@@ -191,7 +191,7 @@ export async function qqbotLogin({
       clientSecret: cred.appSecret,
     });
     Object.assign(cfg, next);
-    // 对齐 setup：写入默认 streaming/dmPolicy，扫码用户加入白名单
+    // 对齐 setup：写入默认 replyMode/dmPolicy，扫码用户加入白名单
     const withDefaults = applyAccountDefaults(cfg as any, key, cred.userOpenid);
     Object.assign(cfg, withDefaults);
   }

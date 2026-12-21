@@ -1,3 +1,4 @@
+import { resolveReplyMode } from '../reply-mode.js';
 /**
  * 消息转发 — 入站消息 → OpenClaw AI
  *
@@ -930,11 +931,7 @@ function createStreamingController(
     return null;
   }
 
-  // sendMode: 默认 'stream'（QQ 流式打印机），可选 'static'（普通 sendText 收尾）
-  const streamingCfg = account.config?.streaming as
-    | { sendMode?: 'stream' | 'static' }
-    | undefined;
-  const sendMode = streamingCfg?.sendMode === 'static' ? 'static' : 'stream';
+  const sendMode = resolveReplyMode(account.config) === 'progress' ? 'static' : 'stream';
 
   // 普通消息通道（sendText）：
   // - static 模式：finalize 收尾时用一条普通 sendText 发完整文本（主通道）；

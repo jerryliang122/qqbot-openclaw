@@ -1,3 +1,4 @@
+import { resolveReplyMode } from '../reply-mode.js';
 /**
  * QQ Bot 流式消息控制器
  *
@@ -883,8 +884,7 @@ export function shouldUseStreaming(
   targetScope: 'c2c' | 'group' | 'channel',
 ): boolean {
   if (targetScope !== 'c2c') return false;
-  const streaming = account.config?.streaming;
-  return !!streaming && streaming.mode !== 'off';
+  return resolveReplyMode(account.config) !== 'final';
 }
 
 /** 框架回调只负责分段。信号也传入队列，执行时重新检查取消状态。 */

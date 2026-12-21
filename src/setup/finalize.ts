@@ -100,7 +100,10 @@ export function applyAccountDefaults(cfg: OpenClawConfig, accountId: string, use
   const next = { ...cfg, channels: { ...cfg.channels } };
   const qqbot = { ...(next.channels?.qqbot as Record<string, unknown> ?? {}) } as Record<string, unknown>;
 
-  const defaults: Record<string, unknown> = { streaming: { mode: 'partial' }, dmPolicy: 'allowlist', mediaMaxMb: 200 };
+  const current = accountId === DEFAULT_ACCOUNT_ID ? qqbot
+    : (qqbot.accounts as Record<string, Record<string, unknown>> | undefined)?.[accountId];
+  const defaults: Record<string, unknown> = { dmPolicy: 'allowlist', mediaMaxMb: 200 };
+  if (current?.replyMode === undefined && current?.streaming === undefined) defaults.replyMode = 'stream';
   if (userOpenid) defaults.allowFrom = [userOpenid];
 
   if (accountId === DEFAULT_ACCOUNT_ID) {

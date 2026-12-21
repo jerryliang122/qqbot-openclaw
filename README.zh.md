@@ -829,30 +829,19 @@ channels.qqbot.groups.<id>.mode / unmentionedInbound    （群级，最高）
 - 设置 `enabled: false` 可禁用（默认：`true`）
 - 配置后，AI 可生成并发送语音消息
 
-#### 流式回复 — 仅 C2C 私聊
+#### 私聊回复方式
 
-通过 QQ 流式接口逐段下发回复（打字机效果）。群聊不支持流式（平台限制）。未配置即关闭。
+在 `channels.qqbot` 或对应的 `accounts.<id>` 中设置 `"replyMode": "progress"`。
 
-```json
-{
-  "channels": {
-    "qqbot": {
-      "streaming": {
-        "mode": "partial",
-        "sendMode": "stream"
-      }
-    }
-  }
-}
-```
+| replyMode | QQ 中的显示效果 |
+|---|---|
+| `stream` | 打字机效果，逐段实时更新 |
+| `progress` | 分条发送完整的过程说明和最终回复 |
+| `final` | 只发送最终正文 |
 
-| 字段 | 默认 | 说明 |
-|------|------|------|
-| `mode` | *（未配置 = 关闭）* | `"partial"` 开启流式接收；`"off"` 关闭 |
-| `sendMode` | `"stream"` | `"stream"` — QQ 流式打印机（打字机；**一段 = 一条消息**：模型在一轮里产出的每段 assistant 消息各成一条消息，内容原样送达、互不重叠，绝不跨段截断拼接；工具调用只封口当前段、不结束整轮）。`"static"` — 生成期间只累积，结束时一条完整消息发出（无打字机） |
+手工配置省略时默认 `final`。首次绑定默认写入 `stream`，重新绑定保留已有选择。群聊沿用普通投递。
 
-- 流式分片（`session.update`）仍消耗触发消息的被动回复配额
-- 流式出错时控制器自动降级为单条静态消息
+旧版 `streaming` 仍可用。运行 `openclaw doctor` 查看提示，`openclaw doctor --fix` 应用迁移及其他建议修复。`mode: "off"` 映射为 `final`，其余启用配置中 `sendMode: "static"` 映射为 `progress`，其他映射为 `stream`。新旧字段同时存在时优先使用 `replyMode`。
 
 #### 正在输入指示器（typing）— 仅 C2C 私聊
 
