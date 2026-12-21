@@ -56,6 +56,9 @@ import { getAdapters } from '../adapter/resolve.js';
 import { resolveGroupConfigFromAccount } from '../config.js';
 import { captureLocalArrivalMs } from './arrival-stamp.js';
 import { buildIngressPayload, type QQBotIngressPayload } from './ingress-payload.js';
+// 静态 import 无环：group-abort-cancel 不再 value-import 本模块（结算通道经
+// port 参数注入），取消的调度在入队**成功后**（见 enqueueGroupInbound）。
+import { scheduleGroupAbortCancellation } from './group-abort-cancel.js';
 
 /** 插件 id（同时是队列的 channelId——core 按插件隔离队列） */
 const PLUGIN_ID = 'openclaw-qqbot';
@@ -444,6 +447,10 @@ export function getIngressAccount(
  *
  * 返回 false = 入队失败 ⇒ 调用方（enqueueDurableGroupInbound）按 #153 决策
  * 直发交框架队列——宁可失去耐久性，不可丢消息。
+ *
+ * 入队成功后，若载荷是**潜在中断请求**（`abortPending`，入队时同步冻结），
+ * fire-and-forget 调度**入队后授权**（不 await——enqueue 热路径零 await 契约；
+ * 闸门在调度器同步举起的段里举起，同 账号+群 的派发由组批器等闸暂缓）。
  */
 export async function enqueueGroupInbound(
   runtime: PluginRuntime,
@@ -459,13 +466,31 @@ export async function enqueueGroupInbound(
       laneKey: buildIngressLaneKey(accountId, payload.groupOpenid),
     });
     handle.wake();
-    return true;
   } catch (err) {
     log?.error(
       `[ingress] 入队失败 account=${accountId} msgId=${payload.messageId}: ${err instanceof Error ? err.message : String(err)}`,
     );
     return false;
   }
+  // ── 经授权中断（issue #263 任务 C；裁定修订）──
+  //
+  // 授权必须在**入队之后**：enqueue 热路径保持零 await、零动态 import
+  // （group-merge-window.ts 三条历史教训；契约冻结于 command-intake.ts 与
+  // src/features/README.md）。中断候选的**同步识别**已在 buildIngressPayload
+  // 冻结为 payload.abortPending（独立批次边界）；这里在入队成功后异步调度
+  // 授权取消：调度器同步举闸 → 有界超时授权 → 授权完成前不取消 → finally
+  // 落闸。调度器永不 reject（异常折算 fail-closed），闸门按 账号+群 维度。
+  // 实现收口在 ./group-abort-cancel.ts。
+  if (payload.abortPending === true) {
+    void scheduleGroupAbortCancellation({
+      payload,
+      runtime,
+      accountId,
+      queue: handle.queue,
+      log,
+    });
+  }
+  return true;
 }
 
 /**
@@ -526,35 +551,12 @@ export async function enqueueDurableGroupInbound(params: {
     receivedAtMs: captureLocalArrivalMs(ctx),
     cfg,
   });
-  // ── 经授权中断的入队期取消（issue #263 任务 C）──
+  // ── 经授权中断（issue #263 任务 C；裁定修订）──
   //
-  // 必须在**入队前**授权并取消：这是唯一能赶上「已领取未提交」窗口的时机
-  // （派发期处理时，中断前的批次早已越过派发过滤点）。范围严格限定：
-  // 同账号+同群+同发送者+到达早于中断+普通消息；授权异常/未授权 ⇒ 一行
-  // 不删（fail-closed）。实现收口在 `./group-abort-cancel.ts`。
-  //
-  // 动态 import：group-abort-cancel 静态 import 本模块（getIngressAccount
-  // 等），此处动态载入解环（与 resolveDispatchHandler 同款手法）。
-  try {
-    const { runGroupAbortCancellation } = await import('./group-abort-cancel.js');
-    const outcome = await runGroupAbortCancellation({
-      payload,
-      runtime,
-      accountId: account.accountId,
-      log,
-    });
-    if (outcome.evaluated) {
-      log?.debug(
-        `[ingress] abort intake processed account=${account.accountId} cancelled=${outcome.cancelled} deleted=${outcome.cancelledRowIds.length} kept=${outcome.keptRowIds.length}${outcome.reason ? ` reason=${outcome.reason}` : ''}`,
-      );
-    }
-  } catch (err) {
-    // 取消路径任何异常都不得阻断入队：中断行本身必须继续投递交核心裁决
-    // ⇒ fail-closed 语义（没删任何行 ≡ 保留全部待提交消息）。
-    log?.warn(
-      `[ingress] 中断取消处理失败（保留全部待提交消息，继续入队）account=${account.accountId}: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
+  // 入队路径本身不再做授权/取消（动态 import + await 已按裁定移除——那是
+  // group-merge-window.ts:7-18 明文禁止的形态）。中断候选的同步识别与批次
+  // 边界冻结在 buildIngressPayload 内（payload.abortPending）；授权取消在
+  // enqueueGroupInbound 入队成功后异步调度（闸门 + 有界超时 fail-closed）。
   const queued = await enqueueGroupInbound(runtime, account.accountId, payload, log);
   return queued ? 'handled' : 'not_applicable';
 }

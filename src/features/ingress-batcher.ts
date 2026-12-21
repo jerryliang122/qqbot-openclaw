@@ -67,7 +67,11 @@ import {
   type QQBotIngressClaim,
   type QQBotIngressLifecycle,
 } from './ingress-queue.js';
-import { isRowCancelledByAbort } from './group-abort-cancel.js';
+import {
+  clearRowCancelledByAbort,
+  isRowCancelledByAbort,
+  waitAbortGateSettled,
+} from './group-abort-cancel.js';
 
 /** 日志缺席时的静默 logger（detached 包裹必须传 logger） */
 const SILENT_INGRESS_LOG: PluginLogger = {
@@ -397,16 +401,27 @@ export async function dispatchClaimedGroupEvent(
   const groupCfg = resolveGroupConfigFromAccount(account, primary.groupOpenid);
   const laneKey = buildIngressLaneKey(handle.accountId, primary.groupOpenid);
 
+  // ⓪ 授权闸门（issue #263 任务 C 裁定修订）：中断请求的授权等待期间，本应
+  // 被取消的批次不得提前提交 ⇒ 同 账号+同群 的派发在此等闸。组批前等一次
+  // （让授权先把 pending 的在范围行直删——直删优先于台账）；组批后再等一次
+  // （覆盖「中断在收集窗口期内到达」的交错——本批已领取的在范围行由授权登记
+  // 台账、下方过滤点结算）。有闸即等、无闸即过；等待受授权超时与硬上限双重
+  // 兜底（见 group-abort-cancel.ts），claim 被 abort 时立即放行。其他群 /
+  // 其他账号完全不受影响（drain 并发跑 claim；闸按 账号+群 维度，绝不全局）。
+  await waitAbortGateSettled(handle.accountId, primary.groupOpenid, lifecycle.abortSignal);
+
   // ① 组批：同 lane 的其它 pending 行
   //
-  // 合批只在「合并开启」且「队首不是旁路项」时发生：
+  // 合批只在「合并开启」且「队首不是旁路 / 中断候选项」时发生：
   // - coalesce.enabled=false ⇒ 语义是"排队但不合并"（每条一个 turn）
   // - 队首是旁路项（斜杠命令 / 控制命令 / keyed 答案 / 独立语音）⇒ 单独成轮
+  // - 队首是潜在中断请求（abortPending，入队时同步冻结）⇒ 独立批次边界，单独成轮
   //
   // 窗口收集：领到队首行后，在**合批窗口**内反复重读 lane backlog，把窗口期内
   // 到达的同群消息并进本批；**收满（maxBatchSize）即发**，不等窗口走完。
   // 窗口时长来自框架 `resolveInboundDebounceMs(cfg,'qqbot')`（默认 0 ⇒ 立即派发）。
-  const batchingEnabled = groupCfg.coalesce.enabled && primary.bypass !== true;
+  const batchingEnabled =
+    groupCfg.coalesce.enabled && primary.bypass !== true && primary.abortPending !== true;
   const maxBatchSize = Math.max(1, groupCfg.coalesce.maxBatchSize ?? DEFAULT_GROUP_MERGE_MAX_BATCH_SIZE);
   let members: BatchMember[] = [{ payload: primary, claim }];
   const extraClaims: QQBotIngressClaim[] = [];
@@ -430,8 +445,9 @@ export async function dispatchClaimedGroupEvent(
         if (claimedIds.has(row.id)) continue;
         const rowDecoded = decodeIngressPayload((row as { payload?: unknown }).payload);
         if (!rowDecoded.ok) continue;
-        // 旁路项不并入本批（它必须单独成轮），且**终止本批收集**（批次分界）
-        if (rowDecoded.payload.bypass === true) {
+        // 旁路项 / 潜在中断请求不并入本批（它们必须单独成轮），且**终止本批
+        // 收集**（批次分界——禁止后续消息跨越中断请求合并进此前批次，裁定 #2）
+        if (rowDecoded.payload.bypass === true || rowDecoded.payload.abortPending === true) {
           boundaryHit = true;
           break;
         }
@@ -455,13 +471,20 @@ export async function dispatchClaimedGroupEvent(
     }
   }
 
+  // ①′ 授权闸门（第二次）：覆盖「中断在收集窗口期内到达」的交错——窗口内
+  // 领下的在范围行此刻可能已被授权登记台账；等闸落定（授权已结算）再走下方
+  // 过滤点，保证「授权完成前不派发、授权完成后立即拦截」。若窗口期内又有
+  // 新中断举闸 ⇒ 这里同样等它落定（它可能是本批成员的更晚 cutoff）。
+  await waitAbortGateSettled(handle.accountId, primary.groupOpenid, lifecycle.abortSignal);
+
   // ② 排序：本地到达时刻（**不是**平台 timestamp）
   members.sort((a, b) => ingressPayloadOrderKey(a.payload) - ingressPayloadOrderKey(b.payload));
 
-  // ②′ 授权中断台账二次过滤（issue #263 任务 C）：入队期取消只能登记
+  // ②′ 授权中断台账二次过滤（issue #263 任务 C）：入队后授权只能登记
   // 「已领取未提交」的行（中断方不持他批 claim token），本批派发前在此
   // 消费台账——命中的成员**不派发**，并用**自己的 claim token** 经官方
-  // delete(claim) 结算；其余成员照常重组派发（混合批次保留其他成员消息）。
+  // delete(claim) 结算（结算后清除台账条目，防同 id 新行误拦）；其余成员
+  // 照常重组派发（混合批次保留其他成员消息）。
   const activeMembers: BatchMember[] = [];
   const cancelledMembers: BatchMember[] = [];
   for (const m of members) {
@@ -469,14 +492,24 @@ export async function dispatchClaimedGroupEvent(
     (isRowCancelledByAbort(rowId) ? cancelledMembers : activeMembers).push(m);
   }
   for (const m of cancelledMembers) {
+    const rowId = m.claim?.id ?? buildIngressQueueId(handle.accountId, m.payload.messageId);
     if (m.claim) {
+      let deleted = false;
       try {
-        await handle.queue.delete({ id: m.claim.id, claim: { token: m.claim.claim.token } });
+        deleted = (await handle.queue.delete({ id: m.claim.id, claim: { token: m.claim.claim.token } })) === true;
       } catch {
-        /* 结算失败不影响主流程：行已被台账拦截不会派发，残留 claim 由
-           recoverStaleClaims 回收 */
+        deleted = false;
+      }
+      if (!deleted) {
+        // 结算失败（token 失配 / 并发）：行保留 ⇒ 租约回收后按原批次重派
+        // （宁迟发不丢）。台账条目同样清除——拦截只此一次，不做无限压制。
+        log?.info(
+          `[ingress] abort-cancel settlement failed msgId=${shortId(m.payload.messageId)} group=${shortId(primary.groupOpenid)} — 行保留，交租约回收后重派`,
+        );
       }
     }
+    // 台账条目结算后立即清除（评审意见）：同 id 的新行不得再被当作已取消
+    clearRowCancelledByAbort(rowId);
     log?.info(
       `[ingress] drop member cancelled by authorized abort msgId=${shortId(m.payload.messageId)} group=${shortId(primary.groupOpenid)}`,
     );

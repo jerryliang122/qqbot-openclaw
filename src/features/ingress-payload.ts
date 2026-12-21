@@ -31,6 +31,7 @@ import type { HistoryEntry, QQBotInboundMessage, ResolvedQuote } from '@tencent-
 import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import type { AssembledBody } from '../dispatch/body-assembler.js';
 import type { ProcessedAttachments } from '../middleware/attachment.js';
+import { evaluateInboundCommandIntake } from './command-intake.js';
 import { isBypassGroupItem } from './group-inbound-shared.js';
 import { groupAuthor, type MemberRole } from './room-moderation.js';
 import type { RoomEventPolicy } from './room-event.js';
@@ -109,6 +110,15 @@ export interface QQBotIngressPayload {
    * 不以准入为依据，取消结论不受影响）。
    */
   channelAdmission?: { admitted: boolean; reason?: string };
+  /**
+   * 潜在中断请求（issue #263 任务 C；裁定修订）：入队时经统一契约**同步**
+   * 判定（清洗后正文命中中断触发词且来源可信），结论冻结进载荷。它是
+   * **独立批次边界**——组批扫描遇到即停止收集（禁止后续消息跨越中断请求
+   * 合并进此前批次），作为队首时单独成轮。**不代表可取消**：取消在入队后
+   * 的异步授权才结算（`group-abort-cancel.ts`，有界超时 fail-closed）。
+   * 普通消息与旧行缺失该字段 ⇒ 按非中断读（v:1 兼容）。
+   */
+  abortPending?: boolean;
 }
 
 /** 载荷解码失败的原因 */
@@ -172,7 +182,34 @@ export function buildIngressPayload(params: {
     // 准入快照（与 dispatch.ts readChannelAdmission 同款语义；不直接 import
     // ——dispatch 模块图重，避免把它拉进热入队路径）。
     channelAdmission: readStateChannelAdmission(state),
+    // 潜在中断请求（同步判定，任何 await 之前；receivedAtMs 用链前捕获的
+    // 同一时刻 ⇒ 与取消范围的 cutoff 同源）。`requested` 已隐含来源可信。
+    ...(isInboundAbortCandidate(ctx, msg, params) ? { abortPending: true } : {}),
   };
+}
+
+/**
+ * 该入站是否为「潜在中断请求」：统一契约同步判定（纯函数、无 await）。
+ * 只表达「命中中断触发词且来源可信」的**待授权候选**——可取消与否由入队后
+ * 的异步授权结算（`group-abort-cancel.ts`）。
+ */
+function isInboundAbortCandidate(
+  ctx: MiddlewareContext,
+  msg: QQBotInboundMessage,
+  params: { accountId: string; groupOpenid: string; receivedAtMs: number },
+): boolean {
+  return evaluateInboundCommandIntake({
+    ctx,
+    msg,
+    source: 'current-text',
+    scope: {
+      chatType: 'group',
+      accountId: params.accountId,
+      senderId: msg.senderId,
+      groupId: params.groupOpenid,
+    },
+    receivedAtMs: params.receivedAtMs,
+  }).abortIntent.requested;
 }
 
 /**
