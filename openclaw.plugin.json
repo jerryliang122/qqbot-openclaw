@@ -378,6 +378,11 @@
               }
             }
           },
+          "commandPanel": {
+            "type": "boolean",
+            "default": true,
+            "description": "网关就绪后同步单聊和群聊指令面板。关闭后保留已有面板。"
+          },
           "inboundDebounce": {
             "type": "object",
             "additionalProperties": false,
@@ -849,6 +854,11 @@
                     }
                   }
                 },
+                "commandPanel": {
+                  "type": "boolean",
+                  "default": true,
+                  "description": "网关就绪后同步单聊和群聊指令面板。关闭后保留已有面板。"
+                },
                 "inboundDebounce": {
                   "type": "object",
                   "additionalProperties": false,
@@ -1044,6 +1054,10 @@
         "typing": {
           "label": "正在输入指示器",
           "help": "仅 C2C 私聊生效。intervalMs 受 QPS 限制，低于 20000 会被钳制。锚点失效时本轮停发（不消耗主动消息额度）。"
+        },
+        "commandPanel": {
+          "label": "QQ 指令面板",
+          "help": "默认开启。仅同步插件管理的单聊和群聊指令面板，不修改自定义菜单。"
         },
         "inboundDebounce": {
           "label": "私聊入站防抖",

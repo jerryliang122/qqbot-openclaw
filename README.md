@@ -711,12 +711,13 @@ submitted ordinary messages. Settlement by queue state:
 - Rows arriving in the same millisecond as the abort cannot be ordered ⇒ conservatively **kept**; a
   failed pending delete ⇒ the row stays for the next round (no wrong deletion, no false success).
 
-**QQ command palette (evaluation only — not implemented in this release)**: no plugin-side remote
-command palette. OpenClaw's palette is off by default, capped at 20 entries per palette, and the full
-command list belongs to the framework's own help (`/help`, `/commands`). Restoring sync touches
-**remote config ownership** (who owns palette registration, who yields on conflicts) — out of scope
-until core defines that boundary. The plugin also keeps building no command execution whitelist of
-its own: known and unknown commands alike are forwarded to the framework.
+#### QQ command panels
+
+When an account connects, the plugin syncs [QQ command panels](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/menu-panel/) for direct and group chats by default. Each panel lists up to 20 essential OpenClaw commands. Tapping an item fills the input box. Sending the text still requires the usual command permissions. Use `/help` or `/commands` for the full list.
+
+- Set `channels.qqbot.commandPanel` to `false` for the default account or `channels.qqbot.accounts.<id>.commandPanel` to `false` for a named account. Disabling sync leaves existing panels in place.
+- The plugin updates only the corresponding global panel marked `openclaw-qqbot:auto:c2c` or `openclaw-qqbot:auto:group`. It skips a scope with a manually created global panel or multiple global panels. Targeted panels and custom menus remain untouched.
+- Messaging continues if sync fails. Check the logs for `[command-panel]`. Reconnecting retries failed scopes.
 
 ---
 
