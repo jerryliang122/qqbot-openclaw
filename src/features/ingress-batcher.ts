@@ -491,8 +491,13 @@ export async function dispatchClaimedGroupEvent(
     const rowId = m.claim?.id ?? buildIngressQueueId(handle.accountId, m.payload.messageId);
     (isRowCancelledByAbort(rowId) ? cancelledMembers : activeMembers).push(m);
   }
+  // token 删除失败的行：claim **不结算**（不 complete）⇒ 交租约回收后按原
+  // 批次重派——与下方日志口径一致（终审低风险项：complete 会把行标成已完成，
+  // 既不重派也不可再取消，与「行保留」的申报相矛盾）。
+  const settlementFailedClaimIds = new Set<string>();
   for (const m of cancelledMembers) {
     const rowId = m.claim?.id ?? buildIngressQueueId(handle.accountId, m.payload.messageId);
+    let settled = true;
     if (m.claim) {
       let deleted = false;
       try {
@@ -503,16 +508,20 @@ export async function dispatchClaimedGroupEvent(
       if (!deleted) {
         // 结算失败（token 失配 / 并发）：行保留 ⇒ 租约回收后按原批次重派
         // （宁迟发不丢）。台账条目同样清除——拦截只此一次，不做无限压制。
+        settlementFailedClaimIds.add(m.claim.id);
+        settled = false;
         log?.info(
-          `[ingress] abort-cancel settlement failed msgId=${shortId(m.payload.messageId)} group=${shortId(primary.groupOpenid)} — 行保留，交租约回收后重派`,
+          `[ingress] abort-cancel settlement failed msgId=${shortId(m.payload.messageId)} group=${shortId(primary.groupOpenid)} — 行保留，claim 交租约回收重派（不结算 complete）`,
         );
       }
     }
     // 台账条目结算后立即清除（评审意见）：同 id 的新行不得再被当作已取消
     clearRowCancelledByAbort(rowId);
-    log?.info(
-      `[ingress] drop member cancelled by authorized abort msgId=${shortId(m.payload.messageId)} group=${shortId(primary.groupOpenid)}`,
-    );
+    if (settled) {
+      log?.info(
+        `[ingress] drop member cancelled by authorized abort msgId=${shortId(m.payload.messageId)} group=${shortId(primary.groupOpenid)}`,
+      );
+    }
   }
   // 主行（drain 持有的队首行）被取消 ⇒ 本轮**不派发**：存活成员释放回队列
   // （下一轮重派——不丢、不重复），claim 由我们自己的 token 删除后按
@@ -574,8 +583,13 @@ export async function dispatchClaimedGroupEvent(
       },
     });
 
-    // 结算我们自己领的那些行（队首行由 drain 在 turn 被采纳时结算）
-    await settleExtraClaims(extraClaims, handle, 'complete');
+    // 结算我们自己领的那些行（队首行由 drain 在 turn 被采纳时结算）。
+    // token 删除失败的行**排除在外**——不 complete，按上方口径交租约回收重派。
+    await settleExtraClaims(
+      extraClaims.filter((c) => !settlementFailedClaimIds.has(c.id)),
+      handle,
+      'complete',
+    );
 
     if (outcome.kind === 'replayed') {
       // 崩溃重投：这批已经派发过了 ⇒ 不重复回复，直接结算队首行
