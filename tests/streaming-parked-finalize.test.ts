@@ -526,6 +526,22 @@ await test('native progress: commentary receipt and repeated final', async () =>
   assert.deepEqual(sentTexts, ['same']);
 });
 
+await test('native progress: replayed preamble in final still delivers its attachment once', async () => {
+  const mediaUrl = 'https://example.com/review.png';
+  const { sentTexts, sentMedia } = await runDispatch({
+    nativeProgress: true, streaming: false,
+    simulate: async ({ replyOptions, delivery }) => {
+      const emit = replyOptions.onItemEvent;
+      await emit({ kind: 'preamble', phase: 'end', progressText: 'checking' });
+      await delivery?.deliver?.({ text: 'checking', isCommentary: true }, { kind: 'block' });
+      await emit({ kind: 'preamble', phase: 'end', progressText: 'read complete' });
+      await delivery?.deliver?.({ text: 'checking', mediaUrl }, { kind: 'final' });
+    },
+  });
+  assert.deepEqual(sentTexts, ['checking', 'read complete']);
+  assert.deepEqual(sentMedia, [mediaUrl]);
+});
+
 await test('issue #80 复现：提前收尾后长跑投递 → 前置消息与终稿全部送达', async () => {
   const { sentTexts, captured } = await runDispatch({
     streaming: { mode: 'partial', sendMode: 'static' },
