@@ -54,11 +54,13 @@ export function dynamicAccessControl(params: {
       : (p?.c2cMode as string) ?? 'allowlist';
 
     if (mode === 'disabled') {
+      markChannelAdmission(ctx, false, 'policy-disabled');
       ctx.log?.info?.(`[access] blocked ${isGroup ? 'group' : 'c2c'} from ${shortId(ctx.message.senderId)}: policy disabled`);
       ctx.stop('access:policy_disabled');
       return;
     }
     if (mode === 'open') {
+      markChannelAdmission(ctx, true, 'policy-open');
       await next();
       return;
     }
@@ -72,6 +74,7 @@ export function dynamicAccessControl(params: {
       : ((p?.allowFrom as string[]) ?? []);
     const allowList = normalizeAllowFromList(rawAllowList);
     if (!rawAllowList.length || allowList.includes('*')) {
+      markChannelAdmission(ctx, true, 'allowlist-open');
       await next();
       return;
     }
@@ -83,6 +86,7 @@ export function dynamicAccessControl(params: {
       : (ctx.message.senderId as string);
     const id = normalizeAllowFromEntry(rawId);
     if (allowList.includes(id)) {
+      markChannelAdmission(ctx, true, 'allowlist-match');
       await next();
       return;
     }
@@ -99,6 +103,7 @@ export function dynamicAccessControl(params: {
 
     // 未匹配 → 拒绝 + 回告原因（诊断入口，见 features/access-notice.ts 边界说明）
     const listLabel = isGroup ? 'groupAllowFrom' : 'allowFrom';
+    markChannelAdmission(ctx, false, 'not-allowlisted');
     ctx.log?.info?.(
       `[access] blocked ${isGroup ? 'group' : 'c2c'} from ${shortId(rawId)}: not in ${listLabel}`,
     );
@@ -185,6 +190,7 @@ async function checkPairingMode(
       normalizedStoreIds.includes('*') ||
       normalizedStoreIds.includes(normalizeAllowFromEntry(opts.senderId))
     ) {
+      markChannelAdmission(ctx, true, 'pairing-approved');
       await next();
       return;
     }
@@ -220,6 +226,7 @@ async function checkPairingMode(
     }
 
     ctx.log?.info?.(`[access] pairing required for ${shortId(opts.senderId)}`);
+    markChannelAdmission(ctx, false, 'pairing-required');
     await ctx.bot.sendText(ctx.replyTarget, reply).catch((err: unknown) => {
       ctx.log?.warn?.(`[access] pairing challenge send failed: ${err instanceof Error ? err.message : String(err)}`);
     });
@@ -228,4 +235,19 @@ async function checkPairingMode(
     ctx.log?.error?.(`[access] pairing error: ${(err as Error).message}`);
     ctx.stop(`access:pairing_error: ${(err as Error).message}`);
   }
+}
+
+/**
+ * 把**渠道准入的真实结论**写进 `ctx.state`。
+ *
+ * dispatch 侧的命令授权只能读这份事实（`ctx.state.channelAdmission`），
+ * **不得**在 dispatch 里凭空构造 `admitted: true`——否则"群 openid 白名单
+ * 放行"会被误读成"群成员有权执行命令"（issue #263 任务 A 的 P0）。
+ *
+ * 缺省（中间件没写过）⇒ dispatch 侧按 **fail-closed** 处理（未准入）。
+ */
+function markChannelAdmission(ctx: any, admitted: boolean, reason: string): void {
+  const state = ctx.state as Record<string, unknown> | undefined;
+  if (!state) return;
+  state.channelAdmission = { admitted, reason };
 }

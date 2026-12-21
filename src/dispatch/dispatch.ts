@@ -17,7 +17,7 @@ import { bindIngressLifecycleToReplyOptions } from 'openclaw/plugin-sdk/channel-
 import type { ResolvedQQBotAccount } from '../types.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
 import { buildEnvelope } from './envelope-builder.js';
-import { assembleBody, type AssembledBody } from './body-assembler.js';
+import { assembleBody, buildCommandScope, type AssembledBody } from './body-assembler.js';
 import { createReplyDelivery } from './reply-delivery.js';
 import { sendText, getGateway } from '../outbound/outbound-service.js';
 import { cachedGroupName } from '../features/group-name-cache.js';
@@ -373,6 +373,27 @@ export function resolveDispatchPeerId(
 }
 
 /**
+ * 读**渠道准入事实**——由 `middleware/access-control.ts` 写入 `ctx.state`。
+ *
+ * ⚠️ 不得在 dispatch 里凭空构造 `admitted: true`：群准入是**群粒度**
+ * （群 openid 白名单），把它当成「发送者已获准执行命令」会让群内任意成员
+ * 拿到命令授权（issue #263 任务 A 的 P0）。
+ *
+ * 缺省（中间件没写过）⇒ **fail-closed**（按未准入处理）。
+ */
+export function readChannelAdmission(ctx: MiddlewareContext): { admitted: boolean; reason?: string } {
+  const stored = (ctx.state as { channelAdmission?: { admitted?: unknown; reason?: unknown } } | undefined)
+    ?.channelAdmission;
+  if (!stored || typeof stored !== 'object') {
+    return { admitted: false, reason: 'admission-unknown' };
+  }
+  return {
+    admitted: stored.admitted === true,
+    ...(typeof stored.reason === 'string' ? { reason: stored.reason } : {}),
+  };
+}
+
+/**
  * 兜底路由对象（runtime 缺 `channel.routing.resolveAgentRoute` 时的安全网）。
  *
  * 优先用框架自己的 `runtime.channel.routing.buildAgentSessionKey`——它与
@@ -452,31 +473,28 @@ export async function dispatchToOpenClaw(
   const isGroup = envelope.chatScope === 'group';
 
   // ── 命令判定（统一契约，issue #263 任务 A）──
-  // 同步判定：只看**清洗后**的正文（`ctx.message.content`），平台原文 /
-  // 引用 / 转写 / 附件名一律不参与判定。判定结果同时给出
+  // 同步判定只做一次（body 装配时产出），dispatch 直接消费：
   // - `candidate` + 规范化 `commandBody`（命令候选）；
-  // - `abortIntent`（SDK `isAbortRequestText` 全量触发词的裸词中断意图）。
-  const commandDecision = evaluateInboundCommandIntake({ ctx, msg });
+  // - `abortIntent`（SDK `isAbortRequestText` 全量触发词的裸词中断意图）；
+  // - `scope` / `order`（取消范围与到达序）。
+  const commandDecision = assembled.commandDecision ?? evaluateInboundCommandIntake({
+    ctx,
+    msg,
+    source: 'current-text',
+    scope: buildCommandScope(ctx, msg, account),
+  });
 
-  // ── commands.text=false：文本命令既不作为命令执行，也不得当普通聊天执行 ──
+  // ── commands.text=false：框架自己会处理，插件**不得**丢弃 ──
   //
-  // 框架侧 `shouldHandleTextCommands` 对**没有 nativeCommands 的 surface**
-  // （QQ 正是）恒返回 true ⇒ `commands.text=false` 拦不住 QQ 的文本命令，
-  // 插件必须自己兜住：文本命令被禁用时，这条消息既不当命令跑、也不当普通
-  // 聊天跑（当普通聊天跑 = 用户发 "/new" 被模型当一句话回答）。
+  // 官方语义（openclaw 2026.12.10 `docs/tools/slash-commands.md` + 源码
+  // `commands-text-routing`）：`commands.text` 只在**有 nativeCommands 能力**
+  // 的 surface 上生效；「On surfaces without native commands … text commands
+  // work even when set to `false`」。QQBot **未声明 nativeCommands** ⇒
+  // `commands.text=false` 时框架**照常**解析 `/...`。
   //
-  // ⚠️ **中断类命令除外**：`/stop` 这类既是命令候选又是中断意图的消息必须
-  // 继续放行——「停不下来」是安全兜底，不能被「禁用文本命令」顺手关掉。
-  if (
-    commandDecision.candidate
-    && !commandDecision.abortIntent.requested
-    && (cfg as { commands?: { text?: boolean } })?.commands?.text === false
-  ) {
-    dlog?.warn(
-      '[command] text command dropped: commands.text=false（文本命令既不作为命令执行，也不当普通聊天执行）',
-    );
-    return;
-  }
+  // ⇒ 插件不得因为 `commands.text=false` 就丢弃 `/` 开头消息（那会吞掉
+  // 用户真正要执行的命令）。已知命令 / 未知命令 / 文件路径一律交由框架按
+  // 自身规则解析；框架的拒绝或静默行为原样保留，插件不追加固定提示。
 
   // 路由 peerId：群聊用 groupId（群内不同用户共享同一 session lane，避免同群
   // 并发触发 QQ 平台 500），私聊用 senderId（允许用户"插嘴"，新消息取消旧消息）。
@@ -798,7 +816,10 @@ export async function dispatchToOpenClaw(
       },
       cfg,
       decision: commandDecision,
-      channelAdmission: { admitted: true, reason: 'qqbot-access-control-admitted' },
+      // 准入事实**来自中间件**（`ctx.state.channelAdmission`）——不得在这里
+      // 凭空构造 `admitted: true`：群准入是**群粒度**（群 openid 白名单），
+      // 与「群成员能否执行命令」无关（issue #263 任务 A 的 P0）。
+      channelAdmission: readChannelAdmission(ctx),
     });
 
     // 合批不继承载体的角色。Room 仅信任当前发言的 QQ 角色。
@@ -833,9 +854,12 @@ export async function dispatchToOpenClaw(
     adapter: {
       ingest: (raw: any) => ({
         id: envelope.messageId,
-        rawText: assembled.rawBody,
+        // rawText / textForCommands 用**规范化**正文（与 ctxPayload.CommandBody
+        // 同一份）：核心必须按插件的结论解析命令，不能再拿平台原文二次探测
+        // （对齐 Telegram 参考实现传 `ctxPayload.CommandBody`）。
+        rawText: assembled.commandText ?? assembled.rawBody,
         textForAgent: assembled.agentBody,
-        textForCommands: assembled.rawBody,
+        textForCommands: assembled.commandText ?? assembled.rawBody,
         raw,
       }),
       resolveTurn: (_input: unknown, _eventClass: unknown, _preflight: unknown) => ({

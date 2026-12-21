@@ -30,6 +30,7 @@ import { matchesNamePattern } from '../utils/mention.js';
 import {
   evaluateInboundCommandIntake,
   type CommandIntakeDecision,
+  type CommandScope,
 } from '../features/command-intake.js';
 import { resolveWakeDecision } from '../features/room-event.js';
 import { groupAuthor } from '../features/room-moderation.js';
@@ -56,6 +57,18 @@ export interface AssembledBody {
    * 保留参数内部空白与换行。非命令时为 undefined。
    */
   commandBody?: string;
+  /**
+   * **规范化正文**（总是有值）：去掉前导空白与前导的机器人提及后的正文。
+   *
+   * 这是框架侧 `CommandBody` / `textForCommands` 的唯一来源——核心必须看到
+   * 与插件结论**同一份**文本，否则核心会按平台原文二次探测命令，两边结论漂移。
+   */
+  commandText: string;
+  /**
+   * 命令判定结论（统一契约）：命令候选 / 中断意图 / 作用域 / 到达序。
+   * dispatch 的命令授权直接消费它（同步判定只做一次，授权与 body 同源）。
+   */
+  commandDecision: CommandIntakeDecision;
   /** 群系统提示（account.systemPrompt + 群级提示拼接） */
   systemPrompt?: string;
 }
@@ -69,7 +82,7 @@ export function assembleBody(
   account: ResolvedQQBotAccount,
   getRuntime?: () => any,
 ): AssembledBody {
-  const layers = buildMemberLayers(ctx, msg);
+  const layers = buildMemberLayers(ctx, msg, buildCommandScope(ctx, msg, account));
 
   // ── Layer 5: agentBody（命令直通 / 群被@时前置历史） ──
   const agentBody = buildAgentBody({
@@ -96,11 +109,36 @@ export function assembleBody(
     agentBody,
     rawBody: msg.content ?? '',
     systemPrompt,
+    // 规范化正文（统一契约产出）：框架侧 CommandBody / textForCommands 的唯一来源。
+    commandText: layers.commandDecision.normalizedText,
+    commandDecision: layers.commandDecision,
     // 规范化命令正文（统一契约产出）：只有「是命令候选」时才有值——
     // 下游据此写 ctxPayload 的 CommandBody / command.body。
     ...(layers.commandDecision.candidate
       ? { commandBody: layers.commandDecision.commandBody }
       : {}),
+  };
+}
+
+/**
+ * 判定作用域（C 的取消范围必需）：会话类型 / 账号 / 发送者 / 群。
+ *
+ * 取自**平台消息**（`ctx.message`），不是信封——信封里的 groupId/senderId 在
+ * 合批路径上会随载体变化，作用域必须跟着「这条消息是谁发的」走。
+ */
+export function buildCommandScope(
+  ctx: MiddlewareContext,
+  msg: QQBotInboundMessage,
+  account: ResolvedQQBotAccount,
+): CommandScope {
+  const isGroup = msg.kind === 'group';
+  const senderId = String((ctx.message as { senderId?: unknown } | undefined)?.senderId ?? '');
+  const groupOpenid = String((ctx.message as { groupOpenid?: unknown } | undefined)?.groupOpenid ?? '');
+  return {
+    chatType: isGroup ? 'group' : 'direct',
+    accountId: account.accountId,
+    senderId,
+    ...(isGroup && groupOpenid ? { groupId: groupOpenid } : {}),
   };
 }
 
@@ -124,7 +162,11 @@ interface MemberLayers {
 }
 
 /** 分层装配单条消息（assembleBody 与 assembleMergedGroupBody 共用） */
-function buildMemberLayers(ctx: MiddlewareContext, msg: QQBotInboundMessage): MemberLayers {
+function buildMemberLayers(
+  ctx: MiddlewareContext,
+  msg: QQBotInboundMessage,
+  scope: CommandScope,
+): MemberLayers {
   const isGroup = msg.kind === 'group';
 
   // 唤醒判定唯一口径（features/room-event.ts 的 resolveWakeDecision）：
@@ -164,8 +206,8 @@ function buildMemberLayers(ctx: MiddlewareContext, msg: QQBotInboundMessage): Me
   const dynamicCtx = buildDynamicCtx(processed, msg, quote);
 
   // 命令判定（统一契约）：只看**清洗后**的正文，平台原文 / 引用 / 转写 /
-  // 附件名一律不参与判定。
-  const commandDecision = evaluateInboundCommandIntake({ ctx, msg });
+  // 附件名一律不参与判定。来源恒为「当前用户正文」。
+  const commandDecision = evaluateInboundCommandIntake({ ctx, msg, scope, source: 'current-text' });
 
   return {
     userContent,
@@ -205,7 +247,7 @@ export function assembleMergedGroupBody(
   getRuntime?: () => any,
   opts?: { droppedNote?: string },
 ): AssembledBody {
-  const layers = members.map((m) => buildMemberLayers(m.ctx, m.msg));
+  const layers = members.map((m) => buildMemberLayers(m.ctx, m.msg, buildCommandScope(m.ctx, m.msg, account)));
   const total = layers.length;
 
   const sections = layers.map((l, i) => `[消息 ${i + 1}/${total}]\n${l.base}`);
@@ -238,7 +280,35 @@ export function assembleMergedGroupBody(
 
   const systemPrompt = account.systemPrompt?.trim() || undefined;
 
-  return { webBody, agentBody, rawBody, systemPrompt };
+  // 合批正文不是单条命令（斜杠命令已旁路，不进合并路径）⇒ 命令候选为否。
+  // 作用域取**载体**（最后一条成员）的判定，供 dispatch 消费。
+  const carrierDecision = layers[layers.length - 1]?.commandDecision;
+
+  return {
+    webBody,
+    agentBody,
+    rawBody,
+    systemPrompt,
+    commandText: carrierDecision?.normalizedText ?? rawBody,
+    commandDecision: carrierDecision ?? emptyCommandDecision({
+      chatType: 'group',
+      accountId: account.accountId,
+      senderId: '',
+    }),
+  };
+}
+
+/** 空批次兜底判定（合批成员为空时；正常路径不会走到） */
+function emptyCommandDecision(scope: CommandScope): CommandIntakeDecision {
+  return {
+    candidate: false,
+    normalizedText: '',
+    abortIntent: { requested: false, sourceTrusted: false },
+    source: 'current-text',
+    order: { receivedAtMs: Date.now() },
+    trust: { trusted: true, cancelEligible: false, reason: 'not-abort-intent' },
+    scope,
+  };
 }
 
 /**

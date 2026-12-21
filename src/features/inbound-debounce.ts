@@ -111,7 +111,11 @@ import type { PluginLogger } from '../utils/plugin-logger.js';
 import { shortId } from '../utils/redaction.js';
 import { sharedState } from '../utils/shared-state.js';
 import { captureLocalArrivalMs, localArrivalMs } from './arrival-stamp.js';
-import { evaluateInboundCommandIntake } from './command-intake.js';
+import {
+  evaluateInboundCommandIntake,
+  type CommandIntakeDecision,
+  type CommandScope,
+} from './command-intake.js';
 import type { AssembledBody } from '../dispatch/body-assembler.js';
 import type { ProcessedAttachments } from '../middleware/attachment.js';
 import { assembleBody } from '../dispatch/body-assembler.js';
@@ -211,7 +215,18 @@ function shouldDebounceC2CItem(item: C2CInboundDebounceItem): boolean {
   // 斜杠命令：合并会破坏命令标记（rawBody 拼接后可能不以 '/' 开头）。
   // 判定走**统一契约**（`./command-intake.ts`）：只看清洗后的正文，
   // 「 /new 」这类带前导空白的命令同样算命令。
-  if (evaluateInboundCommandIntake({ ctx: item.ctx, msg: item.msg }).candidate) return false;
+  if (
+    evaluateInboundCommandIntake({
+      ctx: item.ctx,
+      msg: item.msg,
+      source: 'current-text',
+      scope: {
+        chatType: 'direct',
+        accountId: item.account.accountId,
+        senderId: String((item.ctx.message as { senderId?: unknown } | undefined)?.senderId ?? ''),
+      },
+    }).candidate
+  ) return false;
 
   // 多问题 ask_user 武装期间的文本：合并会改写答案（`[消息 i/N]` 分节体）
   // ⇒ 认领/提交必然失败。pending 期间该会话的文本**一律不合并**。
@@ -272,7 +287,24 @@ export function mergeAssembledBodies(list: AssembledBody[]): AssembledBody {
     .filter(Boolean)
     .join('\n');
   const systemPrompt = list.map((b) => b.systemPrompt).find((v) => v !== undefined);
-  return { webBody, agentBody, rawBody, systemPrompt };
+  // 合批正文不是单条命令（命令旁路不进防抖）⇒ 命令候选为否、中断意图为否。
+  // 作用域与来源沿用**最后一条**成员（B 的取消范围按会话键对齐）。
+  const carrier = list[list.length - 1]!;
+  const carrierDecision = carrier.commandDecision;
+  const commandDecision: CommandIntakeDecision = {
+    candidate: false,
+    normalizedText: rawBody,
+    abortIntent: { requested: false, sourceTrusted: carrierDecision?.trust.trusted === true },
+    source: carrierDecision?.source ?? 'current-text',
+    order: carrierDecision?.order ?? { receivedAtMs: Date.now() },
+    trust: {
+      trusted: carrierDecision?.trust.trusted === true,
+      cancelEligible: false,
+      reason: 'not-abort-intent',
+    },
+    scope: carrierDecision?.scope ?? { chatType: 'direct', accountId: '', senderId: '' },
+  };
+  return { webBody, agentBody, rawBody, systemPrompt, commandText: rawBody, commandDecision };
 }
 
 /** 剥掉 agentBody 里的 `[Chat history begins]…[Chat history ends]` 块（保留其后的 `[Current message]` 标记） */
@@ -504,13 +536,51 @@ function planSequentialTextCapture(params: {
   msg: QQBotInboundMessage;
   account: ResolvedQQBotAccount;
   log?: PluginLogger;
+}): { capture: () => Promise<void>; decision: CommandIntakeDecision } | null {
+  const { ctx, msg, account } = params;
+  const scope: CommandScope = {
+    chatType: 'direct',
+    accountId: account.accountId,
+    senderId: String((ctx.message as { senderId?: unknown } | undefined)?.senderId ?? ''),
+  };
+  // 捕获成功 ⇒ 这条文本是**交互答案**，来源必须记为 `interaction-answer`：
+  // 答案里的 "stop" / "/xxx" 不是用户在下令（B 依赖这一点排除答案）。
+  const decision = evaluateInboundCommandIntake({
+    ctx,
+    msg,
+    scope,
+    source: 'interaction-answer',
+  });
+  const capture = planSequentialTextCaptureThunk(params);
+  return capture ? { capture, decision } : null;
+}
+
+/**
+ * ask_user 顺序题的文本捕获计划（内部实现，返回实际动作 thunk）。
+ */
+function planSequentialTextCaptureThunk(params: {
+  ctx: MiddlewareContext;
+  msg: QQBotInboundMessage;
+  account: ResolvedQQBotAccount;
+  log?: PluginLogger;
 }): (() => Promise<void>) | null {
   const { ctx, msg, account, log } = params;
   const text = String(msg.content ?? '').trim();
   if (!text) return null; // 纯附件：不做答案（已知边界：图片走框架 image-steer 取消问题）
   // 文本命令：逃生通道，照旧放行（判定走统一契约——「 /new 」这类带前导
   // 空白的命令同样是命令，不能被当成 ask_user 的答案消费掉）。
-  if (evaluateInboundCommandIntake({ ctx, msg }).candidate) return null;
+  if (
+    evaluateInboundCommandIntake({
+      ctx,
+      msg,
+      source: 'current-text',
+      scope: {
+        chatType: 'direct',
+        accountId: account.accountId,
+        senderId: String((ctx.message as { senderId?: unknown } | undefined)?.senderId ?? ''),
+      },
+    }).candidate
+  ) return null;
 
   // 带附件的消息**不捕获为答案**（2026-11-11 评审修复）：捕获会让整条
   // 消息（含附件）不进框架 ⇒ 用户的图片/文件凭空消失。附件的价值高于
@@ -706,7 +776,10 @@ export async function enqueueC2CInboundMessage(
   // 打断），出站在 thunk 里异步执行。
   const textCapture = planSequentialTextCapture({ ctx, msg, account, log });
   if (textCapture) {
-    await textCapture();
+    // 捕获成功 ⇒ 这条文本是交互答案（来源 `interaction-answer`）：判定结论
+    // 随捕获一起产出（`textCapture.decision`），B 可据此排除答案里的
+    // `stop` / `/xxx`——答案不是用户在下令。
+    await textCapture.capture();
     return true; // 已接管（记答案 + 续卡 / 提交 / 引导 / 回执）
   }
 

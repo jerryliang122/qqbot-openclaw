@@ -57,7 +57,19 @@ export function isBypassGroupItem(params: {
   // 「平台确认的本机器人提及被剥离后」的规范化正文——平台原文、引用内容、
   // 全角斜杠一律不参与判定（此前这里同时看 rawText 与 sanitizedText 两个
   // 文本，平台原文以 '/' 开头也会旁路 ⇒ 引用里的命令被当成真命令）。
-  if (evaluateInboundCommandIntake({ ctx, msg }).candidate) return true;
+  if (
+    evaluateInboundCommandIntake({
+      ctx,
+      msg,
+      source: 'current-text',
+      scope: {
+        chatType: 'group',
+        accountId,
+        senderId: String((ctx.message as { senderId?: unknown } | undefined)?.senderId ?? ''),
+        groupId: groupOpenid,
+      },
+    }).candidate
+  ) return true;
 
   // 控制命令（stop/esc/abort/exit 等）：hasMedia 刻意传 false——框架默认策略
   // 不防抖媒体，本插件场景相反，仅借它的控制命令判定

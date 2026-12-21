@@ -49,7 +49,7 @@ export interface CtxPayloadParams {
 export function buildCtxPayload(params: CtxPayloadParams): any {
   const { assembled, envelope, route, msg, ctx, adapters, channelIngress, inboundEventKind } = params;
 
-  // 命令正文：统一契约产出的**规范化**正文（只有是命令候选时才有值）。
+  // 命令正文：统一契约产出的**规范化**正文（与框架看到的同一份文本）。
   // 授权：真实授权结果（缺省 ⇒ 不授权）。
   const commandBody = assembled.commandBody;
   const commandAuthorized = params.commandAuthorization?.commandAuthorization.frameworkAuthorized === true;
@@ -133,9 +133,9 @@ export function buildCtxPayload(params: CtxPayloadParams): any {
       body: assembled.webBody,
       bodyForAgent: assembled.agentBody,
       rawBody: assembled.rawBody,
-      // CommandBody：命令候选时是**规范化**的命令正文；非命令时保持 rawBody
-      // （框架据此做命令探测，未命令时它只是"干净正文"）。
-      commandBody: commandBody ?? assembled.rawBody,
+      // CommandBody：**规范化**正文（与插件判定同源）——核心据此做命令探测，
+      // 必须与插件看到同一份文本，否则两边结论漂移（曾用平台原文 rawBody）。
+      commandBody: assembled.commandText ?? assembled.rawBody,
       // admission evidence 的 binding 校验读入参（缺省按 "user_request" 比对），
       // room_event turn 必须显式传入，否则 contextBinding.inboundEventKind 对不上
       ...(inboundEventKind ? { inboundEventKind } : {}),
