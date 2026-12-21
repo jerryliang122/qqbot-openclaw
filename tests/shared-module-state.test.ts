@@ -706,6 +706,8 @@ const REQUIRED_SHARED_KEYS: Array<[string, string]> = [
   ['src/features/ingress-queue.ts', 'ingressQueue.permanentlyUnavailableAccounts'],
   ['src/features/ingress-queue.ts', 'ingressQueue.initRetryStates'],
   ['src/features/ingress-queue.ts', 'ingressQueue.handlers'],
+  ['src/features/group-abort-cancel.ts', 'groupAbortCancel.ledger'],
+  ['src/features/group-abort-cancel.ts', 'groupAbortCancel.gates'],
   ['src/features/msgid-cache.ts', 'msgidCache.cache'],
   ['src/features/outbound-echo-store.ts', 'outboundEchoStore.seen'],
   ['src/features/proactive-budget.ts', 'proactiveBudget.counters'],
