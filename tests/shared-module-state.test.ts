@@ -701,6 +701,7 @@ const REQUIRED_SHARED_KEYS: Array<[string, string]> = [
   ['src/features/inbound-debounce.ts', 'inboundDebounce.debouncers'],
   ['src/features/inbound-debounce.ts', 'inboundDebounce.announced'],
   ['src/features/inbound-debounce.ts', 'inboundDebounce.activeCompletions'],
+  ['src/features/c2c-abort-ledger.ts', 'c2cAbortLedger.state'],
   ['src/features/ingress-batcher.ts', 'ingressEffectGuards'],
   ['src/features/ingress-queue.ts', 'ingressQueue.handles'],
   ['src/features/ingress-queue.ts', 'ingressQueue.permanentlyUnavailableAccounts'],
