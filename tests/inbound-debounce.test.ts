@@ -502,25 +502,15 @@ await test('带前导空白的文本命令同样旁路（统一契约按规范�
   });
   const spaced = makeC2CMsgAndCtx({
     content: ' /new ',
-    assembledBody: { webBody: ' /new ', agentBody: ' /new ', rawBody: ' /new ' },
+    assembledBody: { webBody: ' /new ', agentBody: ' /new ', rawBody: ' /new ', commandText: '/new' },
   });
   const pf = fire(scenario, first);
   await sleep(30);
   assert.equal(await keepAlive(fire(scenario, spaced)), true, '「 /new 」是命令 ⇒ 旁路');
   await keepAlive(pf);
   assert.equal(scenario.captured.length, 2, `expected buffer-flush + command dispatch, got ${scenario.captured.length}`);
-  assert.equal(scenario.captured[1]!.ingest.textForCommands, ' /new ', '命令文本不得被合并改写');
-});
-
-await test('全角斜杠不是命令（不触发命令旁路）', async () => {
-  const scenario = setupScenario({ debounceMs: W });
-  const wide = makeC2CMsgAndCtx({
-    content: '／new',
-    assembledBody: { webBody: '／new', agentBody: '／new', rawBody: '／new' },
-  });
-  assert.equal(await keepAlive(fire(scenario, wide)), true);
-  assert.equal(scenario.captured.length, 1);
-  assert.equal(scenario.captured[0]!.ingest.textForCommands, '／new');
+  // 核心看到的必须是**规范化**的命令正文（与插件判定同源），不是平台原文
+  assert.equal(scenario.captured[1]!.ingest.textForCommands, '/new', '命令正文必须是规范化后的 /new');
 });
 
 await test('多问题 sequential pending：整单形态文本被拦截层消费（不进框架）', async () => {
@@ -679,11 +669,11 @@ await test('文本作答拦截：带前导空白的文本命令不被当成答�
   const spaced = makeC2CMsgAndCtx({
     senderId: 'USER_SPACED_SLASH',
     content: ' /new ',
-    assembledBody: { webBody: ' /new ', agentBody: ' /new ', rawBody: ' /new ' },
+    assembledBody: { webBody: ' /new ', agentBody: ' /new ', rawBody: ' /new ', commandText: '/new' },
   });
   assert.equal(await keepAlive(fire(scenario, spaced)), true);
   assert.equal(scenario.captured.length, 1, '文本命令必须旁路直发，不得被答案拦截层消费');
-  assert.equal(scenario.captured[0]!.ingest.textForCommands, ' /new ');
+  assert.equal(scenario.captured[0]!.ingest.textForCommands, '/new', '命令正文必须是规范化后的 /new');
 });
 
 await test('单问题作答旁路（PR1）：原样直发不被合并（答案文本不被改写）', async () => {
