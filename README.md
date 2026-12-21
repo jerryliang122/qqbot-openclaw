@@ -676,10 +676,10 @@ Plugin-side cancellation and core-side stopping are **two different things** wit
 `abort`, `停止`, …) and only the **sender's own current text** counts — abort words inside quotes,
 voice transcripts, attachment names, or Q&A interaction answers never trigger cancellation.
 Cancellation authorization shares the command authorization chain: groups require a sender-level list
-(`commands.allowFrom.qqbot` / `commands.ownerAllowFrom`; with neither list configured **nobody may**,
-fail-closed — see the table in the previous section). **Unauthorized / errored / timed-out authorization ⇒ not a single message
-is cancelled** (fail-closed; everything dispatches as usual). Direct chats keep channel admission:
-an admitted sender may cancel their own pending debounce items. The abort request itself, slash
+(`commands.allowFrom.qqbot`, `commands.allowFrom["*"]` or `commands.ownerAllowFrom`). Without any of these lists,
+no group member may cancel messages. Missing channel admission, denial, errors or timeouts preserve pending messages.
+In direct chats, admitted senders must also satisfy any applicable command allowlist to cancel their own pending messages.
+The abort request itself, slash
 commands, and ask_user answers always submit independently — never dropped.
 
 **Private chat (debounce window)**: an authorized abort inside the window withdraws only the ordinary
