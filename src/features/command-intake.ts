@@ -590,9 +590,15 @@ export async function resolveCommandAuthorizationAsync(
   // ① 配置形态非法 ⇒ fail-closed（不授权、不取消）。
   if (basis.invalid) return deny('invalid-config', 'invalid-config', true);
 
+  // 渠道准入是必要条件。SDK 的显式命令名单可独立返回 true，不能覆盖准入拒绝。
+  if (channelAdmission.admitted !== true) return deny('not-admitted', 'fail-closed', true);
+  if (!scope.senderId.trim() || params.ctx.SenderId !== scope.senderId) {
+    return deny('invalid-sender', 'fail-closed', true);
+  }
+
   let sdkAuth: { isAuthorizedSender: boolean; senderIsOwner: boolean; ownerList: string[] };
   try {
-    const auth = await resolveSdkCommandAuthorizationAsync({
+    const attempt = resolveSdkCommandAuthorizationAsync({
       ctx: params.ctx as never,
       cfg: params.cfg as never,
       // 群聊：渠道准入是群粒度，**不能**当发送者级授权依据 ⇒ 传 false，
@@ -600,6 +606,13 @@ export async function resolveCommandAuthorizationAsync(
       // 私聊：c2c 准入是发送者粒度，沿用原有策略 ⇒ 传渠道准入结论。
       commandAuthorized: isGroup ? false : channelAdmission.admitted,
     });
+    // 最终派发也会单独请求授权，不能只依赖取消路径的超时保护。
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), 2_000);
+    });
+    const auth = await Promise.race([attempt, deadline]).finally(() => clearTimeout(timer));
+    if (!auth) return deny('auth-timeout', 'fail-closed', true);
     sdkAuth = {
       isAuthorizedSender: auth.isAuthorizedSender === true,
       senderIsOwner: auth.senderIsOwner === true,
@@ -620,7 +633,7 @@ export async function resolveCommandAuthorizationAsync(
     authorized = sdkAuth.isAuthorizedSender;
     source = 'sdk-command-auth';
   } else if (isGroup) {
-    authorized = sdkAuth.senderIsOwner;
+    authorized = basis.ownerList && sdkAuth.senderIsOwner;
     source = 'owner';
   } else {
     authorized = sdkAuth.isAuthorizedSender;
