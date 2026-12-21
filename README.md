@@ -660,6 +660,65 @@ direct-chat commands are judged by that same sender list.
 
 ---
 
+### Abort & Pending-Message Cancellation (`stop`): two different "stops"
+
+Plugin-side cancellation and core-side stopping are **two different things** with different triggers:
+
+- **Plugin cancels pending messages** — messages **not yet submitted** to the framework: the plugin
+  pulls the sender's queued **ordinary messages** that arrived before an authorized abort request
+  (private-chat debounce window / group durable ingress queue). Turns already running are untouched.
+- **Core stops running tasks** — once a turn is submitted and the framework is executing it, stopping
+  semantics belong to OpenClaw core (steer / abort are the framework's call). The plugin does not
+  overstep and never fakes a "stopped" receipt.
+
+**Trigger & authorization**: abort phrases follow the full OpenClaw trigger list (`stop`, `esc`,
+`abort`, `停止`, …) and only the **sender's own current text** counts — abort words inside quotes,
+voice transcripts, attachment names, or Q&A interaction answers never trigger cancellation.
+Cancellation authorization shares the command authorization chain: groups require a sender-level list
+(`commands.allowFrom.qqbot` / `commands.ownerAllowFrom`; with neither configured, only the owner may —
+see the previous section). **Unauthorized / errored / timed-out authorization ⇒ not a single message
+is cancelled** (fail-closed; everything dispatches as usual). Direct chats keep channel admission:
+an admitted sender may cancel their own pending debounce items. The abort request itself, slash
+commands, and ask_user answers always submit independently — never dropped.
+
+**Private chat (debounce window)**: an authorized abort inside the window withdraws only the ordinary
+messages that arrived **before** it. `A, B, stop, C` ⇒ submits `[stop, C]`; `A, B, /status, C` ⇒ all
+four submit (a command is not an abort and triggers no cancellation).
+
+**Group chat (durable ingress queue)**: slash commands and abort phrases are both **batch
+boundaries** — batch collection stops there, so later messages can never merge across a command or
+an abort; an abort at the lane head runs as its own round. Once authorized, the cancellation scope is
+strictly: same account ∧ same group ∧ **same sender** ∧ locally arrived before the abort ∧ not yet
+submitted ordinary messages. Settlement by queue state:
+
+| Queue state | Settlement |
+| --- | --- |
+| Pending (unclaimed) | deleted via the official `delete(id)` |
+| Claimed by this process, batch not dispatched | settled at the pre-dispatch filter with its own claim token (ledger entry cleared afterwards) |
+| Submitting (dispatch started / turn in reply lane) | **not cancellable** (kept as-is) |
+| Adopted by the framework (tombstone) | **not cancellable** — core stop semantics |
+
+**Known limitations** (kept honestly; late delivery preferred over wrong deletion):
+
+- **Rows claimed by another process**: the cancellation ledger is in-process — claims held by another
+  process/instance are invisible here, so authorization must let those rows pass (they re-dispatch
+  after lease recovery). Repro: two instances draining the same group; abort lands after the other's
+  claim and before its dispatch.
+- **Deferred-lane preemption gap**: between ledger write and the pre-dispatch filter, an owning batch
+  woken up on a framework deferred lane cannot be intercepted — the plugin has no wake/preempt
+  primitive (upstream capability gap); rows past the filter count as submitted.
+- Rows arriving in the same millisecond as the abort cannot be ordered ⇒ conservatively **kept**; a
+  failed pending delete ⇒ the row stays for the next round (no wrong deletion, no false success).
+
+**QQ command palette (evaluation only — not implemented in this release)**: no plugin-side remote
+command palette. OpenClaw's palette is off by default, capped at 20 entries per palette, and the full
+command list belongs to the framework's own help (`/help`, `/commands`). Restoring sync touches
+**remote config ownership** (who owns palette registration, who yields on conflicts) — out of scope
+until core defines that boundary. The plugin also keeps building no command execution whitelist of
+its own: known and unknown commands alike are forwarded to the framework.
+
+---
+
 ### Group vs C2C Differential Handling
 
 The plugin implements different message handling strategies for group and private chats:
