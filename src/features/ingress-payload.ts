@@ -89,7 +89,8 @@ export interface QQBotIngressPayload {
   /** 房间事件策略裁决结果（dispatch 的分类依据） */
   roomEventPolicy?: RoomEventPolicy;
   /**
-   * 旁路项：**不参与合批**，必须单独成轮。
+   * 旁路项：**不参与合批**，必须单独成轮——同时是**批次分界**（组批扫描
+   * 遇到即停止收集，禁止跨命令合并；issue #263 任务 C）。
    *
    * 判定在**入队时**做（与改造前的内存路径同款口径、同时机）：
    * - 斜杠命令（合并会破坏命令标记）
@@ -100,6 +101,14 @@ export interface QQBotIngressPayload {
    * 判定结果冻结进载荷：合批发生在 claim 之后，那时已读不到活状态。
    */
   bypass?: boolean;
+  /**
+   * 渠道准入快照（issue #263 任务 C）：access-control 中间件写入
+   * `ctx.state.channelAdmission` 的结论在**入队时**冻结——durable 行在
+   * claim 后重建的 ctx 里没有中间件链，授权（经授权中断的取消）需要这份
+   * 事实。旧行缺失 ⇒ 按 `admission-unknown` 读（fail-closed；群聊授权本就
+   * 不以准入为依据，取消结论不受影响）。
+   */
+  channelAdmission?: { admitted: boolean; reason?: string };
 }
 
 /** 载荷解码失败的原因 */
@@ -160,6 +169,28 @@ export function buildIngressPayload(params: {
       groupOpenid: params.groupOpenid,
       cfg: params.cfg,
     }),
+    // 准入快照（与 dispatch.ts readChannelAdmission 同款语义；不直接 import
+    // ——dispatch 模块图重，避免把它拉进热入队路径）。
+    channelAdmission: readStateChannelAdmission(state),
+  };
+}
+
+/**
+ * 读中间件冻结的准入结论（`ctx.state.channelAdmission`）。
+ *
+ * 缺省（中间件没写过）⇒ fail-closed（按未准入处理）——与 dispatch.ts 的
+ * `readChannelAdmission` 同款语义，两处必须保持一致。
+ */
+function readStateChannelAdmission(
+  state: Record<string, unknown>,
+): { admitted: boolean; reason?: string } {
+  const stored = state.channelAdmission as { admitted?: unknown; reason?: unknown } | undefined;
+  if (!stored || typeof stored !== 'object') {
+    return { admitted: false, reason: 'admission-unknown' };
+  }
+  return {
+    admitted: stored.admitted === true,
+    ...(typeof stored.reason === 'string' ? { reason: stored.reason } : {}),
   };
 }
 

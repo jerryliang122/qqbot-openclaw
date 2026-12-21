@@ -526,6 +526,35 @@ export async function enqueueDurableGroupInbound(params: {
     receivedAtMs: captureLocalArrivalMs(ctx),
     cfg,
   });
+  // ── 经授权中断的入队期取消（issue #263 任务 C）──
+  //
+  // 必须在**入队前**授权并取消：这是唯一能赶上「已领取未提交」窗口的时机
+  // （派发期处理时，中断前的批次早已越过派发过滤点）。范围严格限定：
+  // 同账号+同群+同发送者+到达早于中断+普通消息；授权异常/未授权 ⇒ 一行
+  // 不删（fail-closed）。实现收口在 `./group-abort-cancel.ts`。
+  //
+  // 动态 import：group-abort-cancel 静态 import 本模块（getIngressAccount
+  // 等），此处动态载入解环（与 resolveDispatchHandler 同款手法）。
+  try {
+    const { runGroupAbortCancellation } = await import('./group-abort-cancel.js');
+    const outcome = await runGroupAbortCancellation({
+      payload,
+      runtime,
+      accountId: account.accountId,
+      log,
+    });
+    if (outcome.evaluated) {
+      log?.debug(
+        `[ingress] abort intake processed account=${account.accountId} cancelled=${outcome.cancelled} deleted=${outcome.cancelledRowIds.length} kept=${outcome.keptRowIds.length}${outcome.reason ? ` reason=${outcome.reason}` : ''}`,
+      );
+    }
+  } catch (err) {
+    // 取消路径任何异常都不得阻断入队：中断行本身必须继续投递交核心裁决
+    // ⇒ fail-closed 语义（没删任何行 ≡ 保留全部待提交消息）。
+    log?.warn(
+      `[ingress] 中断取消处理失败（保留全部待提交消息，继续入队）account=${account.accountId}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
   const queued = await enqueueGroupInbound(runtime, account.accountId, payload, log);
   return queued ? 'handled' : 'not_applicable';
 }
