@@ -298,6 +298,7 @@ function makePayload(overrides: Partial<QQBotIngressPayload> = {}): QQBotIngress
     receivedAtMs: 1000 + payloadSeq,
     mention: { wasMentioned: false, implicit: false },
     nameMentioned: false,
+    channelAdmission: { admitted: true },
     ...overrides,
   };
 }
@@ -328,6 +329,9 @@ await test('同账号+同群+同发送者+早于中断+普通消息 ⇒ 在范�
 
 await test('范围外：其他发送者 / 中断之后到达 / 同毫秒 / 其他群 / 其他账号', () => {
   const scope = { accountId: ACCOUNT, groupId: GROUP, senderId: OWNER_A, receivedAtMs: 1000 };
+  for (const fields of [{ abortPending: true }, { content: '/new' }, { content: '停止' }]) {
+    assert.equal(isWithinAbortCancelScope(makePayload({ ...fields, receivedAtMs: 999 }), scope), false);
+  }
   assert.equal(isWithinAbortCancelScope(makePayload({ senderId: MEMBER_B, receivedAtMs: 999 }), scope), false, '其他发送者');
   assert.equal(isWithinAbortCancelScope(makePayload({ receivedAtMs: 1000 }), scope), false, '同毫秒（序不可分辨 ⇒ 保守保留）');
   assert.equal(isWithinAbortCancelScope(makePayload({ receivedAtMs: 1001 }), scope), false, '中断之后到达');
@@ -569,6 +573,10 @@ await test('claim 删除失败（token 不匹配 / 并发）⇒ 行保留，不�
   assert.equal(del, false, 'token 不匹配必须拒绝删除');
   assert.equal(q.rows.get(buildIngressQueueId(ACCOUNT, 'mA6'))?.status, 'claimed', '并发失败 ⇒ 行保留');
   assert.ok(headClaim, 'claim 仍有效');
+  q.queue.delete = async () => false;
+  const result = await dispatchClaimedGroupEvent(headClaim!, makeLifecycle(q, laneKey), makeHandle(q, runtime));
+  assert.equal(result.kind, 'failed-retryable', '主行删除失败时不能通知 drain 完成');
+  assert.equal(isRowCancelledByAbort(headClaim!.id), false);
   resetGroupAbortCancelStateForTest();
 });
 
@@ -728,7 +736,7 @@ await test('取消改变批次成员 ⇒ 指纹必变（崩溃重放不吞批）
 
 group('7. 载荷兼容：旧行（缺 channelAdmission / bypass / abortPending）可取消');
 
-await test('v1 旧行缺 channelAdmission ⇒ 授权不依赖准入，取消照常', async () => {
+await test('已准入的新中断请求可取消缺准入快照的旧普通消息', async () => {
   await beforeEachTest();
   const q = makeFakeQueue();
   const runtime = makeQueueRuntime(OWNER_CFG, q);
@@ -764,7 +772,8 @@ await test('新载荷冻结准入快照与 abortPending；旧行缺失按 admiss
     queue: q.queue,
   });
   assert.equal(outcome.facts?.channelAdmission.reason, 'admission-unknown', '旧行缺失 ⇒ admission-unknown');
-  assert.equal(outcome.cancelled, true, '群聊授权不以准入为依据 ⇒ 结论不受影响');
+  assert.equal(outcome.cancelled, false, '中断请求缺少准入证据时必须拒绝取消');
+  assert.ok(q.rows.has(buildIngressQueueId(ACCOUNT, 'mAdm')));
   await waitAbortGateSettled(ACCOUNT, GROUP);
   resetGroupAbortCancelStateForTest();
 });

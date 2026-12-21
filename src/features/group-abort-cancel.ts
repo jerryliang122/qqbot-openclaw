@@ -1,3 +1,4 @@
+import { isAbortRequestText } from 'openclaw/plugin-sdk/command-primitives-runtime';
 /**
  * 群聊**经授权中断**的取消（issue #263 任务 C；裁定修订：入队后再授权）。
  *
@@ -574,7 +575,11 @@ export function isWithinAbortCancelScope(payload: QQBotIngressPayload, abort: {
     payload.senderId === abort.senderId &&
     typeof payload.receivedAtMs === 'number' &&
     payload.receivedAtMs < abort.receivedAtMs &&
-    payload.bypass !== true
+    payload.bypass !== true &&
+    payload.abortPending !== true &&
+    // 旧行缺少旁路标记时也不能删除独立命令。
+    !payload.content.trimStart().startsWith('/') &&
+    !isAbortRequestText(payload.content.trim())
   );
 }
 

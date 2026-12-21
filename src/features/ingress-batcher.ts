@@ -536,6 +536,10 @@ export async function dispatchClaimedGroupEvent(
         'release',
       );
     }
+    // completed 会让 drain 结算主行。删除失败时必须保留其重试资格。
+    if (settlementFailedClaimIds.has(claim.id)) {
+      return { kind: 'failed-retryable', error: new Error('[ingress] primary abort settlement failed') };
+    }
     log?.info(
       `[ingress] primary cancelled by authorized abort — 不派发本批，存活成员已释放重排 group=${shortId(primary.groupOpenid)}`,
     );
