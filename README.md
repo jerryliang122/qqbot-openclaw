@@ -695,7 +695,7 @@ submitted ordinary messages. Settlement by queue state:
 | Queue state | Settlement |
 | --- | --- |
 | Pending (unclaimed) | deleted via the official `delete(id)` |
-| Claimed by this process, batch not dispatched | settled at the pre-dispatch filter with its own claim token (ledger entry cleared afterwards) |
+| Claimed by this process, batch not dispatched | The SDK drain completes the head. The batcher settles extra claims with their own tokens. |
 | Submitting (dispatch started / turn in reply lane) | **not cancellable** (kept as-is) |
 | Adopted by the framework (tombstone) | **not cancellable** — core stop semantics |
 
