@@ -842,7 +842,7 @@ export async function dispatchToOpenClaw(
     // 授权**不是**斜杠前缀给的：`commandAuthorized` 入参是**渠道准入**结论
     // ——读自中间件写入的 `ctx.state.channelAdmission`（access-control：配对 /
     // 群权限 / allowFrom），**可能未放行**（state 缺失 ⇒ admission-unknown ⇒
-    // 私聊按未放行裁决）。到达 dispatch 只说明消息进入了派发链，**不等于**
+    // 按未放行裁决）。到达 dispatch 只说明消息进入了派发链，**不等于**
     // 准入已放行；真正的"能不能执行命令"由 SDK 的
     // `resolveCommandAuthorizationAsync` 裁决（`commands.ownerAllowFrom` /
     // `commands.allowFrom` 等）。
