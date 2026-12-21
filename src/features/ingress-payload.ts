@@ -31,6 +31,7 @@ import type { HistoryEntry, QQBotInboundMessage, ResolvedQuote } from '@tencent-
 import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 import type { AssembledBody } from '../dispatch/body-assembler.js';
 import type { ProcessedAttachments } from '../middleware/attachment.js';
+import { evaluateInboundCommandIntake } from './command-intake.js';
 import { isBypassGroupItem } from './group-inbound-shared.js';
 import { groupAuthor, type MemberRole } from './room-moderation.js';
 import type { RoomEventPolicy } from './room-event.js';
@@ -89,7 +90,8 @@ export interface QQBotIngressPayload {
   /** 房间事件策略裁决结果（dispatch 的分类依据） */
   roomEventPolicy?: RoomEventPolicy;
   /**
-   * 旁路项：**不参与合批**，必须单独成轮。
+   * 旁路项：**不参与合批**，必须单独成轮——同时是**批次分界**（组批扫描
+   * 遇到即停止收集，禁止跨命令合并；issue #263 任务 C）。
    *
    * 判定在**入队时**做（与改造前的内存路径同款口径、同时机）：
    * - 斜杠命令（合并会破坏命令标记）
@@ -100,6 +102,23 @@ export interface QQBotIngressPayload {
    * 判定结果冻结进载荷：合批发生在 claim 之后，那时已读不到活状态。
    */
   bypass?: boolean;
+  /**
+   * 渠道准入快照（issue #263 任务 C）：access-control 中间件写入
+   * `ctx.state.channelAdmission` 的结论在**入队时**冻结——durable 行在
+   * claim 后重建的 ctx 里没有中间件链，授权（经授权中断的取消）需要这份
+   * 事实。旧行缺失 ⇒ 按 `admission-unknown` 读（fail-closed；群聊授权本就
+   * 不以准入为依据，取消结论不受影响）。
+   */
+  channelAdmission?: { admitted: boolean; reason?: string };
+  /**
+   * 潜在中断请求（issue #263 任务 C；裁定修订）：入队时经统一契约**同步**
+   * 判定（清洗后正文命中中断触发词且来源可信），结论冻结进载荷。它是
+   * **独立批次边界**——组批扫描遇到即停止收集（禁止后续消息跨越中断请求
+   * 合并进此前批次），作为队首时单独成轮。**不代表可取消**：取消在入队后
+   * 的异步授权才结算（`group-abort-cancel.ts`，有界超时 fail-closed）。
+   * 普通消息与旧行缺失该字段 ⇒ 按非中断读（v:1 兼容）。
+   */
+  abortPending?: boolean;
 }
 
 /** 载荷解码失败的原因 */
@@ -160,6 +179,55 @@ export function buildIngressPayload(params: {
       groupOpenid: params.groupOpenid,
       cfg: params.cfg,
     }),
+    // 准入快照（与 dispatch.ts readChannelAdmission 同款语义；不直接 import
+    // ——dispatch 模块图重，避免把它拉进热入队路径）。
+    channelAdmission: readStateChannelAdmission(state),
+    // 潜在中断请求（同步判定，任何 await 之前；receivedAtMs 用链前捕获的
+    // 同一时刻 ⇒ 与取消范围的 cutoff 同源）。`requested` 已隐含来源可信。
+    ...(isInboundAbortCandidate(ctx, msg, params) ? { abortPending: true } : {}),
+  };
+}
+
+/**
+ * 该入站是否为「潜在中断请求」：统一契约同步判定（纯函数、无 await）。
+ * 只表达「命中中断触发词且来源可信」的**待授权候选**——可取消与否由入队后
+ * 的异步授权结算（`group-abort-cancel.ts`）。
+ */
+function isInboundAbortCandidate(
+  ctx: MiddlewareContext,
+  msg: QQBotInboundMessage,
+  params: { accountId: string; groupOpenid: string; receivedAtMs: number },
+): boolean {
+  return evaluateInboundCommandIntake({
+    ctx,
+    msg,
+    source: 'current-text',
+    scope: {
+      chatType: 'group',
+      accountId: params.accountId,
+      senderId: msg.senderId,
+      groupId: params.groupOpenid,
+    },
+    receivedAtMs: params.receivedAtMs,
+  }).abortIntent.requested;
+}
+
+/**
+ * 读中间件冻结的准入结论（`ctx.state.channelAdmission`）。
+ *
+ * 缺省（中间件没写过）⇒ fail-closed（按未准入处理）——与 dispatch.ts 的
+ * `readChannelAdmission` 同款语义，两处必须保持一致。
+ */
+function readStateChannelAdmission(
+  state: Record<string, unknown>,
+): { admitted: boolean; reason?: string } {
+  const stored = state.channelAdmission as { admitted?: unknown; reason?: unknown } | undefined;
+  if (!stored || typeof stored !== 'object') {
+    return { admitted: false, reason: 'admission-unknown' };
+  }
+  return {
+    admitted: stored.admitted === true,
+    ...(typeof stored.reason === 'string' ? { reason: stored.reason } : {}),
   };
 }
 
