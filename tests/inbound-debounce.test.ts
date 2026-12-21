@@ -494,6 +494,25 @@ await test('斜杠命令旁路：不被合并，原样直发（pending buffer �
   assert.equal(scenario.captured[1]!.ingest.textForCommands, '/status', 'command text must stay unmerged');
 });
 
+await test('带前导空白的文本命令同样旁路（统一契约按规范化正文判定）', async () => {
+  const scenario = setupScenario({ debounceMs: W });
+  const first = makeC2CMsgAndCtx({
+    content: '前半句',
+    assembledBody: { webBody: '前半句', agentBody: '前半句', rawBody: '前半句' },
+  });
+  const spaced = makeC2CMsgAndCtx({
+    content: ' /new ',
+    assembledBody: { webBody: ' /new ', agentBody: ' /new ', rawBody: ' /new ', commandText: '/new' },
+  });
+  const pf = fire(scenario, first);
+  await sleep(30);
+  assert.equal(await keepAlive(fire(scenario, spaced)), true, '「 /new 」是命令 ⇒ 旁路');
+  await keepAlive(pf);
+  assert.equal(scenario.captured.length, 2, `expected buffer-flush + command dispatch, got ${scenario.captured.length}`);
+  // 核心看到的必须是**规范化**的命令正文（与插件判定同源），不是平台原文
+  assert.equal(scenario.captured[1]!.ingest.textForCommands, '/new', '命令正文必须是规范化后的 /new');
+});
+
 await test('多问题 sequential pending：整单形态文本被拦截层消费（不进框架）', async () => {
   installFakeSubmitter();
   const scenario = setupScenario({ debounceMs: W });
@@ -629,6 +648,32 @@ await test('文本作答拦截：多行非 keyed 消费 + 引导；斜杠命令�
   assert.equal(await keepAlive(fire(scenario, slash)), true);
   assert.equal(scenario.captured.length, 1, '斜杠命令旁路立即 dispatch');
   assert.equal(scenario.captured[0]!.ingest.textForCommands, '/status');
+});
+
+await test('文本作答拦截：带前导空白的文本命令不被当成答案消费（逃生通道）', async () => {
+  const scenario = setupScenario({ debounceMs: W });
+  registerPendingMultiQuestion(
+    'test-account',
+    'q-spaced-slash',
+    'c2c',
+    'USER_SPACED_SLASH',
+    [
+      { header: '题1', question: '选一个', options: ['a', 'b'] },
+      { header: '题2', question: '选一个', options: ['a', 'b'] },
+    ],
+    1000,
+    undefined,
+    'sequential',
+  );
+  // 「 /new 」规范化后是命令 ⇒ 不得被当成 ask_user 的答案消费掉
+  const spaced = makeC2CMsgAndCtx({
+    senderId: 'USER_SPACED_SLASH',
+    content: ' /new ',
+    assembledBody: { webBody: ' /new ', agentBody: ' /new ', rawBody: ' /new ', commandText: '/new' },
+  });
+  assert.equal(await keepAlive(fire(scenario, spaced)), true);
+  assert.equal(scenario.captured.length, 1, '文本命令必须旁路直发，不得被答案拦截层消费');
+  assert.equal(scenario.captured[0]!.ingest.textForCommands, '/new', '命令正文必须是规范化后的 /new');
 });
 
 await test('单问题作答旁路（PR1）：原样直发不被合并（答案文本不被改写）', async () => {

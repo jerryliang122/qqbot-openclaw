@@ -395,25 +395,25 @@ await test('三种唤醒来源判定正确', () => {
 
 await test('入站分类：被叫醒 / 斜杠命令 / 非群 → user_request', () => {
   const wake = resolveWakeDecision({ mentionState: { wasMentioned: true }, nameMentioned: false });
-  assert.equal(classifyInboundEventKind({ isGroup: true, rawBody: 'hi', wake, unmentionedInbound: 'room_event' }), 'user_request');
+  assert.equal(classifyInboundEventKind({ isGroup: true, commandBody: undefined, wake, unmentionedInbound: 'room_event' }), 'user_request');
   assert.equal(
-    classifyInboundEventKind({ isGroup: true, rawBody: '/some-command', wake: resolveWakeDecision({ mentionState: {}, nameMentioned: false }), unmentionedInbound: 'room_event' }),
+    classifyInboundEventKind({ isGroup: true, commandBody: '/some-command', wake: resolveWakeDecision({ mentionState: {}, nameMentioned: false }), unmentionedInbound: 'room_event' }),
     'user_request',
   );
   assert.equal(
-    classifyInboundEventKind({ isGroup: false, rawBody: 'hi', wake: resolveWakeDecision({ mentionState: {}, nameMentioned: false }), unmentionedInbound: 'room_event' }),
+    classifyInboundEventKind({ isGroup: false, commandBody: undefined, wake: resolveWakeDecision({ mentionState: {}, nameMentioned: false }), unmentionedInbound: 'room_event' }),
     'user_request',
   );
 });
 
 await test('入站分类：未被叫醒且群为 room_event → room_event', () => {
   const wake = resolveWakeDecision({ mentionState: {}, nameMentioned: false });
-  assert.equal(classifyInboundEventKind({ isGroup: true, rawBody: '闲聊', wake, unmentionedInbound: 'room_event' }), 'room_event');
+  assert.equal(classifyInboundEventKind({ isGroup: true, commandBody: undefined, wake, unmentionedInbound: 'room_event' }), 'room_event');
 });
 
 await test('入站分类：群为 user_request → 恒 user_request', () => {
   const wake = resolveWakeDecision({ mentionState: {}, nameMentioned: false });
-  assert.equal(classifyInboundEventKind({ isGroup: true, rawBody: '闲聊', wake, unmentionedInbound: 'user_request' }), 'user_request');
+  assert.equal(classifyInboundEventKind({ isGroup: true, commandBody: undefined, wake, unmentionedInbound: 'user_request' }), 'user_request');
 });
 
 // ── 结果 ───────────────────────────────────────────────────────

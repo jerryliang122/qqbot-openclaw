@@ -17,7 +17,7 @@ import { bindIngressLifecycleToReplyOptions } from 'openclaw/plugin-sdk/channel-
 import type { ResolvedQQBotAccount } from '../types.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
 import { buildEnvelope } from './envelope-builder.js';
-import { assembleBody, type AssembledBody } from './body-assembler.js';
+import { assembleBody, buildCommandScope, type AssembledBody } from './body-assembler.js';
 import { createReplyDelivery } from './reply-delivery.js';
 import { sendText, getGateway } from '../outbound/outbound-service.js';
 import { cachedGroupName } from '../features/group-name-cache.js';
@@ -35,6 +35,11 @@ import {
 } from '../features/question-helpers.js';
 import { resolveGroupConfigFromAccount, resolveMentionPatterns, resolveProgressCardConfig } from '../config.js';
 import { detectEventMention, matchesNamePattern } from '../utils/mention.js';
+import {
+  evaluateInboundCommandIntake,
+  resolveCommandAuthorizationAsync,
+  type CommandTextSource,
+} from '../features/command-intake.js';
 import {
   classifyInboundEventKind,
   resolveRoomEventPolicy,
@@ -369,6 +374,48 @@ export function resolveDispatchPeerId(
 }
 
 /**
+ * 读**渠道准入事实**——由 `middleware/access-control.ts` 写入 `ctx.state`。
+ *
+ * ⚠️ 不得在 dispatch 里凭空构造 `admitted: true`：群准入是**群粒度**
+ * （群 openid 白名单），把它当成「发送者已获准执行命令」会让群内任意成员
+ * 拿到命令授权（issue #263 任务 A 的 P0）。
+ *
+ * 缺省（中间件没写过）⇒ **fail-closed**（按未准入处理）。
+ */
+export function readChannelAdmission(ctx: MiddlewareContext): { admitted: boolean; reason?: string } {
+  const stored = (ctx.state as { channelAdmission?: { admitted?: unknown; reason?: unknown } } | undefined)
+    ?.channelAdmission;
+  if (!stored || typeof stored !== 'object') {
+    return { admitted: false, reason: 'admission-unknown' };
+  }
+  return {
+    admitted: stored.admitted === true,
+    ...(typeof stored.reason === 'string' ? { reason: stored.reason } : {}),
+  };
+}
+
+/**
+ * 单题 ask_user 答案的命令判定来源（issue #263 第三轮 P2，防误取消）。
+ *
+ * pending 单题在场 ⇒ 这条 c2c 文本就是它的作答（框架认领通道）：**非命令候选**
+ * 的答案判定记 `interaction-answer`（对齐顺序题 `inbound-debounce.ts` 的
+ * `planSequentialTextCapture`）——答案里的 `stop` / `abort` 不是用户在下令，
+ * 不得产生可信中断意图。**命令候选仍是命令**（对齐顺序题的逃生通道：答题
+ * 期间 `/new` 照常可用）；群聊不受单题机制影响。
+ */
+export function resolveCommandIntakeSource(params: {
+  chatScope: string;
+  hasPendingSingleQuestion: boolean;
+  isCommandCandidate: boolean;
+}): CommandTextSource {
+  return params.chatScope !== 'group'
+    && params.hasPendingSingleQuestion
+    && !params.isCommandCandidate
+    ? 'interaction-answer'
+    : 'current-text';
+}
+
+/**
  * 兜底路由对象（runtime 缺 `channel.routing.resolveAgentRoute` 时的安全网）。
  *
  * 优先用框架自己的 `runtime.channel.routing.buildAgentSessionKey`——它与
@@ -449,22 +496,64 @@ export async function dispatchToOpenClaw(
 
   // 路由 peerId：群聊用 groupId（群内不同用户共享同一 session lane，避免同群
   // 并发触发 QQ 平台 500），私聊用 senderId（允许用户"插嘴"，新消息取消旧消息）。
+  // 提到命令判定之前：单题 pending 查表与命令判定的来源分类都要用。
   const peerId = resolveDispatchPeerId(envelope.chatScope, envelope.groupId, envelope.senderId);
+
+  // ── 单题 ask_user 答案的来源标注（issue #263 第三轮 P2，防误取消）──
+  // pending 单题在场 ⇒ 这条 c2c 文本就是它的作答（框架认领通道）：非命令候选
+  // 的答案判定必须记 `interaction-answer`（对齐顺序题 inbound-debounce 的
+  // planSequentialTextCapture）——答案里的 "stop" 不是用户在下令，不得产生
+  // 可信中断意图（否则 B 会把答题当成中断请求误取消 pending 行）。
+  const pendingSingleQuestion = envelope.chatScope !== 'group'
+    ? findPendingSingleQuestionByConversation(account.accountId, 'c2c', peerId)
+    : undefined;
+
+  // ── 命令判定（统一契约，issue #263 任务 A）──
+  // 同步判定只做一次（body 装配时产出），dispatch 直接消费：
+  // - `candidate` + 规范化 `commandBody`（命令候选）；
+  // - `abortIntent`（SDK `isAbortRequestText` 全量触发词的裸词中断意图）；
+  // - `scope` / `order`（取消范围与到达序）。
+  // 来源按 resolveCommandIntakeSource 分类（单题答案 ⇒ interaction-answer）：
+  // 对 body 装配已产出的结论同样生效（装配阶段来源恒为 current-text）。
+  const candidateProbe = assembled.commandDecision ?? evaluateInboundCommandIntake({
+    ctx,
+    msg,
+    source: 'current-text',
+    scope: buildCommandScope(ctx, msg, account),
+  });
+  const intakeSource = resolveCommandIntakeSource({
+    chatScope: envelope.chatScope,
+    hasPendingSingleQuestion: pendingSingleQuestion !== undefined,
+    isCommandCandidate: candidateProbe.candidate,
+  });
+  const commandDecision = intakeSource === candidateProbe.source
+    ? candidateProbe
+    : evaluateInboundCommandIntake({
+        ctx,
+        msg,
+        source: intakeSource,
+        scope: buildCommandScope(ctx, msg, account),
+      });
+
+  // ── commands.text=false：框架自己会处理，插件**不得**丢弃 ──
+  //
+  // 官方语义（openclaw 2026.12.10 `docs/tools/slash-commands.md` + 源码
+  // `commands-text-routing`）：`commands.text` 只在**有 nativeCommands 能力**
+  // 的 surface 上生效；「On surfaces without native commands … text commands
+  // work even when set to `false`」。QQBot **未声明 nativeCommands** ⇒
+  // `commands.text=false` 时框架**照常**解析 `/...`。
+  //
+  // ⇒ 插件不得因为 `commands.text=false` 就丢弃 `/` 开头消息（那会吞掉
+  // 用户真正要执行的命令）。已知命令 / 未知命令 / 文件路径一律交由框架按
+  // 自身规则解析；框架的拒绝或静默行为原样保留，插件不追加固定提示。
 
   // 单问题 pending 清理（PR1）：c2c 会话里，用户看到问题卡后的**第一条**
   // 入站消息就是它的作答（或放弃）⇒ 此刻起该会话恢复防抖合并。
   //
   // 注意不会误清「发卡那一轮」：那条 pending 是在该轮的 deliver 回调里
-  // 才登记的，晚于本行（dispatch 起点）。
-  if (envelope.chatScope !== 'group') {
-    const pendingSingle = findPendingSingleQuestionByConversation(
-      account.accountId,
-      'c2c',
-      peerId,
-    );
-    if (pendingSingle) {
-      markSingleQuestionResolved(pendingSingle.questionId);
-    }
+  // 才登记的，晚于 dispatch 起点（上方查表同理）。
+  if (pendingSingleQuestion) {
+    markSingleQuestionResolved(pendingSingleQuestion.questionId);
   }
 
   const route = adapters.resolveAgentRoute?.({
@@ -542,7 +631,7 @@ export async function dispatchToOpenClaw(
 
   const inboundEventKind = classifyInboundEventKind({
     isGroup,
-    rawBody: assembled.rawBody ?? '',
+    commandBody: commandDecision.commandBody,
     wake,
     unmentionedInbound: roomEventPolicy.effectiveMode,
   });
@@ -569,7 +658,7 @@ export async function dispatchToOpenClaw(
     dlog?.info(
       `[room-event] passive room event group=${shortId(envelope.groupId)} sender=${shortId(envelope.senderId)} contentLen=${(msg.content ?? '').length}`,
     );
-  } else if (isGroup && roomEventPolicy.effectiveMode === 'room_event' && !/^\//.test(assembled.rawBody ?? '')) {
+  } else if (isGroup && roomEventPolicy.effectiveMode === 'room_event' && !commandDecision.candidate) {
     dlog?.info(`[wake] ${wake.source} → user_request group=${shortId(envelope.groupId)} sender=${shortId(envelope.senderId)}`);
   }
 
@@ -747,6 +836,34 @@ export async function dispatchToOpenClaw(
     // channelIngress evidence 结果在此取用（入口只启动 promise，见上不变量）。
     // ctxPayload 也在 try 内构建。
     const channelIngress = await evidencePromise;
+
+    // ── 命令授权（统一契约；异步结算，异常 fail-closed）──
+    //
+    // 授权**不是**斜杠前缀给的：`commandAuthorized` 入参是**渠道准入**结论
+    // ——读自中间件写入的 `ctx.state.channelAdmission`（access-control：配对 /
+    // 群权限 / allowFrom），**可能未放行**（state 缺失 ⇒ admission-unknown ⇒
+    // 按未放行裁决）。到达 dispatch 只说明消息进入了派发链，**不等于**
+    // 准入已放行；真正的"能不能执行命令"由 SDK 的
+    // `resolveCommandAuthorizationAsync` 裁决（`commands.ownerAllowFrom` /
+    // `commands.allowFrom` 等）。
+    const commandAuthorization = await resolveCommandAuthorizationAsync({
+      ctx: {
+        Provider: 'qqbot',
+        Surface: 'qqbot',
+        From: envelope.targetId,
+        To: envelope.targetId,
+        AccountId: routeAccountId,
+        SenderId: envelope.senderId,
+        ChatType: isGroup ? 'group' : 'direct',
+      },
+      cfg,
+      decision: commandDecision,
+      // 准入事实**来自中间件**（`ctx.state.channelAdmission`）——不得在这里
+      // 凭空构造 `admitted: true`：群准入是**群粒度**（群 openid 白名单），
+      // 与「群成员能否执行命令」无关（issue #263 任务 A 的 P0）。
+      channelAdmission: readChannelAdmission(ctx),
+    });
+
     // 合批不继承载体的角色。Room 仅信任当前发言的 QQ 角色。
     const { memberRole: role, senderIsBot } = groupAuthor(msg);
     const roomEvent = inboundEventKind === 'room_event';
@@ -764,6 +881,7 @@ export async function dispatchToOpenClaw(
       adapters,
       channelIngress,
       inboundEventKind,
+      commandAuthorization,
     });
     // room_event 分类标记：框架据此压制自动回复投递 / typing / steer
     // （对齐 telegram 的 ctxPayload.InboundEventKind 约定）
@@ -778,9 +896,12 @@ export async function dispatchToOpenClaw(
     adapter: {
       ingest: (raw: any) => ({
         id: envelope.messageId,
-        rawText: assembled.rawBody,
+        // rawText / textForCommands 用**规范化**正文（与 ctxPayload.CommandBody
+        // 同一份）：核心必须按插件的结论解析命令，不能再拿平台原文二次探测
+        // （对齐 Telegram 参考实现传 `ctxPayload.CommandBody`）。
+        rawText: assembled.commandText ?? assembled.rawBody,
         textForAgent: assembled.agentBody,
-        textForCommands: assembled.rawBody,
+        textForCommands: assembled.commandText ?? assembled.rawBody,
         raw,
       }),
       resolveTurn: (_input: unknown, _eventClass: unknown, _preflight: unknown) => ({

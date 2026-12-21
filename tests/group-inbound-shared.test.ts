@@ -312,6 +312,7 @@ await test('新模块源码（剥注释后）不含任何禁用引用形态', ()
     /^import\s+type\s+\{[^}]*\}\s*from\s*'@tencent-connect\/qqbot-nodejs';$/,
     /^import\s+\{\s*shouldDebounceTextInbound\s+\}\s*from\s*'openclaw\/plugin-sdk\/channel-inbound';$/,
     /^import\s+type\s+\{[^}]*\}\s*from\s*'\.\.\/middleware\/attachment\.js';$/,
+    /^import\s+\{\s*evaluateInboundCommandIntake\s+\}\s*from\s*'\.\/command-intake\.js';$/,
     /^import\s+\{\s*findPendingMultiQuestionByConversation\s+\}\s*from\s*'\.\/question-helpers\.js';$/,
   ];
   for (const stmt of importLines) {

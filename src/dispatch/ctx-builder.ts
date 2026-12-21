@@ -11,6 +11,7 @@ import type { ResolvedQQBotAccount } from '../types.js';
 import type { AssembledBody } from './body-assembler.js';
 import type { OpenClawInboundMessage } from './envelope-builder.js';
 import type { RuntimeAdapters } from '../adapter/resolve.js';
+import type { CommandAuthorizationFacts } from '../features/command-intake.js';
 
 export interface CtxPayloadParams {
   assembled: AssembledBody;
@@ -34,12 +35,24 @@ export interface CtxPayloadParams {
    */
   inboundEventKind?: string;
   groupName?: string;
+  /**
+   * 命令授权事实（统一契约 `features/command-intake.ts`）。
+   *
+   * **缺省 = 不授权**（fail-closed）：此前这里是
+   * `access.commands.authorized = isSlashCommand` 与 `command.authorized = true`
+   * 两处硬编码——斜杠前缀直接等于执行授权。改为消费真实授权结果后，框架侧
+   * 的 `CommandAuthorized` 反映的是「发送者确实有权执行命令」。
+   */
+  commandAuthorization?: CommandAuthorizationFacts;
 }
 
 export function buildCtxPayload(params: CtxPayloadParams): any {
   const { assembled, envelope, route, msg, ctx, adapters, channelIngress, inboundEventKind } = params;
 
-  const isSlashCommand = /^\//.test(assembled.rawBody ?? '');
+  // 命令正文：统一契约产出的**规范化**正文（与框架看到的同一份文本）。
+  // 授权：真实授权结果（缺省 ⇒ 不授权）。
+  const commandBody = assembled.commandBody;
+  const commandAuthorized = params.commandAuthorization?.commandAuthorization.frameworkAuthorized === true;
   const convKind = envelope.chatScope === 'group' ? 'group' : 'direct';
   const peerId = convKind === 'group'
     ? (envelope.groupId ?? envelope.senderId)
@@ -120,7 +133,9 @@ export function buildCtxPayload(params: CtxPayloadParams): any {
       body: assembled.webBody,
       bodyForAgent: assembled.agentBody,
       rawBody: assembled.rawBody,
-      commandBody: assembled.rawBody,
+      // CommandBody：**规范化**正文（与插件判定同源）——核心据此做命令探测，
+      // 必须与插件看到同一份文本，否则两边结论漂移（曾用平台原文 rawBody）。
+      commandBody: assembled.commandText ?? assembled.rawBody,
       // admission evidence 的 binding 校验读入参（缺省按 "user_request" 比对），
       // room_event turn 必须显式传入，否则 contextBinding.inboundEventKind 对不上
       ...(inboundEventKind ? { inboundEventKind } : {}),
@@ -163,10 +178,10 @@ export function buildCtxPayload(params: CtxPayloadParams): any {
       originatingTo: envelope.targetId,
     },
     access: {
-      commands: { authorized: isSlashCommand },
+      commands: { authorized: commandAuthorized },
     },
-    command: isSlashCommand
-      ? { kind: 'text-slash' as const, body: assembled.rawBody!, authorized: true }
+    command: commandBody
+      ? { kind: 'text-slash' as const, body: commandBody, authorized: commandAuthorized }
       : undefined,
     media: mediaFacts.length > 0 ? mediaFacts : undefined,
     supplemental: {
@@ -185,7 +200,7 @@ export function buildCtxPayload(params: CtxPayloadParams): any {
       groupSystemPrompt: envelope.systemPrompt,
     },
     extra: {
-      ...(isSlashCommand ? { CommandSource: 'text' } : {}),
+      ...(commandBody ? { CommandSource: 'text' } : {}),
       ...(groupId ? { QQGroupOpenid: groupId } : {}),
       // ── room_event 环境行的 transcript 正文（2026-10-23）──
       // 框架默认把 room_event 的 transcript 正文渲染成

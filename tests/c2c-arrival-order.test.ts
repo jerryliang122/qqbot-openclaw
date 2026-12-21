@@ -21,7 +21,7 @@
  *    ① 文本拦截分支之后 → `receivedAtMs: captureLocalArrivalMs(ctx)` 之间
  *    零 `await `（PR #155 群路径「注册前 await」的同款回归）；② 函数起点 →
  *    捕获行之间唯一的 `await ` 必须是文本作答拦截的早退分支
- *    （`await textCapture();` → `return true`），堵住①覆盖不到的函数开头；
+ *    （`await textCapture.capture();` → `return true`），堵住①覆盖不到的函数开头；
  * 3. 回落：本地戳缺失/非法 ⇒ 平台 timestamp（单元）；`ctx.receivedAt` 缺失
  *    ⇒ 构造时刻兜底（集成，平台 timestamp 不参与排序）；
  * 4. 单条 flush 行为零变化（无分节头、锚点 = 自身、非法 timestamp 不炸）；
@@ -417,7 +417,7 @@ await test('源码级：c2c 与群 durable 两条路径都委托共享模块，�
  * 找不到时立即红（而不是切出空片段后静默通过）。
  *
  * ⚠️ 起点刻意**不是**函数签名：函数开头有多题 ask_user 的文本作答拦截分支
- * （`await textCapture(); return true;`），它在构造 item 之前就 return，那条
+ * （`await textCapture.capture(); return true;`），它在构造 item 之前就 return，那条
  * 消息根本不进防抖器，不构成「注册前 await」的排序回归——把它圈进切片会
  * 让断言在正确实现上误红。真正要锁的是「走到注册的路径上零 await」。
  */
@@ -477,7 +477,7 @@ await test('源码级：函数起点到捕获行之间唯一的 await 是文本�
   // planSequentialTextCapture( 之前」这一段。若有人在函数体开头插入 await，
   // 消息仍会走到 item 构造与防抖注册，捕获与注册一起被推迟 ⇒ 正是 PR #155
   // 那类回归，而上条断言不会红。故这里从函数起点起算、审**全部** await：
-  // 只允许恰好 1 个，且必须是 `await textCapture();`——它在 `return true`
+  // 只允许恰好 1 个，且必须是 `await textCapture.capture();`——它在 `return true`
   // 之前早退，那条消息根本不进防抖器，不构成注册前 await。
   const awaits = [...code.matchAll(/await\s+[^\n]*/g)].map((m) => m[0].trim());
   assert.equal(
@@ -488,15 +488,15 @@ await test('源码级：函数起点到捕获行之间唯一的 await 是文本�
   );
   assert.equal(
     awaits[0],
-    'await textCapture();',
-    '唯一允许的 await 是文本作答拦截分支的 `await textCapture();`，发现：' + JSON.stringify(awaits[0]),
+    'await textCapture.capture();',
+    '唯一允许的 await 是文本作答拦截分支的 `await textCapture.capture();`，发现：' + JSON.stringify(awaits[0]),
   );
   // 早退保证：该 await 之后必须紧接 return（不得落到 item 构造 / 注册路径）
-  const awaitAt = code.indexOf('await textCapture();');
+  const awaitAt = code.indexOf('await textCapture.capture();');
   const returnAt = code.indexOf('return true;', awaitAt);
-  assert.ok(returnAt > awaitAt, 'await textCapture() 之后必须紧接 return true（早退分支）');
+  assert.ok(returnAt > awaitAt, 'await textCapture.capture() 之后必须紧接 return true（早退分支）');
   assert.ok(
-    !code.slice(awaitAt + 'await textCapture();'.length, returnAt).includes('captureLocalArrivalMs'),
+    !code.slice(awaitAt + 'await textCapture.capture();'.length, returnAt).includes('captureLocalArrivalMs'),
     'textCapture 分支内不得触达到达戳捕获',
   );
 });

@@ -49,6 +49,7 @@ import {
   resolveMentionPatterns,
 } from '../config.js';
 import { getAdapters } from '../adapter/resolve.js';
+import { isCommandBody } from './command-intake.js';
 
 /** 未被 @ 消息的入站策略 */
 export type UnmentionedInbound = 'user_request' | 'room_event';
@@ -447,20 +448,23 @@ export function resolveWakeDecision(params: {
  * 入站事件分类：room_event 还是 user_request。
  *
  * - 非群消息 → user_request
- * - 斜杠命令 → user_request（显式用户意图）
+ * - 文本命令 → user_request（显式用户意图）
  * - 被叫醒（@ / 引用 / 称呼）→ user_request（保留正常回复权）
  * - 其余且群处于 room_event → room_event
+ *
+ * ⚠️ `commandBody` 是**统一契约**（`features/command-intake.ts`）产出的规范化
+ * 命令正文，不是平台原文——命令识别只看清洗后的正文。
  */
 export function classifyInboundEventKind(params: {
   isGroup: boolean;
-  /** 原始正文（斜杠命令判定） */
-  rawBody: string;
+  /** 规范化命令正文（统一契约产出；非命令时为 undefined） */
+  commandBody?: string;
   wake: WakeDecision;
   unmentionedInbound: UnmentionedInbound;
 }): 'user_request' | 'room_event' {
   if (!params.isGroup) return 'user_request';
   if (params.unmentionedInbound !== 'room_event') return 'user_request';
   if (params.wake.wasMentioned) return 'user_request';
-  if (/^\//.test(params.rawBody ?? '')) return 'user_request';
+  if (isCommandBody(params.commandBody)) return 'user_request';
   return 'room_event';
 }

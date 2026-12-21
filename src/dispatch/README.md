@@ -4,6 +4,10 @@
 > （`fallback-route-key` / `session-key-fallback` / `dispatch-lifecycle` / `ctx-media-facts` /
 > `c2c-arrival-order` / `ingress-evidence` / `source-invariants`）。
 
+## 命令授权（issue #263 任务 A）
+
+- **群准入（群 openid）≠ 成员命令授权**：群聊按发送者 fail-closed——没有 `commands.allowFrom.qqbot` / `commands.ownerAllowFrom` 时谁都不能执行命令（裁决交给 SDK，配置形态非法一律拒绝）；准入事实只来自 `ctx.state.channelAdmission`，命令正文与核心同源（规范化正文）。
+
 ## 相关红线
 
 - **群消息恒定请求 `queueModeOverride`（`collect`/`followup`）⇒ 11.x 默认的 steer 对群路径不生效**——忙碌会话里非 abort 类消息/命令会排队等独立 turn（不丢消息）；`/stop` 等 abort/控制命令是旁路项、走框架 fast-abort 立即处理；插件侧被合批的多条消息共享同一个 turn。

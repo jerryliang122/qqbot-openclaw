@@ -41,6 +41,28 @@
  *   提交走框架官方认领通道（`claimPendingAgentQuestionAnswer`），插件只
  *   **搬运**用户真实作答、不代替用户作答、不合成入站消息。
  *
+ * 中断取消（2026-12-21，issue #263 任务 B）：旁路的中断请求（裸词
+ * stop/停止/… 或 /stop）到达时，同 key 的 pending buffer 里可能还压着
+ * 「中断之前」的普通消息——SDK 旁路语义会先把它们冲刷提交，中断后到，
+ * 用户明明喊了停旧消息还是跑了。本模块在入队口**同步**分类（判据只来自
+ * 统一契约 `./command-intake.ts`，来源口径与 dispatch 同款：单题 ask_user
+ * 待答期间的文本是交互答案、不产生中断意图；多题文本已被入队口拦截），
+ * 普通项逐条登记进 `./c2c-abort-ledger.ts`（accountId+senderId+到达序），
+ * 中断请求登记并**异步**授权（契约 `resolveCommandAuthorizationAsync`，
+ * 取消能力注入真实值 { supported: true }；准入事实读 ctx.state，不凭空
+ * 构造）。onFlush 阶段按**逐项**计划过滤：授权成功 ⇒ 只派发「中断之后的
+ * 剩余项」，被取消项的等待者立即释放；未授权 / 异常 / 超时（authTimeoutMs
+ * 有界）⇒ 取消集合为空 ⇒ 照常派发（fail-closed，不删消息、不伪造回执）。
+ * 刻意**不用** SDK `cancelKey`：它按 key 无差别取消该 key 的全部 immediate
+ * 批与 pending buffer（实测：在途的中断请求本身、排队中的斜杠命令、排队
+ * 中的 ask_user 答案一并被 onCancel 丢弃）——消息误删红线。
+ * 「何时不能再撤回」：onFlush 取出计划后，项的归属只在「授权闸门」这一段
+ * 内可改；`dispatchBatch` 启动即进入框架派发链，不可再撤回（已入 lane 的
+ * turn 由框架插嘴/abort 语义接管）。闸门期间 admission 持有 ⇒ 中断请求
+ * 本身排在同 key 链上、晚于本批结算转交（延迟上界 = 授权等待上限，绝不
+ * 等模型回答）；防抖关闭的降级分支不登记——旧 buffer 先冲刷再直发是既有
+ * 语义，中断本身经调用方直发路径转交。
+ *
  * admission 放行（2026-10-16 修复，红线）：onFlush 返回的 admission 与
  * completion 必须解耦——框架 debouncer 的同 key 任务链持有到 admission
  * settle，enqueue 对旁路项在同 key 有 in-flight 任务时会排队等它。若
@@ -111,6 +133,21 @@ import type { PluginLogger } from '../utils/plugin-logger.js';
 import { shortId } from '../utils/redaction.js';
 import { sharedState } from '../utils/shared-state.js';
 import { captureLocalArrivalMs, localArrivalMs } from './arrival-stamp.js';
+import {
+  defaultCancellationCapability,
+  evaluateInboundCommandIntake,
+  type CommandCancellationCapability,
+  type CommandIntakeDecision,
+  type CommandScope,
+} from './command-intake.js';
+import {
+  classifyC2CAbortItem,
+  nextC2CAbortSeq,
+  registerC2CAbortRequest,
+  takeC2CAbortPlan,
+  trackC2CAbortPendingItem,
+} from './c2c-abort-ledger.js';
+import { readChannelAdmission, resolveCommandIntakeSource } from '../dispatch/dispatch.js';
 import type { AssembledBody } from '../dispatch/body-assembler.js';
 import type { ProcessedAttachments } from '../middleware/attachment.js';
 import { assembleBody } from '../dispatch/body-assembler.js';
@@ -125,6 +162,13 @@ import { sendText } from '../outbound/outbound-service.js';
 export const DEFAULT_C2C_INBOUND_DEBOUNCE_MS = 3000;
 /** 防抖窗口上限（钳制） */
 export const MAX_C2C_INBOUND_DEBOUNCE_MS = 60_000;
+/**
+ * 私聊取消能力（issue #263 任务 B，**注入的真实能力**，不假定契约缺省值）：
+ * 本模块 + `./c2c-abort-ledger.ts` 实现了私聊待提交消息的**逐项**取消，
+ * 能力为 supported=true（群聊不经本模块，缺省 false 的口径不变）。
+ * 能力注入只表达渠道能力——`cancellable` 仍要求来源可信 ∧ 已授权（契约口径）。
+ */
+const C2C_ABORT_CANCELLATION_CAPABILITY: CommandCancellationCapability = { supported: true };
 
 /** 入队项的完成信号：flush dispatch 完成时 resolve（见模块头「typing 续命」段） */
 interface ItemDone {
@@ -207,8 +251,21 @@ function shouldDebounceC2CItem(item: C2CInboundDebounceItem): boolean {
   const text = String(item.msg?.content ?? '').trim();
   if (!text) return true; // 纯附件消息（文件/图片/语音）必须开窗等待伴随文本
 
-  // 斜杠命令：合并会破坏命令标记（rawBody 拼接后可能不以 '/' 开头）
-  if (text.startsWith('/')) return false;
+  // 斜杠命令：合并会破坏命令标记（rawBody 拼接后可能不以 '/' 开头）。
+  // 判定走**统一契约**（`./command-intake.ts`）：只看清洗后的正文，
+  // 「 /new 」这类带前导空白的命令同样算命令。
+  if (
+    evaluateInboundCommandIntake({
+      ctx: item.ctx,
+      msg: item.msg,
+      source: 'current-text',
+      scope: {
+        chatType: 'direct',
+        accountId: item.account.accountId,
+        senderId: String((item.ctx.message as { senderId?: unknown } | undefined)?.senderId ?? ''),
+      },
+    }).candidate
+  ) return false;
 
   // 多问题 ask_user 武装期间的文本：合并会改写答案（`[消息 i/N]` 分节体）
   // ⇒ 认领/提交必然失败。pending 期间该会话的文本**一律不合并**。
@@ -269,7 +326,26 @@ export function mergeAssembledBodies(list: AssembledBody[]): AssembledBody {
     .filter(Boolean)
     .join('\n');
   const systemPrompt = list.map((b) => b.systemPrompt).find((v) => v !== undefined);
-  return { webBody, agentBody, rawBody, systemPrompt };
+  // 合批正文不是单条命令（命令旁路不进防抖）⇒ 命令候选为否、中断意图为否。
+  // 作用域与来源沿用**最后一条**成员（B 的取消范围按会话键对齐）。
+  const carrier = list[list.length - 1]!;
+  const carrierDecision = carrier.commandDecision;
+  const commandDecision: CommandIntakeDecision = {
+    candidate: false,
+    normalizedText: rawBody,
+    abortIntent: { requested: false, sourceTrusted: carrierDecision?.trust.trusted === true },
+    source: carrierDecision?.source ?? 'current-text',
+    order: carrierDecision?.order ?? { receivedAtMs: Date.now() },
+    trust: {
+      trusted: carrierDecision?.trust.trusted === true,
+      cancelEligible: false,
+      reason: 'not-abort-intent',
+    },
+    cancellation: carrierDecision?.cancellation
+      ?? defaultCancellationCapability(carrierDecision?.scope.chatType ?? 'direct'),
+    scope: carrierDecision?.scope ?? { chatType: 'direct', accountId: '', senderId: '' },
+  };
+  return { webBody, agentBody, rawBody, systemPrompt, commandText: rawBody, commandDecision };
 }
 
 /** 剥掉 agentBody 里的 `[Chat history begins]…[Chat history ends]` 块（保留其后的 `[Current message]` 标记） */
@@ -382,6 +458,14 @@ function getOrCreateDebouncer(item: C2CInboundDebounceItem, initialDebounceMs: n
         : rawItems;
       if (items.length > 1) settleItems(items.slice(0, -1));
 
+      // ── 取消计划（同步取出，issue #263 任务 B）──
+      // 一批 flush 的项同属一个 key（buffer 按 key 攒批 / immediate 单项）。
+      // 计划一旦取出，本批项的归属只由「闸门结算时的授权结论」决定；此后
+      // 到达的任何事（含晚到的授权定案作用于**其他**批）不影响本批。
+      const abortPlan = rawItems.length > 0
+        ? takeC2CAbortPlan({ key: buildC2CDebounceKey(rawItems[0]!), refs: rawItems })
+        : null;
+
       // admission（放行）与 completion（typing 续命）解耦（2026-10-16 修复）：
       // 框架 debouncer 的同 key 任务链持有到 onFlush 返回的 admission settle
       // 为止；而旁路消息（/stop 等控制命令、斜杠命令、keyed 答案）在 enqueue
@@ -417,19 +501,50 @@ function getOrCreateDebouncer(item: C2CInboundDebounceItem, initialDebounceMs: n
         markAdmitted();
       };
 
+      // 批内派发（单条直发 / 多条合并载体）——取消路径与正常路径共用同一入口
+      const dispatchBatch = async (batch: C2CInboundDebounceItem[]): Promise<void> => {
+        if (batch.length === 1) {
+          await dispatchItem(batch[0]!, { onTurnSubmitted: admit });
+          return;
+        }
+        const last = batch[batch.length - 1]!;
+        // anchorMsgId 刻意不截短：messageId 是被动回复锚点、非 openid 语境
+        // 标识符，排障时要与平台侧 msg_id 完整关联（与群入站路径同口径）
+        dlog?.info(
+          `[inbound-debounce] merged ${batch.length} c2c messages sender=${shortId(last.msg.senderId)} anchorMsgId=${last.msg.messageId}`,
+        );
+        await dispatchItem({ ...last, ctx: buildMergedCarrier(batch) }, { onTurnSubmitted: admit });
+      };
+
       const completion = (async () => {
         try {
-          if (items.length === 1) {
-            await dispatchItem(items[0]!, { onTurnSubmitted: admit });
-            return;
+          // ── 私聊中断取消（issue #263 任务 B）──
+          // 本批含「中断之前到达的普通消息」⇒ 先过授权闸门（有界：每条
+          // 中断记录自带 authTimeoutMs 超时兜底，绝不悬挂）。闸门期间
+          // admission 不 resolve ⇒ 同 key 任务链持有（中断请求本身排在链上）
+          // ⇒ 被取消项**先于中断**结算，中断不会被「已提交的旧消息」抢先，
+          // 也不会先提交可取消的普通消息；中断转交的延迟上界 = 授权等待
+          // 上限（默认 5s，有界）——绝不等待模型回答。
+          // 闸门结算后：未授权 / 异常 / 超时 ⇒ 取消集合为空 ⇒ 照常派发
+          // （fail-closed，不删消息、不伪造回执）；有取消 ⇒ 被取消项的
+          // 等待者立即释放、剩余项照常提交；无剩余项 ⇒ 不 dispatch。
+          // 过了这一段（dispatchBatch 启动）即进入框架派发链——不可再撤回。
+          if (abortPlan) {
+            await abortPlan.gate;
+            const cancelled = abortPlan.resolve();
+            if (cancelled.size > 0) {
+              const remaining = items.filter((i) => !cancelled.has(i));
+              settleItems(items.filter((i) => cancelled.has(i)));
+              dlog?.info(
+                `[inbound-debounce] c2c abort cancelled ${cancelled.size} pending message(s)`
+                  + ` sender=${shortId(items[items.length - 1]!.msg.senderId)} remaining=${remaining.length}`,
+              );
+              if (remaining.length === 0) return; // 无剩余项 ⇒ 不 dispatch（finally 兜底 settle/admit）
+              await dispatchBatch(remaining);
+              return;
+            }
           }
-          const last = items[items.length - 1]!;
-          // anchorMsgId 刻意不截短：messageId 是被动回复锚点、非 openid 语境
-          // 标识符，排障时要与平台侧 msg_id 完整关联（与群入站路径同口径）
-          dlog?.info(
-            `[inbound-debounce] merged ${items.length} c2c messages sender=${shortId(last.msg.senderId)} anchorMsgId=${last.msg.messageId}`,
-          );
-          await dispatchItem({ ...last, ctx: buildMergedCarrier(items) }, { onTurnSubmitted: admit });
+          await dispatchBatch(items);
         } finally {
           // 载体项在 dispatch 完成后 resolve：其 typing 链活到 turn 结束
           settleItems(items);
@@ -497,14 +612,55 @@ function getOrCreateDebouncer(item: C2CInboundDebounceItem, initialDebounceMs: n
  * 插件只**搬运**用户真实作答，不代替用户作答、不合成入站消息。
  */
 function planSequentialTextCapture(params: {
+  ctx: MiddlewareContext;
+  msg: QQBotInboundMessage;
+  account: ResolvedQQBotAccount;
+  log?: PluginLogger;
+}): { capture: () => Promise<void>; decision: CommandIntakeDecision } | null {
+  const { ctx, msg, account } = params;
+  const scope: CommandScope = {
+    chatType: 'direct',
+    accountId: account.accountId,
+    senderId: String((ctx.message as { senderId?: unknown } | undefined)?.senderId ?? ''),
+  };
+  // 捕获成功 ⇒ 这条文本是**交互答案**，来源必须记为 `interaction-answer`：
+  // 答案里的 "stop" / "/xxx" 不是用户在下令（B 依赖这一点排除答案）。
+  const decision = evaluateInboundCommandIntake({
+    ctx,
+    msg,
+    scope,
+    source: 'interaction-answer',
+  });
+  const capture = planSequentialTextCaptureThunk(params);
+  return capture ? { capture, decision } : null;
+}
+
+/**
+ * ask_user 顺序题的文本捕获计划（内部实现，返回实际动作 thunk）。
+ */
+function planSequentialTextCaptureThunk(params: {
+  ctx: MiddlewareContext;
   msg: QQBotInboundMessage;
   account: ResolvedQQBotAccount;
   log?: PluginLogger;
 }): (() => Promise<void>) | null {
-  const { msg, account, log } = params;
+  const { ctx, msg, account, log } = params;
   const text = String(msg.content ?? '').trim();
   if (!text) return null; // 纯附件：不做答案（已知边界：图片走框架 image-steer 取消问题）
-  if (text.startsWith('/')) return null; // 斜杠命令：逃生通道，照旧放行
+  // 文本命令：逃生通道，照旧放行（判定走统一契约——「 /new 」这类带前导
+  // 空白的命令同样是命令，不能被当成 ask_user 的答案消费掉）。
+  if (
+    evaluateInboundCommandIntake({
+      ctx,
+      msg,
+      source: 'current-text',
+      scope: {
+        chatType: 'direct',
+        accountId: account.accountId,
+        senderId: String((ctx.message as { senderId?: unknown } | undefined)?.senderId ?? ''),
+      },
+    }).candidate
+  ) return null;
 
   // 带附件的消息**不捕获为答案**（2026-11-11 评审修复）：捕获会让整条
   // 消息（含附件）不进框架 ⇒ 用户的图片/文件凭空消失。附件的价值高于
@@ -698,9 +854,12 @@ export async function enqueueC2CInboundMessage(
   // debounceMs 判定之前——防抖开/关配置行为一致。决策与状态推进同步完成
   // （planSequentialTextCapture 不得含 await——防抖器的同步注册时序不能被
   // 打断），出站在 thunk 里异步执行。
-  const textCapture = planSequentialTextCapture({ msg, account, log });
+  const textCapture = planSequentialTextCapture({ ctx, msg, account, log });
   if (textCapture) {
-    await textCapture();
+    // 捕获成功 ⇒ 这条文本是交互答案（来源 `interaction-answer`）：判定结论
+    // 随捕获一起产出（`textCapture.decision`），B 可据此排除答案里的
+    // `stop` / `/xxx`——答案不是用户在下令。
+    await textCapture.capture();
     return true; // 已接管（记答案 + 续卡 / 提交 / 引导 / 回执）
   }
 
@@ -726,6 +885,96 @@ export async function enqueueC2CInboundMessage(
     const entry = debouncers.get(account.accountId);
     if (entry) await entry.debouncer.flushKey(key);
     return false;
+  }
+
+  // ── 私聊中断取消（issue #263 任务 B）：同步分类与台账登记，零 await ──
+  // 必须在 debouncer.enqueue 之前：旁路项（中断/命令/答案）的 enqueue 同步
+  // 前缀就会冲刷旧 buffer，onFlush 必须能看到本次中断的登记与全部待提交项。
+  // 判据只来自统一契约（`./command-intake.ts`），不自写触发词表：
+  // - 来源按 dispatch 同款口径归类（`resolveCommandIntakeSource`）——单题
+  //   ask_user 待答期间的文本是交互答案（答案里的 "stop" 不是用户在下令，
+  //   不得触发取消）；命令候选仍是命令（答题期间 /new 照常可用）；
+  // - 多题 ask_user 的文本已被上方 `planSequentialTextCapture` 拦截，不会
+  //   走到这里；顺序题答案来源同单题口径。
+  // - 中断触发词按契约（SDK `isAbortRequestText` 全量清单）判定，此类消息
+  //   必然旁路（控制命令不防抖）⇒ 走 `registerC2CAbortRequest`：同步登记
+  //   + 异步授权（不 await，结算在冲刷阶段的闸门里等，有界）。
+  // - 将进缓冲区的普通项逐条登记（accountId + senderId + 到达序 + 仅
+  //   ordinary 类别可被取消）；旁路但非中断的项（命令/答案）不登记。
+  // 防抖关闭的分支已在上方 return：关闭时不登记——旧 buffer 的冲刷不该被
+  // 「同时到达的中断」取消（先冲刷再直发是既有降级语义，中断本身经
+  // 调用方直发路径转交框架）。
+  {
+    const senderId = String((ctx.message as { senderId?: unknown } | undefined)?.senderId ?? '');
+    const abortScope: CommandScope = {
+      chatType: 'direct',
+      accountId: account.accountId,
+      senderId,
+    };
+    const probe = evaluateInboundCommandIntake({
+      ctx,
+      msg,
+      source: 'current-text',
+      scope: abortScope,
+      receivedAtMs: item.receivedAtMs,
+      cancellationCapability: C2C_ABORT_CANCELLATION_CAPABILITY,
+    });
+    const intakeSource = resolveCommandIntakeSource({
+      chatScope: 'c2c',
+      hasPendingSingleQuestion: findPendingSingleQuestionByConversation(
+        account.accountId,
+        'c2c',
+        msg.replyTarget.targetId,
+      ) !== undefined,
+      isCommandCandidate: probe.candidate,
+    });
+    const abortDecision: CommandIntakeDecision = intakeSource === probe.source
+      ? probe
+      : evaluateInboundCommandIntake({
+          ctx,
+          msg,
+          source: intakeSource,
+          scope: abortScope,
+          receivedAtMs: item.receivedAtMs,
+          cancellationCapability: C2C_ABORT_CANCELLATION_CAPABILITY,
+        });
+    const abortSeq = nextC2CAbortSeq();
+    const { kind, abortRequested } = classifyC2CAbortItem(abortDecision);
+    if (shouldDebounceC2CItem(item)) {
+      // 将进缓冲区（普通文本 / 纯附件）：逐项登记，等待冲刷阶段的取消判定
+      trackC2CAbortPendingItem({
+        key,
+        ref: item,
+        seq: abortSeq,
+        receivedAtMs: item.receivedAtMs,
+        kind,
+      });
+    } else if (abortRequested) {
+      // 中断请求（旁路）：登记 + 启动异步授权（本函数不 await；
+      // 授权事实读 ctx.state 的准入结论，不凭空构造）
+      const targetId = `qqbot:c2c:${msg.replyTarget.targetId}`;
+      registerC2CAbortRequest({
+        key,
+        accountId: account.accountId,
+        senderId,
+        seq: abortSeq,
+        receivedAtMs: item.receivedAtMs,
+        decision: abortDecision,
+        ctx: {
+          Provider: 'qqbot',
+          Surface: 'qqbot',
+          From: targetId,
+          To: targetId,
+          AccountId: account.accountId,
+          SenderId: senderId,
+          ChatType: 'direct',
+        },
+        cfg,
+        channelAdmission: readChannelAdmission(ctx),
+        cancellationCapability: C2C_ABORT_CANCELLATION_CAPABILITY,
+        log,
+      });
+    }
   }
 
   let resolveDone!: () => void;

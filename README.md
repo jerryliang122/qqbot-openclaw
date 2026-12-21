@@ -629,6 +629,95 @@ Control which groups are allowed via `groupPolicy`:
 
 > Account-level defaults are read from config on every dispatch — editing `defaultRequireMention` in `openclaw.json` takes effect without restarting the gateway.
 
+### Who May Run Commands in a Group
+
+Group admission and command authority are **separate facts**. `groupAllowFrom` only decides whether a
+group may talk to the bot at all — every member of an admitted group passes that check. Command
+authority is resolved per **sender**, and in groups the bot refuses to run a command unless an
+explicit sender-level list exists:
+
+| Configuration | Who may run `/…` commands in a group |
+| --- | --- |
+| No `commands.allowFrom.qqbot`, `commands.allowFrom["*"]` or `commands.ownerAllowFrom` | **Nobody** (fail-closed) |
+| `commands.allowFrom.qqbot: []` (explicitly empty) | **Nobody** |
+| Only `commands.allowFrom["*"]` set | Use the global list. A QQ-specific list takes precedence. |
+| `commands.allowFrom.qqbot: ["SENDER_OPENID"]` | The listed senders only |
+| `commands.allowFrom.qqbot: ["*"]` | Every sender in the group |
+| `commands.ownerAllowFrom: ["SENDER_OPENID"]` (no QQ or global command list) | The listed owners only |
+
+Direct chats without a configured `commands.allowFrom` behave exactly as before: an admitted
+direct-chat sender may still run commands. If `commands.allowFrom` (qqbot or `*`) is configured,
+direct-chat commands are judged by that same sender list.
+
+> **Migration (breaking change for groups).** Earlier versions let *any* member of an admitted group run
+> commands. After upgrading, group commands are denied until you configure one of the lists above —
+> for example `commands.allowFrom.qqbot` with the OpenIDs of the members who should be able to run
+> `/new`, `/reset`, `/stop`, … Use the OpenID shown in the group speaker label
+> (`[role] nickname（openid）:`). The framework's own priority applies: a global `commands.allowFrom`
+> list wins over `commands.ownerAllowFrom`, an explicitly empty list denies, and a malformed
+> configuration (for example `commands.allowFrom` written as an array instead of an object) denies as
+> well. `commands.text = false` does **not** disable text commands here: OpenClaw parses `/…` on
+> surfaces without native commands regardless of that setting.
+
+---
+
+### Abort & Pending-Message Cancellation (`stop`): two different "stops"
+
+Plugin-side cancellation and core-side stopping are **two different things** with different triggers:
+
+- **Plugin cancels pending messages** — messages **not yet submitted** to the framework: the plugin
+  pulls the sender's queued **ordinary messages** that arrived before an authorized abort request
+  (private-chat debounce window / group durable ingress queue). Turns already running are untouched.
+- **Core stops running tasks** — once a turn is submitted and the framework is executing it, stopping
+  semantics belong to OpenClaw core (steer / abort are the framework's call). The plugin does not
+  overstep and never fakes a "stopped" receipt.
+
+**Trigger & authorization**: abort phrases follow the full OpenClaw trigger list (`stop`, `esc`,
+`abort`, `停止`, …) and only the **sender's own current text** counts — abort words inside quotes,
+voice transcripts, attachment names, or Q&A interaction answers never trigger cancellation.
+Cancellation authorization shares the command authorization chain: groups require a sender-level list
+(`commands.allowFrom.qqbot`, `commands.allowFrom["*"]` or `commands.ownerAllowFrom`). Without any of these lists,
+no group member may cancel messages. Missing channel admission, denial, errors or timeouts preserve pending messages.
+In direct chats, admitted senders must also satisfy any applicable command allowlist to cancel their own pending messages.
+The abort request itself, slash
+commands, and ask_user answers always submit independently — never dropped.
+
+**Private chat (debounce window)**: an authorized abort inside the window withdraws only the ordinary
+messages that arrived **before** it. `A, B, stop, C` ⇒ submits `[stop, C]`; `A, B, /status, C` ⇒ all
+four submit (a command is not an abort and triggers no cancellation).
+
+**Group chat (durable ingress queue)**: slash commands and abort phrases are both **batch
+boundaries** — batch collection stops there, so later messages can never merge across a command or
+an abort; an abort at the lane head runs as its own round. Once authorized, the cancellation scope is
+strictly: same account ∧ same group ∧ **same sender** ∧ locally arrived before the abort ∧ not yet
+submitted ordinary messages. Settlement by queue state:
+
+| Queue state | Settlement |
+| --- | --- |
+| Pending (unclaimed) | deleted via the official `delete(id)` |
+| Claimed by this process, batch not dispatched | The SDK drain completes the head. The batcher settles extra claims with their own tokens. |
+| Submitting (dispatch started / turn in reply lane) | **not cancellable** (kept as-is) |
+| Adopted by the framework (tombstone) | **not cancellable** — core stop semantics |
+
+**Known limitations** (kept honestly; late delivery preferred over wrong deletion):
+
+- **Rows claimed by another process**: the cancellation ledger is in-process — claims held by another
+  process/instance are invisible here, so authorization must let those rows pass (they re-dispatch
+  after lease recovery). Repro: two instances draining the same group; abort lands after the other's
+  claim and before its dispatch.
+- **Deferred-lane preemption gap**: between ledger write and the pre-dispatch filter, an owning batch
+  woken up on a framework deferred lane cannot be intercepted — the plugin has no wake/preempt
+  primitive (upstream capability gap); rows past the filter count as submitted.
+- Rows arriving in the same millisecond as the abort cannot be ordered ⇒ conservatively **kept**; a
+  failed pending delete ⇒ the row stays for the next round (no wrong deletion, no false success).
+
+**QQ command palette (evaluation only — not implemented in this release)**: no plugin-side remote
+command palette. OpenClaw's palette is off by default, capped at 20 entries per palette, and the full
+command list belongs to the framework's own help (`/help`, `/commands`). Restoring sync touches
+**remote config ownership** (who owns palette registration, who yields on conflicts) — out of scope
+until core defines that boundary. The plugin also keeps building no command execution whitelist of
+its own: known and unknown commands alike are forwarded to the framework.
+
 ---
 
 ### Group vs C2C Differential Handling

@@ -61,11 +61,17 @@ import {
 } from './ingress-payload.js';
 import {
   buildIngressLaneKey,
+  buildIngressQueueId,
   setIngressDispatchHandlers,
   type IngressAccountHandle,
   type QQBotIngressClaim,
   type QQBotIngressLifecycle,
 } from './ingress-queue.js';
+import {
+  clearRowCancelledByAbort,
+  isRowCancelledByAbort,
+  waitAbortGateSettled,
+} from './group-abort-cancel.js';
 
 /** 日志缺席时的静默 logger（detached 包裹必须传 logger） */
 const SILENT_INGRESS_LOG: PluginLogger = {
@@ -271,6 +277,21 @@ async function settleExtraClaims(
   }
 }
 
+/** SDK 的快速命令可直接回复，不进入回复车道。仅在没有交接时由 drain 收尾。 */
+export function trackIngressHandoff(source: QQBotIngressLifecycle) {
+  let handedOff = false;
+  const lifecycle: QQBotIngressLifecycle = {
+    ...source,
+    onAdopted() { handedOff = true; return source.onAdopted(); },
+    onDeferred() { handedOff = true; return source.onDeferred(); },
+    onAbandoned() { handedOff = true; return source.onAbandoned(); },
+  };
+  return {
+    lifecycle,
+    result: () => handedOff ? { kind: 'deferred' as const } : { kind: 'completed' as const },
+  };
+}
+
 /** 派发一批（重建 ctx → dispatch）。异常向上抛，由 drain 走失败处置。 */
 async function dispatchBatch(params: {
   kept: BatchMember[];
@@ -395,18 +416,29 @@ export async function dispatchClaimedGroupEvent(
   const groupCfg = resolveGroupConfigFromAccount(account, primary.groupOpenid);
   const laneKey = buildIngressLaneKey(handle.accountId, primary.groupOpenid);
 
+  // ⓪ 授权闸门（issue #263 任务 C 裁定修订）：中断请求的授权等待期间，本应
+  // 被取消的批次不得提前提交 ⇒ 同 账号+同群 的派发在此等闸。组批前等一次
+  // （让授权先把 pending 的在范围行直删——直删优先于台账）；组批后再等一次
+  // （覆盖「中断在收集窗口期内到达」的交错——本批已领取的在范围行由授权登记
+  // 台账、下方过滤点结算）。有闸即等、无闸即过；等待受授权超时与硬上限双重
+  // 兜底（见 group-abort-cancel.ts），claim 被 abort 时立即放行。其他群 /
+  // 其他账号完全不受影响（drain 并发跑 claim；闸按 账号+群 维度，绝不全局）。
+  await waitAbortGateSettled(handle.accountId, primary.groupOpenid, lifecycle.abortSignal);
+
   // ① 组批：同 lane 的其它 pending 行
   //
-  // 合批只在「合并开启」且「队首不是旁路项」时发生：
+  // 合批只在「合并开启」且「队首不是旁路 / 中断候选项」时发生：
   // - coalesce.enabled=false ⇒ 语义是"排队但不合并"（每条一个 turn）
   // - 队首是旁路项（斜杠命令 / 控制命令 / keyed 答案 / 独立语音）⇒ 单独成轮
+  // - 队首是潜在中断请求（abortPending，入队时同步冻结）⇒ 独立批次边界，单独成轮
   //
   // 窗口收集：领到队首行后，在**合批窗口**内反复重读 lane backlog，把窗口期内
   // 到达的同群消息并进本批；**收满（maxBatchSize）即发**，不等窗口走完。
   // 窗口时长来自框架 `resolveInboundDebounceMs(cfg,'qqbot')`（默认 0 ⇒ 立即派发）。
-  const batchingEnabled = groupCfg.coalesce.enabled && primary.bypass !== true;
+  const batchingEnabled =
+    groupCfg.coalesce.enabled && primary.bypass !== true && primary.abortPending !== true;
   const maxBatchSize = Math.max(1, groupCfg.coalesce.maxBatchSize ?? DEFAULT_GROUP_MERGE_MAX_BATCH_SIZE);
-  const members: BatchMember[] = [{ payload: primary, claim }];
+  let members: BatchMember[] = [{ payload: primary, claim }];
   const extraClaims: QQBotIngressClaim[] = [];
   const claimedIds = new Set<string>([claim.id]);
 
@@ -415,12 +447,25 @@ export async function dispatchClaimedGroupEvent(
     const deadline = windowMs > 0 ? Date.now() + windowMs : 0;
     for (;;) {
       const backlog = await readLaneBacklog(lifecycle);
+      // **批次分界**（issue #263 任务 C）：backlog 按 core 的 receivedAt 排序
+      //（= 本地到达序），扫描遇到**任何旁路行**（斜杠命令 / 控制命令 /
+      // keyed 答案 / 独立语音——它们都必须单独成轮）即**停止收集**：该行
+      // 及其后到达的消息归属下一轮，禁止跨命令合并。bypass 仅「自己单独
+      // 成轮」不构成分界是历史缺陷——越过命令继续收集会把命令之后的普通
+      // 消息并进命令之前的批次，命令语义与到达序同时被破坏。
+      // 一旦见到分界即可结束整个窗口：分界行之后到达的行（receivedAt 更大）
+      // 恒排在分界之后，窗口内不可能再收集到它们。
+      let boundaryHit = false;
       for (const row of backlog) {
         if (claimedIds.has(row.id)) continue;
         const rowDecoded = decodeIngressPayload((row as { payload?: unknown }).payload);
         if (!rowDecoded.ok) continue;
-        // 旁路项不并入本批（它必须单独成轮）——留在队列里后续单独派发
-        if (rowDecoded.payload.bypass === true) continue;
+        // 旁路项 / 潜在中断请求不并入本批（它们必须单独成轮），且**终止本批
+        // 收集**（批次分界——禁止后续消息跨越中断请求合并进此前批次，裁定 #2）
+        if (rowDecoded.payload.bypass === true || rowDecoded.payload.abortPending === true) {
+          boundaryHit = true;
+          break;
+        }
         // 自己领下这一行（拿到所有权，才能安全地一并结算）
         const extraClaim = await handle.queue.claim(row.id, { ownerId: handle.ownerId });
         if (!extraClaim) continue; // 已被别的 worker 领走 ⇒ 跳过，不阻塞整批
@@ -428,6 +473,8 @@ export async function dispatchClaimedGroupEvent(
         extraClaims.push(extraClaim);
         members.push({ payload: rowDecoded.payload, claim: extraClaim });
       }
+      // 命中分界 ⇒ 立即结束收集窗口（后续行归下一轮）
+      if (boundaryHit) break;
       // 收满即发（不等窗口走完）／窗口耗尽 ⇒ 用当前批次派发
       if (members.length >= maxBatchSize) break;
       if (!deadline || Date.now() >= deadline) break;
@@ -439,8 +486,79 @@ export async function dispatchClaimedGroupEvent(
     }
   }
 
+  // ①′ 授权闸门（第二次）：覆盖「中断在收集窗口期内到达」的交错——窗口内
+  // 领下的在范围行此刻可能已被授权登记台账；等闸落定（授权已结算）再走下方
+  // 过滤点，保证「授权完成前不派发、授权完成后立即拦截」。若窗口期内又有
+  // 新中断举闸 ⇒ 这里同样等它落定（它可能是本批成员的更晚 cutoff）。
+  await waitAbortGateSettled(handle.accountId, primary.groupOpenid, lifecycle.abortSignal);
+
   // ② 排序：本地到达时刻（**不是**平台 timestamp）
   members.sort((a, b) => ingressPayloadOrderKey(a.payload) - ingressPayloadOrderKey(b.payload));
+
+  // ②′ 授权中断台账二次过滤（issue #263 任务 C）：入队后授权只能登记
+  // 「已领取未提交」的行（中断方不持他批 claim token），本批派发前在此
+  // 消费取消台账：队首由 drain 完成，额外行由组批器结算。
+  // 照常重组派发（混合批次保留其他成员消息）。
+  const activeMembers: BatchMember[] = [];
+  const cancelledMembers: BatchMember[] = [];
+  for (const m of members) {
+    const rowId = m.claim?.id ?? buildIngressQueueId(handle.accountId, m.payload.messageId);
+    (isRowCancelledByAbort(rowId) ? cancelledMembers : activeMembers).push(m);
+  }
+  // token 删除失败的行：claim **不结算**（不 complete）⇒ 交租约回收后按原
+  // 批次重派——与下方日志口径一致（终审低风险项：complete 会把行标成已完成，
+  // 既不重派也不可再取消，与「行保留」的申报相矛盾）。
+  const settlementFailedClaimIds = new Set<string>();
+  for (const m of cancelledMembers) {
+    const rowId = m.claim?.id ?? buildIngressQueueId(handle.accountId, m.payload.messageId);
+    // 队首由 SDK drain 在收到 completed 后写入墓碑。提前删除会导致
+    // complete(claim) 返回 false，车道一直被占用，后续 /stop 无法领取。
+    if (m.claim === claim) {
+      clearRowCancelledByAbort(rowId);
+      continue;
+    }
+    let settled = true;
+    if (m.claim) {
+      let deleted = false;
+      try {
+        deleted = (await handle.queue.delete({ id: m.claim.id, claim: { token: m.claim.claim.token } })) === true;
+      } catch {
+        deleted = false;
+      }
+      if (!deleted) {
+        // 结算失败（token 失配 / 并发）：行保留 ⇒ 租约回收后按原批次重派
+        // （宁迟发不丢）。台账条目同样清除——拦截只此一次，不做无限压制。
+        settlementFailedClaimIds.add(m.claim.id);
+        settled = false;
+        log?.info(
+          `[ingress] abort-cancel settlement failed msgId=${shortId(m.payload.messageId)} group=${shortId(primary.groupOpenid)} — 行保留，claim 交租约回收重派（不结算 complete）`,
+        );
+      }
+    }
+    // 台账条目结算后立即清除（评审意见）：同 id 的新行不得再被当作已取消
+    clearRowCancelledByAbort(rowId);
+    if (settled) {
+      log?.info(
+        `[ingress] drop member cancelled by authorized abort msgId=${shortId(m.payload.messageId)} group=${shortId(primary.groupOpenid)}`,
+      );
+    }
+  }
+  // 队首取消时只释放存活的额外行，主行的结算和重试均归 drain。
+  const primaryCancelled = cancelledMembers.some((m) => m.claim === claim);
+  if (primaryCancelled) {
+    if (activeMembers.some((m) => m.claim !== null)) {
+      await settleExtraClaims(
+        activeMembers.filter((m): m is BatchMember & { claim: QQBotIngressClaim } => m.claim !== null).map((m) => m.claim),
+        handle,
+        'release',
+      );
+    }
+    log?.info(
+      `[ingress] primary cancelled by authorized abort — 不派发本批，存活成员已释放重排 group=${shortId(primary.groupOpenid)}`,
+    );
+    return { kind: 'completed' };
+  }
+  members = activeMembers;
 
   // ③ 容量裁剪（单条超限仍保留、超限丢较早的——初代内存路径同款语义，
   // 该路径已按 #153 删除）
@@ -460,6 +578,7 @@ export async function dispatchClaimedGroupEvent(
   const guard = getEffectGuard(handle.accountId);
 
   try {
+    const handoff = trackIngressHandoff(lifecycle);
     const outcome = await guard.runOnce({
       eventId: fingerprint,
       effect: 'group-batch-dispatch',
@@ -474,7 +593,7 @@ export async function dispatchClaimedGroupEvent(
               handle,
               account,
               log,
-              lifecycle,
+              lifecycle: handoff.lifecycle,
             }),
           log ?? SILENT_INGRESS_LOG,
         );
@@ -482,8 +601,13 @@ export async function dispatchClaimedGroupEvent(
       },
     });
 
-    // 结算我们自己领的那些行（队首行由 drain 在 turn 被采纳时结算）
-    await settleExtraClaims(extraClaims, handle, 'complete');
+    // 结算我们自己领的那些行（队首行由 drain 在 turn 被采纳时结算）。
+    // token 删除失败的行**排除在外**——不 complete，按上方口径交租约回收重派。
+    await settleExtraClaims(
+      extraClaims.filter((c) => !settlementFailedClaimIds.has(c.id)),
+      handle,
+      'complete',
+    );
 
     if (outcome.kind === 'replayed') {
       // 崩溃重投：这批已经派发过了 ⇒ 不重复回复，直接结算队首行
@@ -492,8 +616,7 @@ export async function dispatchClaimedGroupEvent(
       );
       return { kind: 'completed' };
     }
-    // turn 的所有权交给回复车道：drain 在 turn 被采纳时结算队首行
-    return { kind: 'deferred' };
+    return handoff.result();
   } catch (err) {
     // 派发失败 ⇒ 释放额外行（它们会被重投），队首行由 drain 走失败处置
     await settleExtraClaims(extraClaims, handle, 'release');
