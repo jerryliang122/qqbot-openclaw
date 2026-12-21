@@ -28,10 +28,12 @@ import type { ProcessedAttachments } from '../middleware/attachment.js';
 import { getAdapters } from '../adapter/resolve.js';
 import { matchesNamePattern } from '../utils/mention.js';
 import {
+  defaultCancellationCapability,
   evaluateInboundCommandIntake,
   type CommandIntakeDecision,
   type CommandScope,
 } from '../features/command-intake.js';
+import { captureLocalArrivalMs } from '../features/arrival-stamp.js';
 import { resolveWakeDecision } from '../features/room-event.js';
 import { groupAuthor } from '../features/room-moderation.js';
 
@@ -206,8 +208,17 @@ function buildMemberLayers(
   const dynamicCtx = buildDynamicCtx(processed, msg, quote);
 
   // 命令判定（统一契约）：只看**清洗后**的正文，平台原文 / 引用 / 转写 /
-  // 附件名一律不参与判定。来源恒为「当前用户正文」。
-  const commandDecision = evaluateInboundCommandIntake({ ctx, msg, scope, source: 'current-text' });
+  // 附件名一律不参与判定。来源恒为「当前用户正文」。到达戳显式取**本地
+  // 到达时刻**（captureLocalArrivalMs：优先 ctx.receivedAt）——同一防抖窗内
+  // 判定可能晚于到达，order 必须反映到达先后而非判定先后（B 与 pending
+  // 项的到达戳比较依赖；判定时刻不作排序权威）。
+  const commandDecision = evaluateInboundCommandIntake({
+    ctx,
+    msg,
+    scope,
+    source: 'current-text',
+    receivedAtMs: captureLocalArrivalMs(ctx),
+  });
 
   return {
     userContent,
@@ -307,6 +318,7 @@ function emptyCommandDecision(scope: CommandScope): CommandIntakeDecision {
     source: 'current-text',
     order: { receivedAtMs: Date.now() },
     trust: { trusted: true, cancelEligible: false, reason: 'not-abort-intent' },
+    cancellation: defaultCancellationCapability(scope.chatType),
     scope,
   };
 }

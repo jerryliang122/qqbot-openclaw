@@ -25,7 +25,8 @@
  * 运行方式: npx tsx tests/command-intake.test.ts
  */
 import assert from 'node:assert/strict';
-import { contentSanitizer, mentionGate } from '@tencent-connect/qqbot-nodejs';
+import { MemoryRefIndexStore, contentSanitizer, mentionGate, quoteRef } from '@tencent-connect/qqbot-nodejs';
+import type { RefIndexStore } from '@tencent-connect/qqbot-nodejs';
 import { dispatchEvent } from '@tencent-connect/qqbot-nodejs/protocol';
 import { buildChannelTurnContext } from 'openclaw/plugin-sdk/channel-inbound';
 import { shouldHandleTextCommands } from 'openclaw/plugin-sdk/command-surface';
@@ -41,8 +42,9 @@ import {
   type CommandScope,
 } from '../src/features/command-intake.js';
 import { buildIngressPayload, decodeIngressPayload, rebuildIngressMember } from '../src/features/ingress-payload.js';
-import { dispatchToOpenClaw, readChannelAdmission } from '../src/dispatch/dispatch.js';
+import { dispatchToOpenClaw, readChannelAdmission, resolveCommandIntakeSource } from '../src/dispatch/dispatch.js';
 import { isBypassGroupItem } from '../src/features/group-inbound-shared.js';
+import { markSingleQuestionResolved, registerPendingSingleQuestion } from '../src/features/question-helpers.js';
 import { _resetAdaptersCache } from '../src/adapter/resolve.js';
 import { registerGateway } from '../src/outbound/outbound-service.js';
 
@@ -227,6 +229,28 @@ await test('scope / order / source 全部接线（receivedAtMs 缺省取本地�
     receivedAtMs: 1234,
   });
   assert.equal(explicit.order.receivedAtMs, 1234);
+});
+
+await test('同一防抖窗内先后到达 ⇒ order.receivedAtMs 反映到达先后而非判定先后（受控时钟，改前失败）', () => {
+  // 受控时钟：两条消息在同一防抖窗内**逆序判定**（先判后到的 B）——判定时刻
+  // （9_000_000）晚于两条消息的到达时刻。改前 receivedAtMs 缺省取 Date.now()
+  // = 判定时刻 ⇒ 逆序判定会把 order 排反 ⇒ B 与 pending 到达戳比较错序。
+  const ctxA = { message: { content: '先到' }, receivedAt: 1_000 };
+  const ctxB = { message: { content: '后到' }, receivedAt: 2_000 };
+  const realNow = Date.now;
+  Date.now = () => 9_000_000;
+  try {
+    const b = evaluateInboundCommandIntake({ ctx: ctxB, msg: {}, source: 'current-text', scope: DIRECT_SCOPE });
+    const a = evaluateInboundCommandIntake({ ctx: ctxA, msg: {}, source: 'current-text', scope: DIRECT_SCOPE });
+    assert.equal(a.order.receivedAtMs, 1_000, 'A 的到达戳 = ctx.receivedAt（判定时刻不得污染）');
+    assert.equal(b.order.receivedAtMs, 2_000, 'B 的到达戳 = ctx.receivedAt');
+    assert.ok(
+      a.order.receivedAtMs < b.order.receivedAtMs,
+      `order 必须反映到达先后（A 先于 B），实际 a=${a.order.receivedAtMs} b=${b.order.receivedAtMs}`,
+    );
+  } finally {
+    Date.now = realNow;
+  }
 });
 
 await test('evaluateInboundCommandIntake：读清洗后正文，不读平台原文', () => {
@@ -416,6 +440,74 @@ await test('私聊 stop（未授权）⇒ 不可取消，原因 unauthorized', a
   assert.equal(facts.abortIntent.cancellable, false);
 });
 
+await test('取消能力可注入：群聊注入 supported=true ⇒ 可取消（C 传真实能力，不改契约）', async () => {
+  const decision = evaluateCommandIntake({ text: '/stop', source: 'current-text', scope: GROUP_SCOPE });
+  const facts = await resolveCommandAuthorizationAsync({
+    ctx: GROUP_CTX,
+    cfg: { commands: { ownerAllowFrom: [USER_OPENID] } },
+    decision,
+    channelAdmission: { admitted: true, reason: 'allowlist-match' },
+    cancellationCapability: { supported: true },
+  });
+  assert.equal(facts.abortIntent.requested, true);
+  assert.equal(facts.abortIntent.authorized, true);
+  assert.equal(facts.cancellation.supported, true, '注入的能力覆盖渠道缺省');
+  assert.equal(facts.cancellation.eligible, true);
+  assert.equal(facts.cancellation.reason, undefined);
+  assert.equal(facts.abortIntent.cancellable, true, 'eligible = 来源可信 ∧ 已授权 ∧ 能力支持');
+});
+
+await test('取消能力可注入：注入 supported=false（带 reason）⇒ 不可取消且按注入 reason 表达', async () => {
+  const decision = evaluateCommandIntake({ text: '/stop', source: 'current-text', scope: DIRECT_SCOPE });
+  const facts = await resolveCommandAuthorizationAsync({
+    ctx: { Provider: 'qqbot', Surface: 'qqbot', AccountId: ACCOUNT_ID, SenderId: USER_OPENID, ChatType: 'direct' },
+    cfg: {},
+    decision,
+    channelAdmission: { admitted: true, reason: 'allowlist-match' },
+    cancellationCapability: { supported: false, reason: 'group-unsupported' },
+  });
+  assert.equal(facts.cancellation.supported, false);
+  assert.equal(facts.cancellation.eligible, false);
+  assert.equal(facts.cancellation.reason, 'group-unsupported', '能力不支持时用 reason 表达，不再叠加会话类型门');
+  assert.equal(facts.abortIntent.cancellable, false);
+});
+
+await test('取消能力注入不越权：来源不可信 / 未授权时注入 supported=true 仍不可取消', async () => {
+  // 交互答案里的 stop：来源不可信 ⇒ 即使注入能力也不得取消
+  const untrusted = evaluateCommandIntake({ text: 'stop', source: 'interaction-answer', scope: DIRECT_SCOPE });
+  const factsUntrusted = await resolveCommandAuthorizationAsync({
+    ctx: { Provider: 'qqbot', Surface: 'qqbot', AccountId: ACCOUNT_ID, SenderId: USER_OPENID, ChatType: 'direct' },
+    cfg: {},
+    decision: untrusted,
+    channelAdmission: { admitted: true, reason: 'allowlist-match' },
+    cancellationCapability: { supported: true },
+  });
+  assert.equal(factsUntrusted.cancellation.eligible, false, '来源不可信 ⇒ 注入能力也不得取消');
+  assert.equal(factsUntrusted.cancellation.reason, 'not-abort', '答案不产生中断意图（requested=false）');
+  // 未授权发送者：名单显式拒绝 ⇒ 即使注入能力也不得取消
+  const unauthorized = evaluateCommandIntake({ text: '/stop', source: 'current-text', scope: DIRECT_SCOPE });
+  const factsUnauthorized = await resolveCommandAuthorizationAsync({
+    ctx: { Provider: 'qqbot', Surface: 'qqbot', AccountId: ACCOUNT_ID, SenderId: USER_OPENID, ChatType: 'direct' },
+    cfg: { commands: { allowFrom: { qqbot: ['OTHER_MEMBER_OPENID'] } } },
+    decision: unauthorized,
+    channelAdmission: { admitted: true, reason: 'allowlist-match' },
+    cancellationCapability: { supported: true },
+  });
+  assert.equal(factsUnauthorized.cancellation.eligible, false);
+  assert.equal(factsUnauthorized.cancellation.reason, 'unauthorized');
+  // 已授权但非中断文本（答案/普通消息）：意图未命中 ⇒ 不可取消（not-abort）
+  const notAbort = evaluateCommandIntake({ text: '好的', source: 'interaction-answer', scope: DIRECT_SCOPE });
+  const factsNotAbort = await resolveCommandAuthorizationAsync({
+    ctx: { Provider: 'qqbot', Surface: 'qqbot', AccountId: ACCOUNT_ID, SenderId: USER_OPENID, ChatType: 'direct' },
+    cfg: {},
+    decision: notAbort,
+    channelAdmission: { admitted: true, reason: 'allowlist-match' },
+    cancellationCapability: { supported: true },
+  });
+  assert.equal(factsNotAbort.cancellation.eligible, false);
+  assert.equal(factsNotAbort.cancellation.reason, 'not-abort');
+});
+
 await test('授权事实保留 scope / order / source / trust（异步后不丢）', async () => {
   const decision = evaluateCommandIntake({
     text: '/stop',
@@ -449,6 +541,44 @@ await test('插件不因 commands.text=false 丢弃命令（判定与配置无�
     const d = evaluateCommandIntake({ text: '/new', source: 'current-text', scope: DIRECT_SCOPE });
     assert.equal(d.candidate, true, `commands.text=${String(text)} 不得改变候选判定`);
     assert.equal(d.commandBody, '/new');
+  }
+});
+
+await test('nativeCommands 反例对照：声明 nativeCommands 的 surface 上 text=false 不再处理文本命令（SDK 实跑）', () => {
+  // QQBot 侧（未声明 nativeCommands）：text=false 照常处理文本命令（上一用例同款口径）
+  assert.equal(shouldHandleTextCommands({ cfg: { commands: { text: false } }, surface: 'qqbot' } as any), true);
+  // 对照组：surface **声明** nativeCommands=true ⇒ text=false 时核心不再处理
+  // 文本命令（命令只走 native 注册通道）；text=true 照常。核心按「已加载渠道
+  // 插件的 capabilities.nativeCommands」判定——用官方注册符号注入一个声明的
+  // 渠道插件后实跑核心路由判定（不桩改 SDK 文件、不静态匹配源码）。
+  const stateKey = Symbol.for('openclaw.pluginRegistryState');
+  const state = globalThis as Record<symbol, unknown>;
+  const prev = state[stateKey];
+  state[stateKey] = {
+    activeRegistry: {
+      channels: [{ plugin: { id: 'fake-native-cmd', meta: { label: 'Fake' }, capabilities: { nativeCommands: true } } }],
+    },
+    activeVersion: 1,
+  };
+  try {
+    assert.equal(
+      shouldHandleTextCommands({ cfg: { commands: { text: false } }, surface: 'fake-native-cmd' } as any),
+      false,
+      '声明 nativeCommands ⇒ text=false 不处理文本命令',
+    );
+    assert.equal(
+      shouldHandleTextCommands({ cfg: { commands: { text: true } }, surface: 'fake-native-cmd' } as any),
+      true,
+      '声明 nativeCommands ⇒ text=true 照常处理',
+    );
+    assert.equal(
+      shouldHandleTextCommands({ cfg: { commands: { text: false } }, surface: 'qqbot' } as any),
+      true,
+      '未声明 nativeCommands 的 surface 不受声明渠道影响（对照不串台）',
+    );
+  } finally {
+    if (prev === undefined) delete state[stateKey];
+    else state[stateKey] = prev;
   }
 });
 
@@ -548,6 +678,10 @@ function installFakeGateway() {
  * 造一条脱敏入站事件，走完中间件链 → 入队快照 → 序列化 → 重建。
  *
  * `requireMentionInGroup`：全量群模式（true ⇒ 未 @ 不放行）/ 仅 @ 模式。
+ * `sceneExt` + `refIndexStore`：真实引用链路——`sceneExt` 进原始事件的
+ * `message_scene.ext`（如 `ref_msg_idx=…` / `msg_idx=…`），`refIndexStore`
+ * 为 SDK `quoteRef` 的 ref-index 库（与「被引用消息」的记录同一份），
+ * 传入即实跑 `quoteRef` 解析 `ctx.state.quote`。
  */
 async function buildRebuiltMember(params: {
   content: string;
@@ -555,6 +689,8 @@ async function buildRebuiltMember(params: {
   rawEventType?: string;
   requireMentionInGroup?: boolean;
   kind?: 'group' | 'c2c';
+  sceneExt?: string[];
+  refIndexStore?: RefIndexStore;
 }) {
   const isC2C = params.kind === 'c2c';
   const rawEvent = isC2C
@@ -571,6 +707,7 @@ async function buildRebuiltMember(params: {
         author: { member_openid: USER_OPENID, username: '占位用户' },
         group_openid: GROUP_OPENID,
         mentions: params.mentions,
+        ...(params.sceneExt ? { message_scene: { ext: params.sceneExt } } : {}),
       };
   const dispatched = dispatchEvent(
     params.rawEventType ?? (isC2C ? 'C2C_MESSAGE_CREATE' : 'GROUP_AT_MESSAGE_CREATE'),
@@ -602,18 +739,27 @@ async function buildRebuiltMember(params: {
   } as any;
 
   if (!isC2C) {
-    // mentionGate → contentSanitizer（与 src/gateway/middleware-setup.ts 同款配置）
+    // mentionGate → contentSanitizer → quoteRef（与 src/gateway/middleware-setup.ts 同款配置；
+    // quoteRef 在真实链路的第 11 位，附件/装配之前——引用解析先于正文组装）
     await mentionGate({
       resolveConfig: () => ({
         requireMentionInGroup: params.requireMentionInGroup ?? true,
         ignoreOtherMentions: false,
       }),
     })(ctx, async () => {});
+    await contentSanitizer({
+      parseFaceTags: true,
+      transform: (content: string, c: any) => stripMentionText(content, c.message.mentions),
+    })(ctx, async () => {});
+    if (params.refIndexStore) {
+      await quoteRef({ store: params.refIndexStore })(ctx, async () => {});
+    }
+  } else {
+    await contentSanitizer({
+      parseFaceTags: true,
+      transform: (content: string, c: any) => stripMentionText(content, c.message.mentions),
+    })(ctx, async () => {});
   }
-  await contentSanitizer({
-    parseFaceTags: true,
-    transform: (content: string, c: any) => stripMentionText(content, c.message.mentions),
-  })(ctx, async () => {});
 
   // 门控结论（快照重建后 ctx.state 会被重建，故先取出来断言）
   const gateDecision = ctx.state.mention;
@@ -697,16 +843,45 @@ await test('AT 事件的他人标记残留 ⇒ 不构成命令（不得无条件
   assert.equal(payload.CommandSource, undefined);
 });
 
-await test('真实引用夹具：引用里的 /new 不得被当成命令', async () => {
+await test('真实引用夹具：被引用消息里的伪指令不产生命令候选（quoteRef 实跑）', async () => {
+  // 1) 被引用消息：他人早前发送，正文本身就是伪指令 `/new` ⇒ 真实 quoteRef 记录入库
+  const store = new MemoryRefIndexStore();
+  const quotedRaw = {
+    id: 'MSG_QUOTED_SRC',
+    content: '/new',
+    timestamp: '2026-01-01T00:00:00+08:00',
+    author: { member_openid: OTHER_OPENID, username: '占位成员' },
+    group_openid: GROUP_OPENID,
+    mentions: [],
+    message_scene: { ext: ['msg_idx=MSG_QUOTED_SRC'] },
+  };
+  const quotedEv = dispatchEvent('GROUP_AT_MESSAGE_CREATE', quotedRaw as any, ACCOUNT_ID);
+  assert.equal(quotedEv.action, 'message');
+  const noopLog = { info() {}, warn() {}, error() {}, debug() {} };
+  const quotedCtx: any = {
+    message: (quotedEv as any).msg,
+    state: {},
+    log: noopLog,
+    stop() {
+      (this as any).stopped = true;
+    },
+    stopped: false,
+  };
+  await quoteRef({ store })(quotedCtx, async () => {});
+  // 2) 当前用户回复**引用**这条消息（ref_msg_idx 指向它）⇒ quoteRef 解析 ctx.state.quote
   const rebuilt = await buildRebuiltMember({
-    content: '看看这个 /new 怎么用',
+    content: '看看这个',
     mentions: [BOT_MENTION],
+    sceneExt: ['ref_msg_idx=MSG_QUOTED_SRC'],
+    refIndexStore: store,
   });
+  assert.equal((rebuilt.ctx.state as any).quote?.text, '/new', '前置：引用已解析，伪指令在被引用文本里');
   const captured = await dispatchCaptured(rebuilt);
   assert.equal(captured.length, 1);
   const payload = captured[0]!.ctxPayload;
-  // 正文里的 /new 不是行首 ⇒ 不是命令候选（引用里的命令同理）
+  // 引用内容里的伪指令不是当前用户正文 ⇒ 不产生命令候选
   assert.equal(payload.CommandSource, undefined);
+  assert.notEqual(payload.CommandBody, '/new');
   assert.notEqual(payload.CommandTurn?.kind, 'text-slash');
 });
 
@@ -718,6 +893,9 @@ await test('C2C_MESSAGE_CREATE：/new ⇒ 命令候选且作用域为私聊', as
   assert.equal(payload.CommandBody, '/new');
   assert.equal(payload.CommandSource, 'text');
   assert.equal(payload.CommandTurn?.kind, 'text-slash');
+  // 已准入的 c2c 发送者、未配置发送者名单 ⇒ 沿用原策略：授权随渠道准入
+  assert.equal(payload.CommandAuthorized, true, 'C2C 端到端：已准入 ⇒ 命令授权');
+  assert.equal(payload.CommandTurn?.authorized, true);
 });
 
 await test('全量群模式对照：requireMention=true 未 @ 不放行 / false 放行', async () => {
@@ -784,6 +962,68 @@ await test('准入事实只能来自中间件写入的 ctx.state（缺失 ⇒ fa
     readChannelAdmission({ state: { channelAdmission: { admitted: false, reason: 'not-allowlisted' } } } as any),
     { admitted: false, reason: 'not-allowlisted' },
   );
+});
+
+// ── 7. 单题 ask_user 答案的来源标注 ─────────────────────────────────
+
+group('7. 单题 ask_user 答案的来源标注（防误取消）');
+
+await test('来源分类：pending 单题在场 + 非命令候选 ⇒ interaction-answer；命令候选与群聊不受影响', () => {
+  // 单题答案：非命令文本 = 作答
+  assert.equal(
+    resolveCommandIntakeSource({ chatScope: 'direct', hasPendingSingleQuestion: true, isCommandCandidate: false }),
+    'interaction-answer',
+  );
+  // 命令候选永远是命令（逃生通道：答题期间 /new 照常可用，对齐顺序题）
+  assert.equal(
+    resolveCommandIntakeSource({ chatScope: 'direct', hasPendingSingleQuestion: true, isCommandCandidate: true }),
+    'current-text',
+  );
+  // 无 pending ⇒ 照旧 current-text；群聊不受单题机制影响
+  assert.equal(
+    resolveCommandIntakeSource({ chatScope: 'direct', hasPendingSingleQuestion: false, isCommandCandidate: false }),
+    'current-text',
+  );
+  assert.equal(
+    resolveCommandIntakeSource({ chatScope: 'group', hasPendingSingleQuestion: true, isCommandCandidate: false }),
+    'current-text',
+  );
+});
+
+await test('单题答案文本为 stop ⇒ 不产生可信中断意图（误标 current-text 时会——改前行为对照）', () => {
+  const mkDecision = (source: 'current-text' | 'interaction-answer') =>
+    evaluateInboundCommandIntake({
+      ctx: { message: { content: 'stop' } },
+      msg: {},
+      source,
+      scope: DIRECT_SCOPE,
+    });
+  // 正确分类（答案）：不产生中断意图
+  const answer = mkDecision(resolveCommandIntakeSource({ chatScope: 'direct', hasPendingSingleQuestion: true, isCommandCandidate: false }));
+  assert.equal(answer.source, 'interaction-answer');
+  assert.equal(answer.abortIntent.requested, false, '答案里的 stop 不是用户在下令');
+  assert.equal(answer.abortIntent.sourceTrusted, false);
+  assert.equal(answer.trust.trusted, false);
+  // 对照（改前行为：误标 current-text）：stop 会产生可信中断意图 ⇒ 误取消
+  const mislabeled = mkDecision('current-text');
+  assert.equal(mislabeled.abortIntent.requested, true, '对照：current-text 视角 stop 命中中断触发词');
+  assert.equal(mislabeled.abortIntent.sourceTrusted, true);
+});
+
+await test('端到端：pending 单题在场，答案 stop ⇒ 不得声称命令已授权（授权未评估）', async () => {
+  registerPendingSingleQuestion(ACCOUNT_ID, 'q-stop-answer', 'c2c', USER_OPENID);
+  try {
+    const rebuilt = await buildRebuiltMember({ content: 'stop', kind: 'c2c' });
+    const captured = await dispatchCaptured(rebuilt);
+    assert.equal(captured.length, 1, '答案照常转发框架（框架认领通道）');
+    const payload = captured[0]!.ctxPayload;
+    // 正确分类 ⇒ 无中断意图、非命令候选 ⇒ 授权未评估 ⇒ frameworkAuthorized=false；
+    // 改前误标 current-text ⇒ stop 命中中断触发词 ⇒ SDK 默认放行 ⇒ true（误取消面）。
+    assert.equal(payload.CommandAuthorized, false, '单题答案不是可信中断/命令 ⇒ 不得声称已授权');
+    assert.equal(payload.CommandSource, undefined, '答案不是斜杠命令');
+  } finally {
+    markSingleQuestionResolved('q-stop-answer');
+  }
 });
 
 // ── 汇总 ────────────────────────────────────────────────────────────

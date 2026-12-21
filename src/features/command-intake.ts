@@ -55,12 +55,15 @@
  * ## 依赖面
  *
  * 本模块是**叶子**：只依赖 SDK（`command-primitives-runtime` /
- * `command-auth-native`），**不 import** 任何 `ingress-*` / `../dispatch/` /
- * 本目录其它功能模块——零依赖即无环（`tests/group-inbound-shared.test.ts` 的
+ * `command-auth-native`）与同目录的**零依赖**到达戳模块（`arrival-stamp.ts`，
+ * 它只 import SDK 类型——无环）。**不 import** 任何 `ingress-*` /
+ * `../dispatch/` / 其它功能模块（`tests/group-inbound-shared.test.ts` 的
  * 反向锁同样覆盖它）。
  */
 import { isAbortRequestText } from 'openclaw/plugin-sdk/command-primitives-runtime';
 import { resolveCommandAuthorizationAsync as resolveSdkCommandAuthorizationAsync } from 'openclaw/plugin-sdk/command-auth-native';
+import { captureLocalArrivalMs } from './arrival-stamp.js';
+import type { MiddlewareContext } from '@tencent-connect/qqbot-nodejs';
 
 // ── 类型 ────────────────────────────────────────────────────────────────
 
@@ -95,8 +98,8 @@ export interface CommandMentionEntry {
 /**
  * 判定作用域（C 的取消范围必需）。
  *
- * - `chatType`：决定授权策略（群聊严格 fail-closed / 私聊沿用原策略）与
- *   取消是否受支持；
+ * - `chatType`：决定授权策略（群聊严格 fail-closed / 私聊沿用原策略），
+ *   也是取消能力的**缺省**依据（群 false / 私聊 true——真实能力由调用方注入）；
  * - `accountId` + `senderId` + `groupId`：限定「取消谁的消息」的范围。
  */
 export interface CommandScope {
@@ -121,6 +124,11 @@ export interface CommandIntakeInput {
   rawEventType?: string;
   /** 本地到达时刻（缺省取调用时刻；排序标记，便于限定取消范围） */
   receivedAtMs?: number;
+  /**
+   * 渠道取消能力（可选注入；C 接入后传真实能力，A 不需要知道 C 的实现）。
+   * 缺省按渠道：群聊 `supported=false`（`group-unsupported`）、私聊 `true`。
+   */
+  cancellationCapability?: CommandCancellationCapability;
   /** 判定作用域（**必填**） */
   scope: CommandScope;
 }
@@ -176,6 +184,8 @@ export interface CommandIntakeDecision {
   order: { receivedAtMs: number };
   /** 不可信 / 不可取消标记 */
   trust: CommandTrust;
+  /** 渠道取消能力（注入优先；缺省按渠道）——异步授权的缺省能力来源 */
+  cancellation: CommandCancellationCapability;
   /** 判定作用域（C 的取消范围必需） */
   scope: CommandScope;
 }
@@ -222,11 +232,25 @@ export interface CommandAuthorizationBasis {
   invalidReason?: string;
 }
 
-/** 取消能力（C 消费） */
+/**
+ * 渠道取消能力（调用方**注入**；C 接入后传真实能力）。
+ *
+ * 缺省按渠道：群聊插件级取消尚未实现 ⇒ `supported=false`（`group-unsupported`）、
+ * 私聊 `supported=true`。注入**只表达渠道能力**——`eligible` / `cancellable`
+ * 仍要求来源可信 ∧ 已授权 ∧ 能力支持，注入不会越权。
+ */
+export interface CommandCancellationCapability {
+  /** 该渠道当前是否支持插件级取消 */
+  supported: boolean;
+  /** 不支持时的原因（缺省群聊 = `group-unsupported`） */
+  reason?: CommandCancellationReason;
+}
+
+/** 取消能力事实（C 消费） */
 export interface CommandCancellationFacts {
-  /** 是否**可以**发起取消（意图 ∧ 来源可信 ∧ 已授权 ∧ 渠道支持） */
+  /** 是否**可以**发起取消（意图 ∧ 来源可信 ∧ 已授权 ∧ 能力支持） */
   eligible: boolean;
-  /** 当前渠道/场景是否支持插件级取消（群聊尚未实现 ⇒ false） */
+  /** 渠道取消能力（注入优先；缺省按渠道：群 false / 私聊 true） */
   supported: boolean;
   /** 不可取消的原因 */
   reason?: CommandCancellationReason;
@@ -263,14 +287,14 @@ export interface CommandAuthorizationFacts {
     requested: boolean;
     /** 发送者有权发起中断 */
     authorized: boolean;
-    /** **授权后**的事实：可以安全取消（来源可信 ∧ 已授权 ∧ 渠道支持） */
+    /** **授权后**的事实：可以安全取消（来源可信 ∧ 已授权 ∧ 能力支持） */
     cancellable: boolean;
     /** 命中的规范化文本（审计用） */
     trigger?: string;
     /** 不可取消 / 未授权的原因 */
     reason?: string;
   };
-  /** 取消能力（C 消费：群聊当前 `supported=false`） */
+  /** 取消能力（C 消费：缺省群聊 `supported=false`，可注入覆盖） */
   cancellation: CommandCancellationFacts;
   /** 是否因异常 / 结果不确定 / 配置非法而 fail-closed */
   failClosed: boolean;
@@ -294,6 +318,11 @@ export interface CommandAuthorizationParams {
   decision: CommandIntakeDecision;
   /** 渠道准入结论（来自中间件写入 `ctx.state` 的真实结论，**不是**凭空构造） */
   channelAdmission: { admitted: boolean; reason?: string };
+  /**
+   * 渠道取消能力（可选注入，优先于 `decision.cancellation`）。
+   * C 接入后传真实能力；缺省用判定结论携带的能力（又缺省按渠道）。
+   */
+  cancellationCapability?: CommandCancellationCapability;
 }
 
 // ── 同步判定 ────────────────────────────────────────────────────────────
@@ -349,10 +378,14 @@ export function evaluateCommandIntake(input: CommandIntakeInput): CommandIntakeD
   // 停止 / …）。不可信来源**不产生**中断意图（引用、历史、转写、附件名、
   // 交互答案里的 "stop" 不是用户在下令）。
   const abortRequested = trusted && normalized.length > 0 && isAbortRequestText(normalized);
+  // 到达时刻：显式传入优先；缺省取**调用时刻**（有 ctx 的入口用
+  // `captureLocalArrivalMs` 缺省读本地到达戳，见 evaluateInboundCommandIntake）。
   const receivedAtMs =
     typeof input.receivedAtMs === 'number' && Number.isFinite(input.receivedAtMs)
       ? input.receivedAtMs
       : Date.now();
+  // 渠道取消能力：注入优先，缺省按渠道（群 false / 私聊 true）。
+  const cancellation = input.cancellationCapability ?? defaultCancellationCapability(input.scope.chatType);
 
   return {
     candidate,
@@ -371,8 +404,9 @@ export function evaluateCommandIntake(input: CommandIntakeInput): CommandIntakeD
       cancelEligible: abortRequested,
       ...(abortRequested ? {} : { reason: trusted ? 'not-abort-intent' : 'untrusted-source' }),
     },
+    cancellation,
     scope: input.scope,
-  };
+ };
 }
 
 /**
@@ -380,16 +414,21 @@ export function evaluateCommandIntake(input: CommandIntakeInput): CommandIntakeD
  *
  * 读 `ctx.message.content`（**清洗后**的正文）、`msg.mentions`、
  * `msg.rawEventType`——**不读** `msg.content`（平台原文）参与命令识别。
+ * `order.receivedAtMs` 缺省读**本地到达戳**（`captureLocalArrivalMs(ctx)`：
+ * 优先 SDK `ctx.receivedAt`，缺失回落构造时刻）——同一防抖窗内逆序判定时，
+ * order 仍按**到达先后**而非判定先后（B 与 pending 到达戳比较依赖这一点）。
  */
 export function evaluateInboundCommandIntake(params: {
-  ctx: { message?: { content?: unknown } };
+  ctx: { message?: { content?: unknown }; receivedAt?: unknown };
   msg: { mentions?: unknown; rawEventType?: unknown };
   /** 文本来源（**必填**） */
   source: CommandTextSource;
   /** 判定作用域（**必填**） */
   scope: CommandScope;
-  /** 本地到达时刻（缺省取调用时刻） */
+  /** 本地到达时刻（缺省读 ctx 的本地到达戳） */
   receivedAtMs?: number;
+  /** 渠道取消能力（可选注入；缺省按渠道） */
+  cancellationCapability?: CommandCancellationCapability;
 }): CommandIntakeDecision {
   const { ctx, msg } = params;
   const mentions = Array.isArray(msg.mentions)
@@ -401,7 +440,8 @@ export function evaluateInboundCommandIntake(params: {
     rawText: undefined,
     mentions,
     rawEventType: typeof msg.rawEventType === 'string' ? msg.rawEventType : undefined,
-    receivedAtMs: params.receivedAtMs,
+    receivedAtMs: params.receivedAtMs ?? captureLocalArrivalMs(ctx as MiddlewareContext),
+    cancellationCapability: params.cancellationCapability,
     scope: params.scope,
   });
 }
@@ -461,6 +501,9 @@ export function inspectCommandAuthorizationBasis(cfg: unknown): CommandAuthoriza
  * - **群聊不把「渠道准入」当命令授权依据**：群准入是群粒度（群 openid），
  *   与「群成员能否执行命令」无关。⇒ 群聊调用 SDK 时 `commandAuthorized`
  *   传 `false`（私聊传渠道准入结论：c2c 准入是**发送者粒度**）；
+ * - **取消能力可注入**：`cancellationCapability` 入参（或判定结论携带的
+ *   `decision.cancellation`）覆盖渠道缺省——`eligible`/`cancellable` 的语义
+ *   恒为「来源可信 ∧ 已授权 ∧ 能力支持」，不叠加会话类型门；
  * - **异常或结果不确定一律 fail-closed**：不授权、不取消。
  */
 export async function resolveCommandAuthorizationAsync(
@@ -471,6 +514,10 @@ export async function resolveCommandAuthorizationAsync(
   const isGroup = scope.chatType === 'group';
   const requested = decision.abortIntent.requested;
   const basis = inspectCommandAuthorizationBasis(params.cfg);
+  // 渠道取消能力：入参注入优先，其次判定结论携带的能力，最后按渠道缺省
+  // （群 false / 私聊 true）。「是不是命令/能不能取消」不再叠加 !isGroup 门。
+  const cancellationCapability =
+    params.cancellationCapability ?? decision.cancellation ?? defaultCancellationCapability(scope.chatType);
 
   const base = (over: Partial<CommandAuthorizationFacts> = {}): CommandAuthorizationFacts => ({
     candidate: {
@@ -495,8 +542,7 @@ export async function resolveCommandAuthorizationAsync(
     },
     cancellation: {
       eligible: false,
-      // 群聊的插件级取消尚未实现（C 负责）⇒ 当前不可取消。
-      supported: !isGroup,
+      supported: cancellationCapability.supported,
       ...(requested ? {} : { reason: 'not-abort' }),
     },
     failClosed: false,
@@ -529,8 +575,14 @@ export async function resolveCommandAuthorizationAsync(
       },
       cancellation: {
         eligible: false,
-        supported: !isGroup,
-        reason: cancellationReason({ requested, trusted: decision.trust.trusted, authorized: false, isGroup }),
+        supported: cancellationCapability.supported,
+        reason: cancellationReason({
+          requested,
+          trusted: decision.trust.trusted,
+          authorized: false,
+          supported: cancellationCapability.supported,
+          unsupportedReason: cancellationCapability.reason,
+        }),
       },
       failClosed,
     });
@@ -576,7 +628,10 @@ export async function resolveCommandAuthorizationAsync(
   }
 
   const abortAuthorized = authorized && requested;
-  const cancellable = abortAuthorized && decision.trust.trusted && !isGroup;
+  // 可取消 = 来源可信 ∧ 已授权 ∧ 能力支持（不再叠加 !isGroup——群聊不可取消
+  // 只表达为缺省能力的 supported=false / reason='group-unsupported'，C 注入
+  // 真实能力后即可表达群聊可取消）。
+  const cancellable = abortAuthorized && decision.trust.trusted && cancellationCapability.supported;
 
   return {
     ...base(),
@@ -601,12 +656,13 @@ export async function resolveCommandAuthorizationAsync(
     },
     cancellation: {
       eligible: cancellable,
-      supported: !isGroup,
+      supported: cancellationCapability.supported,
       reason: cancellationReason({
         requested,
         trusted: decision.trust.trusted,
         authorized,
-        isGroup,
+        supported: cancellationCapability.supported,
+        unsupportedReason: cancellationCapability.reason,
       }),
     },
   };
@@ -614,16 +670,27 @@ export async function resolveCommandAuthorizationAsync(
 
 // ── 内部 ────────────────────────────────────────────────────────────────
 
+/**
+ * 渠道取消能力的**缺省**值：群聊插件级取消尚未实现 ⇒ `supported=false`
+ * （`group-unsupported`）；私聊 `supported=true`。真实能力由 C 注入覆盖。
+ */
+export function defaultCancellationCapability(chatType: CommandScope['chatType']): CommandCancellationCapability {
+  return chatType === 'group'
+    ? { supported: false, reason: 'group-unsupported' }
+    : { supported: true };
+}
+
 function cancellationReason(params: {
   requested: boolean;
   trusted: boolean;
   authorized: boolean;
-  isGroup: boolean;
+  supported: boolean;
+  unsupportedReason?: CommandCancellationReason;
 }): CommandCancellationReason | undefined {
   if (!params.requested) return 'not-abort';
   if (!params.trusted) return 'untrusted';
   if (!params.authorized) return 'unauthorized';
-  if (params.isGroup) return 'group-unsupported';
+  if (!params.supported) return params.unsupportedReason ?? 'group-unsupported';
   return undefined;
 }
 

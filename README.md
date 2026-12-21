@@ -644,7 +644,9 @@ explicit sender-level list exists:
 | `commands.allowFrom.qqbot: ["*"]` | Every sender in the group |
 | `commands.ownerAllowFrom: ["SENDER_OPENID"]` (no `allowFrom.qqbot`) | The listed owners only |
 
-Private chats are unchanged: an admitted direct-chat sender may still run commands, exactly as before.
+Direct chats without a configured `commands.allowFrom` behave exactly as before: an admitted
+direct-chat sender may still run commands. If `commands.allowFrom` (qqbot or `*`) is configured,
+direct-chat commands are judged by that same sender list.
 
 > **Migration (breaking change for groups).** Earlier versions let *any* member of an admitted group run
 > commands. After upgrading, group commands are denied until you configure one of the lists above —

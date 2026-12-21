@@ -112,6 +112,7 @@ import { shortId } from '../utils/redaction.js';
 import { sharedState } from '../utils/shared-state.js';
 import { captureLocalArrivalMs, localArrivalMs } from './arrival-stamp.js';
 import {
+  defaultCancellationCapability,
   evaluateInboundCommandIntake,
   type CommandIntakeDecision,
   type CommandScope,
@@ -302,6 +303,8 @@ export function mergeAssembledBodies(list: AssembledBody[]): AssembledBody {
       cancelEligible: false,
       reason: 'not-abort-intent',
     },
+    cancellation: carrierDecision?.cancellation
+      ?? defaultCancellationCapability(carrierDecision?.scope.chatType ?? 'direct'),
     scope: carrierDecision?.scope ?? { chatType: 'direct', accountId: '', senderId: '' },
   };
   return { webBody, agentBody, rawBody, systemPrompt, commandText: rawBody, commandDecision };

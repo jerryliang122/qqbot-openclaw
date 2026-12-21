@@ -13,11 +13,14 @@
 ### 群聊命令授权改为按发送者严格 fail-closed（#263 任务 A）
 
 - **群准入与命令授权分开**：群准入按**群 openid**（`groupAllowFrom`），只说明「这个群能接入 bot」；群里某个成员能不能执行 `/…` 命令按**发送者**判定。此前两者混同——准入群里的任意成员都能执行命令、能触发取消。
-- **群聊没有发送者级名单 ⇒ 谁都不能执行命令**：未配置 `commands.allowFrom.qqbot` / `commands.ownerAllowFrom` 时一律拒绝（不再吃框架「准入即放行」的默认分支）；私聊行为不变。名单与 owner 的裁决交给 OpenClaw 官方机制：全局 `commands.allowFrom` 优先于 `commands.ownerAllowFrom`，显式空名单即拒绝，通配 `*` 放行，配置形态非法（如 `commands.allowFrom` 写成数组）一律拒绝。
+- **群聊没有发送者级名单 ⇒ 谁都不能执行命令**：未配置 `commands.allowFrom.qqbot` / `commands.ownerAllowFrom` 时一律拒绝（不再吃框架「准入即放行」的默认分支）；私聊在未配置 `commands.allowFrom` 时行为不变，配置后私聊同样按名单裁决。名单与 owner 的裁决交给 OpenClaw 官方机制：全局 `commands.allowFrom` 优先于 `commands.ownerAllowFrom`，显式空名单即拒绝，通配 `*` 放行，配置形态非法（如 `commands.allowFrom` 写成数组）一律拒绝。
 - **迁移说明**：升级后群聊命令默认被拒，需要显式配置允许执行命令的成员 OpenID（群消息发言人标签 `[角色] 昵称（openid）：` 里的 openid），例如 `commands.allowFrom.qqbot: ["MEMBER_OPENID"]`；或用 `commands.ownerAllowFrom` 只放行 owner。
 - **`commands.text=false` 不再丢弃文本命令**：OpenClaw 在没有原生命令的渠道上照常解析 `/…`（官方语义，见 `docs/tools/slash-commands.md`）。插件改为把已知/未知命令一律交由框架按自身规则解析，保留框架原有的拒绝或静默行为，不追加固定提示。
 - **命令正文与核心同源**：`CommandBody` / `textForCommands` 改用规范化正文（只剥离**前导**的本机器人提及，参数内部的提及与空白原样保留），核心不再按平台原文二次探测命令。
 - 新的命令入站契约（`src/features/command-intake.ts`）冻结给后续任务：作用域（会话类型 / 账号 / 发送者 / 群）、本地到达序、文本来源（区分交互答案）、中断意图与取消能力（群聊当前不可取消）。
+- **取消能力可注入**：`cancellationCapability` 入参（同步判定与异步授权入口均可）让任务 C 传入真实渠道取消能力，不需要改契约；缺省按渠道（群聊 `supported=false` / `group-unsupported`，私聊 `true`）。`eligible` / `cancellable` 的语义恒为「来源可信 ∧ 已授权 ∧ 能力支持」，不再叠加会话类型门。
+- **`order.receivedAtMs` 改取本地到达戳**：命令判定入口缺省读 `captureLocalArrivalMs(ctx)`（优先 SDK `ctx.receivedAt`），`order` 反映**到达先后**而非判定先后——同一防抖窗内逆序判定不再与 pending 项的到达戳错序。
+- **单题 ask_user 答案不再当作可信中断**：pending 单题在场时，非命令候选的答案文本判定记 `interaction-answer`（对齐顺序题）——答案里的 `stop` 不再产生可信中断意图，消除误取消面；命令候选仍是命令（答题期间 `/new` 照常可用）。
 
 
 ---
