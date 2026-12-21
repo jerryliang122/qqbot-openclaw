@@ -49,6 +49,7 @@ import {
   resetIngressStateForTest,
 } from '../src/features/ingress-queue.js';
 import { INGRESS_PAYLOAD_VERSION, type QQBotIngressPayload } from '../src/features/ingress-payload.js';
+import { sharedState } from '../src/utils/shared-state.js';
 import { _resetAdaptersCache } from '../src/adapter/resolve.js';
 import type { MiddlewareContext, QQBotInboundMessage } from '@tencent-connect/qqbot-nodejs';
 
@@ -515,11 +516,11 @@ await test('中断落在收集窗口内：A 已被在途批次领取 ⇒ 台账�
 
   // 在途批次收尾：过滤点拦截台账命中的 A（删除），B（主行）继续
   const handle = makeHandle(q, runtime);
-  const result = await dispatchClaimedGroupEvent(headClaim!, lifecycle as never, handle, undefined).then(
-    () => 'dispatched',
-    () => 'dispatch-failed',
-  );
-  assert.equal(result, 'dispatch-failed', '裸派发链抛错（预期；测试只观察队列状态）');
+  // 派发链落点（resolve / reject）取决于幂等守卫是否可用——CI 状态库可用
+  // ⇒ 降级 runtime 下正常 resolve；沙箱状态库打不开 ⇒ 守卫 reject。落点是
+  // 环境副产物，不是被测行为 ⇒ 只收口等待（防 unhandledRejection），关键
+  // 断言全部落在队列状态 / 台账上（两种环境恒一致、且恒执行）。
+  await dispatchClaimedGroupEvent(headClaim!, lifecycle as never, handle, undefined).catch(() => undefined);
   const a5Id = buildIngressQueueId(ACCOUNT, 'mA5');
   assert.ok(!q.rows.has(a5Id), '被取消的 A 必须以自己的 claim token 删除，不得释放回队列');
   assert.equal(isRowCancelledByAbort(a5Id), false, '台账条目结算后清除（同 id 新行不得再被当作已取消）');
@@ -957,12 +958,22 @@ await test('9.6 闸门按 账号+群 维度：他群的派发不被阻塞', asyn
     resolveAuthorization: realAuthWithDelay(150),
   });
   assert.equal(isAbortGatePending(ACCOUNT, GROUP), true);
+  // 幂等守卫替身（第四轮修订）：经 sharedState('ingressEffectGuards') 注入
+  // 内存版守卫，只替换 runOnce 的 executed 语义（run 照常执行真实派发链，
+  // 不绕过闸门 / 过滤 / 结算）⇒ CI（真守卫可用）与沙箱（真守卫 reject）
+  // 行为一致，「他群派发是否被闸阻塞」才能在两种环境下断言同一落点。
+  sharedState<Map<string, unknown>>('ingressEffectGuards', () => new Map()).set(ACCOUNT, {
+    runOnce: async <T>(p: { eventId: string; effect: string; run: () => Promise<T> }) => ({
+      kind: 'executed' as const,
+      value: await p.run(),
+    }),
+  });
   // 他群派发立即推进（不等本群的闸）
   const otherDispatch = dispatchClaimedGroupEvent(otherClaim!, makeLifecycle(q, otherLane) as never, makeHandle(q, runtime), undefined).then(
     () => 'settled',
     () => 'dispatch-failed',
   );
-  assert.equal(await otherDispatch, 'dispatch-failed', '他群派发不等本群闸门（已推进到派发点）');
+  assert.equal(await otherDispatch, 'settled', '他群派发不等本群闸门（已推进到派发点并结算）');
   assert.equal(isAbortGatePending(ACCOUNT, GROUP), true, '他群派发完成时本群闸仍未落 ⇒ 未被阻塞');
   await sched;
   assert.equal(isAbortGatePending(ACCOUNT, GROUP), false);
@@ -1177,15 +1188,43 @@ await test('9.11 派发前闸：中断在收集窗口内到达（经真实调度
     },
   };
   const handle = makeHandle(q, runtime);
-  const result = await dispatchClaimedGroupEvent(headClaim!, lifecycle as never, handle, undefined).then(
-    () => 'dispatched',
-    () => 'dispatch-failed',
-  );
-  assert.equal(result, 'dispatch-failed', '裸派发链抛错（预期；只观察队列状态）');
+  // 派发链落点随幂等守卫可用性而异（CI resolve / 沙箱 reject）——环境副产物
+  // 不是被测行为 ⇒ 只收口等待；关键断言（过滤点以自己 token 结算窗口内领取
+  // 的 X、台账结算后清除、闸门释放）在两种环境下都执行。
+  await dispatchClaimedGroupEvent(headClaim!, lifecycle as never, handle, undefined).catch(() => undefined);
   assert.ok(!q.rows.has(xId), '派发前闸保证台账先写 ⇒ 过滤点以自己的 token 结算窗口内领取的 X');
   assert.equal(isRowCancelledByAbort(xId), false, '台账条目结算后清除');
   assert.equal(isAbortGatePending(ACCOUNT, GROUP), false, '闸门已释放');
   await delay(280); // 收尾：慢授权续体彻底结束，避免跨测试副作用
+  resetGroupAbortCancelStateForTest();
+});
+
+await test('9.12 授权后队列读悬挂 ⇒ 有界超时折算 cancel-error：一行不删、闸门释放', async () => {
+  await beforeEachTest();
+  const q = makeFakeQueue();
+  const runtime = makeQueueRuntime(OWNER_CFG, q);
+  await q.queue.enqueue(buildIngressQueueId(ACCOUNT, 'mHang12'), makePayload({ messageId: 'mHang12', senderId: OWNER_A, content: '你好H', receivedAtMs: 1000 }), { receivedAt: 1000, laneKey: 'L' });
+  // 队列读永不结算（悬挂形态）：只能靠读超时折算 fail-closed——悬挂不得把
+  // 闸门拖到每批等闸硬上限（终审低风险项）
+  const hangingQueue = {
+    listUnsettled: () => new Promise<never>(() => {}),
+    listPending: async () => new Promise<never>(() => {}),
+    listClaims: async () => new Promise<never>(() => {}),
+  } as unknown as ChannelIngressQueue<QQBotIngressPayload>;
+  const sched = scheduleGroupAbortCancellation({
+    payload: makePayload({ messageId: 'mStopHang12', senderId: OWNER_A, content: 'stop', abortPending: true, receivedAtMs: 1001 }),
+    runtime,
+    accountId: ACCOUNT,
+    queue: hangingQueue,
+    resolveAuthorization: realAuthWithDelay(10),
+    queueReadTimeoutMs: 120,
+  });
+  const outcome = await sched;
+  assert.equal(outcome?.evaluated, true);
+  assert.equal(outcome?.cancelled, false);
+  assert.equal(outcome?.reason, 'cancel-error', '读悬挂 ⇒ 超时按读失败外抛，调度器折算 fail-closed');
+  assert.ok(q.rows.has(buildIngressQueueId(ACCOUNT, 'mHang12')), '一行不删');
+  assert.equal(isAbortGatePending(ACCOUNT, GROUP), false, '闸门已释放（悬挂的队列读不得拖住闸门）');
   resetGroupAbortCancelStateForTest();
 });
 

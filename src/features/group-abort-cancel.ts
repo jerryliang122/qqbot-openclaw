@@ -106,10 +106,17 @@ const CANCEL_LEDGER_TTL_MS = 15 * 60_000;
 export const ABORT_AUTH_TIMEOUT_MS = 2_000;
 
 /**
- * 等闸硬上限（毫秒）：授权超时 + 结算余量。兜底「闸门泄漏」形态——
+ * 授权后的队列读有界超时（毫秒）：`listUnsettled` / `listPending` 悬挂时闸门
+ * 不能被拖到每批硬上限（该群每批固定延迟直至重启）⇒ 超时按读失败外抛，由
+ * 调度器折算 fail-closed 并在 finally 落闸（终审低风险项）。
+ */
+export const ABORT_QUEUE_READ_TIMEOUT_MS = 1_000;
+
+/**
+ * 等闸硬上限（毫秒）：授权超时 + 队列读超时。兜底「闸门泄漏」形态——
  * 即使调度方异常路径漏了释放，派发侧也不会被无限期卡住（不阻塞后续队列）。
  */
-export const ABORT_GATE_MAX_WAIT_MS = ABORT_AUTH_TIMEOUT_MS + 1_000;
+export const ABORT_GATE_MAX_WAIT_MS = ABORT_AUTH_TIMEOUT_MS + ABORT_QUEUE_READ_TIMEOUT_MS;
 
 // ── 取消台账（「已领取未提交」行的派发前拦截依据） ──────────────────────
 
@@ -264,6 +271,8 @@ export interface GroupAbortCancellationParams {
   queue?: ChannelIngressQueue<QQBotIngressPayload> | null;
   /** 授权有界超时（缺省 `ABORT_AUTH_TIMEOUT_MS`；测试可注入更小值） */
   authTimeoutMs?: number;
+  /** 授权后队列读有界超时（缺省 `ABORT_QUEUE_READ_TIMEOUT_MS`；测试可注入更小值） */
+  queueReadTimeoutMs?: number;
   /** 授权解析器（缺省统一契约；测试注入延迟 / 超时 / 失败形态） */
   resolveAuthorization?: typeof resolveCommandAuthorizationAsync;
   log?: PluginLogger;
@@ -330,6 +339,28 @@ async function raceAuthDeadline(attempt: Promise<AuthAttempt>, timeoutMs: number
     // 「无其他事件」时定时器饿死 ⇒ 调用方永久悬挂，裁定 #4 的「有界」失守）。
     timer = setTimeout(() => resolve({ kind: 'timeout' }), timeoutMs);
   });
+  try {
+    return await Promise.race([attempt, deadline]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
+ * 授权后的队列读有界竞速：读悬挂 ⇒ 超时后按读失败外抛——由
+ * `scheduleGroupAbortCancellation` 的 catch 折算 fail-closed、finally 落闸
+ * （与「读抛错」同一条封口路径，闸门必然释放）。定时器刻意不 unref（同
+ * `raceAuthDeadline`：超时必须真正触发）；输掉竞速的一侧稍后 reject 时挂
+ * no-op catch 封口，不产生 unhandledRejection。
+ */
+async function raceQueueReadDeadline<T>(read: () => Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`abort queue read timeout (${timeoutMs}ms) ⇒ fail-closed`)), timeoutMs);
+  });
+  deadline.catch(() => {});
+  const attempt = read();
+  attempt.catch(() => {});
   try {
     return await Promise.race([attempt, deadline]);
   } finally {
@@ -443,7 +474,10 @@ export async function runGroupAbortCancellation(
     return { ...empty, evaluated: true, reason: 'durable-unavailable', facts };
   }
 
-  // ④ 扫在途行（listUnsettled 一次读齐；缺该方法的老实现退化为分别读）
+  // ④ 扫在途行（listUnsettled 一次读齐；缺该方法的老实现退化为分别读）。
+  //    读有界（终审低风险项）：listUnsettled / listPending 悬挂 ⇒ 超时按读
+  //    失败外抛 ⇒ 调度器折算 fail-closed（一行不删）、finally 落闸——悬挂的
+  //    队列读不得把该群的每批派发拖到等闸硬上限。
   const cutoffMs = decision.order.receivedAtMs;
   const abortScope = {
     accountId,
@@ -453,13 +487,19 @@ export async function runGroupAbortCancellation(
   };
   let pending: ChannelIngressQueueRecord<QQBotIngressPayload>[] = [];
   let claims: QQBotIngressClaim[] = [];
-  if (typeof queue.listUnsettled === 'function') {
-    const unsettled = await queue.listUnsettled();
+  const readTimeoutMs = params.queueReadTimeoutMs ?? ABORT_QUEUE_READ_TIMEOUT_MS;
+  const listUnsettled = queue.listUnsettled;
+  if (typeof listUnsettled === 'function') {
+    const unsettled = await raceQueueReadDeadline(() => listUnsettled.call(queue), readTimeoutMs);
     pending = [...(unsettled.pending ?? [])];
     claims = [...(unsettled.claims ?? [])];
   } else {
-    pending = await queue.listPending({ orderBy: 'received' });
-    claims = await queue.listClaims();
+    const legacy = await raceQueueReadDeadline(
+      async () => ({ pending: await queue.listPending({ orderBy: 'received' }), claims: await queue.listClaims() }),
+      readTimeoutMs,
+    );
+    pending = [...legacy.pending];
+    claims = [...legacy.claims];
   }
 
   const cancelledRowIds: string[] = [];
