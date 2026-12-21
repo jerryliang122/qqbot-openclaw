@@ -522,7 +522,7 @@ await test('R-C：room_event 群里被 @ 的那条仍然是 user_request（不�
   const { classifyInboundEventKind } = await import('../src/features/room-event.js');
   const kind = classifyInboundEventKind({
     isGroup: true,
-    rawBody: '@bot 在吗',
+    commandBody: undefined,
     wake: { wasMentioned: true, source: 'mention' },
     unmentionedInbound: 'room_event',
   });

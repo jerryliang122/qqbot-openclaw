@@ -27,6 +27,10 @@ import type { ResolvedQQBotAccount } from '../types.js';
 import type { ProcessedAttachments } from '../middleware/attachment.js';
 import { getAdapters } from '../adapter/resolve.js';
 import { matchesNamePattern } from '../utils/mention.js';
+import {
+  evaluateInboundCommandIntake,
+  type CommandIntakeDecision,
+} from '../features/command-intake.js';
 import { resolveWakeDecision } from '../features/room-event.js';
 import { groupAuthor } from '../features/room-moderation.js';
 
@@ -46,6 +50,12 @@ export interface AssembledBody {
   agentBody: string;
   /** 原始 content（命令解析 / 审计用） */
   rawBody: string;
+  /**
+   * 规范化命令正文（统一契约 `features/command-intake.ts` 产出）：
+   * 只在「是命令候选」时存在——去掉前导空白与**平台确认的本机器人提及**，
+   * 保留参数内部空白与换行。非命令时为 undefined。
+   */
+  commandBody?: string;
   /** 群系统提示（account.systemPrompt + 群级提示拼接） */
   systemPrompt?: string;
 }
@@ -68,6 +78,7 @@ export function assembleBody(
     isGroup: layers.isGroup,
     wasMentioned: layers.wasMentioned,
     history: layers.history,
+    commandDecision: layers.commandDecision,
   });
 
   // ── webBody ──
@@ -80,7 +91,17 @@ export function assembleBody(
 
   const systemPrompt = account.systemPrompt?.trim() || undefined;
 
-  return { webBody, agentBody, rawBody: msg.content ?? '', systemPrompt };
+  return {
+    webBody,
+    agentBody,
+    rawBody: msg.content ?? '',
+    systemPrompt,
+    // 规范化命令正文（统一契约产出）：只有「是命令候选」时才有值——
+    // 下游据此写 ctxPayload 的 CommandBody / command.body。
+    ...(layers.commandDecision.candidate
+      ? { commandBody: layers.commandDecision.commandBody }
+      : {}),
+  };
 }
 
 /** 单条消息的分层产物（单条装配与合批装配共用的复用单元） */
@@ -98,6 +119,8 @@ interface MemberLayers {
   isGroup: boolean;
   wasMentioned: boolean;
   history: HistoryEntry[] | undefined;
+  /** 命令判定结论（统一契约） */
+  commandDecision: CommandIntakeDecision;
 }
 
 /** 分层装配单条消息（assembleBody 与 assembleMergedGroupBody 共用） */
@@ -140,6 +163,10 @@ function buildMemberLayers(ctx: MiddlewareContext, msg: QQBotInboundMessage): Me
   // ── Layer 4: dynamicCtx（媒体元数据块 + msg_elements 上下文） ──
   const dynamicCtx = buildDynamicCtx(processed, msg, quote);
 
+  // 命令判定（统一契约）：只看**清洗后**的正文，平台原文 / 引用 / 转写 /
+  // 附件名一律不参与判定。
+  const commandDecision = evaluateInboundCommandIntake({ ctx, msg });
+
   return {
     userContent,
     quotePart,
@@ -149,6 +176,7 @@ function buildMemberLayers(ctx: MiddlewareContext, msg: QQBotInboundMessage): Me
     isGroup,
     wasMentioned,
     history,
+    commandDecision,
   };
 }
 
@@ -434,12 +462,17 @@ function buildAgentBody(input: {
   isGroup: boolean;
   wasMentioned: boolean;
   history: HistoryEntry[] | undefined;
+  /** 命令判定结论（统一契约：features/command-intake.ts） */
+  commandDecision: CommandIntakeDecision;
 }): string {
-  const { userContent, base, isGroup, wasMentioned, history } = input;
+  const { userContent, base, isGroup, wasMentioned, history, commandDecision } = input;
 
-  // 斜杠命令直通：去除一切装饰及首尾空白（不套身份标签；行首伪造片段仍转全角）
-  if (userContent.trim().startsWith('/')) {
-    return neutralizeForgedTags(userContent);
+  // 命令直通：去除一切装饰及首尾空白（不套身份标签；行首伪造片段仍转全角）。
+  // 判定走**统一契约**——命令正文取「清洗后正文去掉平台确认的机器人提及」
+  // 的规范化结果（保留参数内部空白与换行），不再对 `userContent` 的首字符
+  // 直接判定（`userContent` 含语音转写，转写里的 "/xxx" 会被误当命令）。
+  if (commandDecision.candidate) {
+    return neutralizeForgedTags(commandDecision.commandBody ?? userContent);
   }
 
   // 群被@ + 有历史 → 叠历史前缀

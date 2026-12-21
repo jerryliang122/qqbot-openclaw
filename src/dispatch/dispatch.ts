@@ -36,6 +36,10 @@ import {
 import { resolveGroupConfigFromAccount, resolveMentionPatterns, resolveProgressCardConfig } from '../config.js';
 import { detectEventMention, matchesNamePattern } from '../utils/mention.js';
 import {
+  evaluateInboundCommandIntake,
+  resolveCommandAuthorizationAsync,
+} from '../features/command-intake.js';
+import {
   classifyInboundEventKind,
   resolveRoomEventPolicy,
   resolveVisibleRepliesMode,
@@ -447,6 +451,33 @@ export async function dispatchToOpenClaw(
 
   const isGroup = envelope.chatScope === 'group';
 
+  // ── 命令判定（统一契约，issue #263 任务 A）──
+  // 同步判定：只看**清洗后**的正文（`ctx.message.content`），平台原文 /
+  // 引用 / 转写 / 附件名一律不参与判定。判定结果同时给出
+  // - `candidate` + 规范化 `commandBody`（命令候选）；
+  // - `abortIntent`（SDK `isAbortRequestText` 全量触发词的裸词中断意图）。
+  const commandDecision = evaluateInboundCommandIntake({ ctx, msg });
+
+  // ── commands.text=false：文本命令既不作为命令执行，也不得当普通聊天执行 ──
+  //
+  // 框架侧 `shouldHandleTextCommands` 对**没有 nativeCommands 的 surface**
+  // （QQ 正是）恒返回 true ⇒ `commands.text=false` 拦不住 QQ 的文本命令，
+  // 插件必须自己兜住：文本命令被禁用时，这条消息既不当命令跑、也不当普通
+  // 聊天跑（当普通聊天跑 = 用户发 "/new" 被模型当一句话回答）。
+  //
+  // ⚠️ **中断类命令除外**：`/stop` 这类既是命令候选又是中断意图的消息必须
+  // 继续放行——「停不下来」是安全兜底，不能被「禁用文本命令」顺手关掉。
+  if (
+    commandDecision.candidate
+    && !commandDecision.abortIntent.requested
+    && (cfg as { commands?: { text?: boolean } })?.commands?.text === false
+  ) {
+    dlog?.warn(
+      '[command] text command dropped: commands.text=false（文本命令既不作为命令执行，也不当普通聊天执行）',
+    );
+    return;
+  }
+
   // 路由 peerId：群聊用 groupId（群内不同用户共享同一 session lane，避免同群
   // 并发触发 QQ 平台 500），私聊用 senderId（允许用户"插嘴"，新消息取消旧消息）。
   const peerId = resolveDispatchPeerId(envelope.chatScope, envelope.groupId, envelope.senderId);
@@ -542,7 +573,7 @@ export async function dispatchToOpenClaw(
 
   const inboundEventKind = classifyInboundEventKind({
     isGroup,
-    rawBody: assembled.rawBody ?? '',
+    commandBody: commandDecision.commandBody,
     wake,
     unmentionedInbound: roomEventPolicy.effectiveMode,
   });
@@ -569,7 +600,7 @@ export async function dispatchToOpenClaw(
     dlog?.info(
       `[room-event] passive room event group=${shortId(envelope.groupId)} sender=${shortId(envelope.senderId)} contentLen=${(msg.content ?? '').length}`,
     );
-  } else if (isGroup && roomEventPolicy.effectiveMode === 'room_event' && !/^\//.test(assembled.rawBody ?? '')) {
+  } else if (isGroup && roomEventPolicy.effectiveMode === 'room_event' && !commandDecision.candidate) {
     dlog?.info(`[wake] ${wake.source} → user_request group=${shortId(envelope.groupId)} sender=${shortId(envelope.senderId)}`);
   }
 
@@ -747,6 +778,29 @@ export async function dispatchToOpenClaw(
     // channelIngress evidence 结果在此取用（入口只启动 promise，见上不变量）。
     // ctxPayload 也在 try 内构建。
     const channelIngress = await evidencePromise;
+
+    // ── 命令授权（统一契约；异步结算，异常 fail-closed）──
+    //
+    // 授权**不是**斜杠前缀给的：`commandAuthorized` 入参是**渠道准入**结论
+    // ——到达 dispatch 意味着 QQ 准入层（access-control 中间件：配对 / 群权限 /
+    // allowFrom）已放行；真正的"能不能执行命令"由 SDK 的
+    // `resolveCommandAuthorizationAsync` 裁决（`commands.ownerAllowFrom` /
+    // `commands.allowFrom` 等）。
+    const commandAuthorization = await resolveCommandAuthorizationAsync({
+      ctx: {
+        Provider: 'qqbot',
+        Surface: 'qqbot',
+        From: envelope.targetId,
+        To: envelope.targetId,
+        AccountId: routeAccountId,
+        SenderId: envelope.senderId,
+        ChatType: isGroup ? 'group' : 'direct',
+      },
+      cfg,
+      decision: commandDecision,
+      channelAdmission: { admitted: true, reason: 'qqbot-access-control-admitted' },
+    });
+
     // 合批不继承载体的角色。Room 仅信任当前发言的 QQ 角色。
     const { memberRole: role, senderIsBot } = groupAuthor(msg);
     const roomEvent = inboundEventKind === 'room_event';
@@ -764,6 +818,7 @@ export async function dispatchToOpenClaw(
       adapters,
       channelIngress,
       inboundEventKind,
+      commandAuthorization,
     });
     // room_event 分类标记：框架据此压制自动回复投递 / typing / steer
     // （对齐 telegram 的 ctxPayload.InboundEventKind 约定）

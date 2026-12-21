@@ -111,6 +111,7 @@ import type { PluginLogger } from '../utils/plugin-logger.js';
 import { shortId } from '../utils/redaction.js';
 import { sharedState } from '../utils/shared-state.js';
 import { captureLocalArrivalMs, localArrivalMs } from './arrival-stamp.js';
+import { evaluateInboundCommandIntake } from './command-intake.js';
 import type { AssembledBody } from '../dispatch/body-assembler.js';
 import type { ProcessedAttachments } from '../middleware/attachment.js';
 import { assembleBody } from '../dispatch/body-assembler.js';
@@ -207,8 +208,10 @@ function shouldDebounceC2CItem(item: C2CInboundDebounceItem): boolean {
   const text = String(item.msg?.content ?? '').trim();
   if (!text) return true; // 纯附件消息（文件/图片/语音）必须开窗等待伴随文本
 
-  // 斜杠命令：合并会破坏命令标记（rawBody 拼接后可能不以 '/' 开头）
-  if (text.startsWith('/')) return false;
+  // 斜杠命令：合并会破坏命令标记（rawBody 拼接后可能不以 '/' 开头）。
+  // 判定走**统一契约**（`./command-intake.ts`）：只看清洗后的正文，
+  // 「 /new 」这类带前导空白的命令同样算命令。
+  if (evaluateInboundCommandIntake({ ctx: item.ctx, msg: item.msg }).candidate) return false;
 
   // 多问题 ask_user 武装期间的文本：合并会改写答案（`[消息 i/N]` 分节体）
   // ⇒ 认领/提交必然失败。pending 期间该会话的文本**一律不合并**。
@@ -497,14 +500,17 @@ function getOrCreateDebouncer(item: C2CInboundDebounceItem, initialDebounceMs: n
  * 插件只**搬运**用户真实作答，不代替用户作答、不合成入站消息。
  */
 function planSequentialTextCapture(params: {
+  ctx: MiddlewareContext;
   msg: QQBotInboundMessage;
   account: ResolvedQQBotAccount;
   log?: PluginLogger;
 }): (() => Promise<void>) | null {
-  const { msg, account, log } = params;
+  const { ctx, msg, account, log } = params;
   const text = String(msg.content ?? '').trim();
   if (!text) return null; // 纯附件：不做答案（已知边界：图片走框架 image-steer 取消问题）
-  if (text.startsWith('/')) return null; // 斜杠命令：逃生通道，照旧放行
+  // 文本命令：逃生通道，照旧放行（判定走统一契约——「 /new 」这类带前导
+  // 空白的命令同样是命令，不能被当成 ask_user 的答案消费掉）。
+  if (evaluateInboundCommandIntake({ ctx, msg }).candidate) return null;
 
   // 带附件的消息**不捕获为答案**（2026-11-11 评审修复）：捕获会让整条
   // 消息（含附件）不进框架 ⇒ 用户的图片/文件凭空消失。附件的价值高于
@@ -698,7 +704,7 @@ export async function enqueueC2CInboundMessage(
   // debounceMs 判定之前——防抖开/关配置行为一致。决策与状态推进同步完成
   // （planSequentialTextCapture 不得含 await——防抖器的同步注册时序不能被
   // 打断），出站在 thunk 里异步执行。
-  const textCapture = planSequentialTextCapture({ msg, account, log });
+  const textCapture = planSequentialTextCapture({ ctx, msg, account, log });
   if (textCapture) {
     await textCapture();
     return true; // 已接管（记答案 + 续卡 / 提交 / 引导 / 回执）

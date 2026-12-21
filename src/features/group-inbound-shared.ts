@@ -24,6 +24,7 @@
 import type { MiddlewareContext, QQBotInboundMessage } from '@tencent-connect/qqbot-nodejs';
 import { shouldDebounceTextInbound } from 'openclaw/plugin-sdk/channel-inbound';
 import type { ProcessedAttachments } from '../middleware/attachment.js';
+import { evaluateInboundCommandIntake } from './command-intake.js';
 import { findPendingMultiQuestionByConversation } from './question-helpers.js';
 
 /** 批次条数上限（超出丢弃较早的消息） */
@@ -52,18 +53,16 @@ export function isBypassGroupItem(params: {
   const { ctx, msg, accountId, groupOpenid, cfg } = params;
 
   // 斜杠命令：合并会破坏命令标记（rawBody 拼接后可能不以 '/' 开头）。
-  // 判定同时看**原始**与**清洗后**两份文本：单条路径的 agentBody 直通
-  // 用的是清洗后的 userContent（body-assembler 的 buildAgentBody），
-  // 而 ctxPayload 的命令标记用原始 rawBody（ctx-builder）——任一份以
-  // '/' 开头都要旁路，否则「@bot /cmd」这类（原文以 @ 开头、清洗后以
-  // / 开头）在合并路径里会退化成普通文本、命令语义丢失。
-  const rawText = String(msg?.content ?? '').trim();
-  const sanitizedText = String((ctx.message as { content?: string } | undefined)?.content ?? '').trim();
-  if (rawText.startsWith('/') || sanitizedText.startsWith('/')) return true;
+  // 判定走**统一契约**（`./command-intake.ts`）：只看**清洗后**的正文，且只认
+  // 「平台确认的本机器人提及被剥离后」的规范化正文——平台原文、引用内容、
+  // 全角斜杠一律不参与判定（此前这里同时看 rawText 与 sanitizedText 两个
+  // 文本，平台原文以 '/' 开头也会旁路 ⇒ 引用里的命令被当成真命令）。
+  if (evaluateInboundCommandIntake({ ctx, msg }).candidate) return true;
 
   // 控制命令（stop/esc/abort/exit 等）：hasMedia 刻意传 false——框架默认策略
   // 不防抖媒体，本插件场景相反，仅借它的控制命令判定
-  const text = rawText || sanitizedText;
+  const text = String((ctx.message as { content?: string } | undefined)?.content ?? '').trim()
+    || String(msg?.content ?? '').trim();
   if (text && !shouldDebounceTextInbound({ text, cfg: cfg as never, hasMedia: false })) return true;
 
   // 多问题 ask_user 的 keyed 答案文本（群聊 legacy 路径）：合并会改写答案、
