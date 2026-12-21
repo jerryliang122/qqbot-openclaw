@@ -480,6 +480,27 @@ await test('native progress: failed commentary does not suppress final', async (
   assert.deepEqual(sentTexts, ['answer']);
 });
 
+await test('native progress: embedded preamble and CLI block share one queue', async () => {
+  const { sentTexts } = await runDispatch({
+    nativeProgress: true, streaming: false,
+    simulate: async ({ replyOptions, delivery }) => {
+      const emit = replyOptions.onItemEvent;
+      const item = { kind: 'preamble', phase: 'end', progressText: 'first' };
+      for (const patch of [{ kind: 'tool' }, { phase: 'update' }, { hideFromChannelProgress: true },
+        { suppressDurableProgress: true }, { suppressChannelProgress: true }, { progressText: 'NO_REPLY' }]) {
+        assert.equal(await emit({ ...item, ...patch }), false);
+      }
+      await Promise.all([
+        emit(item),
+        delivery?.deliver?.({ text: 'first', isCommentary: true }, { kind: 'block' }),
+        emit({ ...item, progressText: 'second' }),
+        delivery?.deliver?.({ text: 'answer' }, { kind: 'final' }),
+      ]);
+    },
+  });
+  assert.deepEqual(sentTexts, ['first', 'second', 'answer']);
+});
+
 await test('native progress: cancellation drops late commentary', async () => {
   const ac = new AbortController();
   const { sentTexts } = await runDispatch({

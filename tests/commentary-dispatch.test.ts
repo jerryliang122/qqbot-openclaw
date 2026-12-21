@@ -11,7 +11,7 @@ process.env.OPENCLAW_STATE_DIR = dir;
 process.env.OPENCLAW_CONFIG_PATH = join(dir, 'openclaw.json');
 const { dispatchReplyWithBufferedBlockDispatcher, finalizeInboundContext } =
   await import('openclaw/plugin-sdk/reply-runtime');
-for (const lane of ['payload', 'item', 'off']) {
+for (const lane of ['payload', 'item', 'off', 'progress']) {
   const enabled = lane !== 'off';
   const events: string[] = [];
   await dispatchReplyWithBufferedBlockDispatcher({
@@ -24,9 +24,12 @@ for (const lane of ['payload', 'item', 'off']) {
     replyOptions: {
       disableBlockStreaming: true,
       progressPreambleEnabled: true,
-      commentaryProgressEnabled: true,
+      ...(lane === 'progress' ? {
+        suppressDefaultToolProgressMessages: true,
+        preserveProgressCallbackStartOrder: true,
+      } : { commentaryProgressEnabled: true }),
       commentaryPayloadsEnabled: enabled,
-      shouldDeliverCommentaryPayloads: () => lane === 'payload',
+      ...(lane === 'progress' ? {} : { shouldDeliverCommentaryPayloads: () => lane === 'payload' }),
       onItemEvent: item => { events.push('item:' + item.phase); },
     },
     dispatcherOptions: {
@@ -47,7 +50,8 @@ for (const lane of ['payload', 'item', 'off']) {
   assert.equal(events.at(-1), 'final:body:after');
   assert.deepEqual(events.filter(event => event !== 'tool'), [
     'start',
-    ...(lane === 'payload' ? Array(2).fill('block:commentary:before') : []),
+    ...(lane === 'progress' ? ['item:end'] : []),
+    ...(lane === 'payload' || lane === 'progress' ? Array(2).fill('block:commentary:before') : []),
     'final:body:after',
   ]);
 }

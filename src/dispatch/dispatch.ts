@@ -832,6 +832,12 @@ export async function dispatchToOpenClaw(
       ...(!isGroup && (nativeProgress || mode === 'final')
         ? { disableBlockStreaming: true, commentaryPayloadsEnabled: commentaryEnabled }
         : streamingReplyOptions(streamingController, combinedAbortSignal)),
+      ...(commentaryEnabled ? {
+        progressPreambleEnabled: true,
+        suppressDefaultToolProgressMessages: true,
+        preserveProgressCallbackStartOrder: true,
+        onItemEvent: replies.onItemEvent,
+      } : {}),
       ...(progressPublisher
         ? {
             // progress_card 卡片快照：每次步骤更新发一条独立消息
