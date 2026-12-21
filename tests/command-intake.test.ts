@@ -317,6 +317,13 @@ await test('群聊：名单内的成员 ⇒ 授权', async () => {
   assert.equal(facts.commandAuthorization.source, 'sdk-command-auth');
 });
 
+await test('群聊：缺省渠道名单时使用全局名单，显式空名单优先拒绝', async () => {
+  const fallback = await authorizeGroup({ commands: { allowFrom: { '*': [USER_OPENID] } } });
+  assert.equal(fallback.commandAuthorization.frameworkAuthorized, true);
+  const deny = await authorizeGroup({ commands: { allowFrom: { '*': ['*'], qqbot: [] } } });
+  assert.equal(deny.commandAuthorization.frameworkAuthorized, false);
+});
+
 await test('群聊：通配名单 ⇒ 授权（官方语义）', async () => {
   const facts = await authorizeGroup({ commands: { allowFrom: { qqbot: ['*'] } } });
   assert.equal(facts.commandAuthorization.access, 'authorized');

@@ -638,11 +638,12 @@ explicit sender-level list exists:
 
 | Configuration | Who may run `/…` commands in a group |
 | --- | --- |
-| No `commands.allowFrom.qqbot` and no `commands.ownerAllowFrom` | **Nobody** (fail-closed) |
+| No `commands.allowFrom.qqbot`, `commands.allowFrom["*"]` or `commands.ownerAllowFrom` | **Nobody** (fail-closed) |
 | `commands.allowFrom.qqbot: []` (explicitly empty) | **Nobody** |
+| Only `commands.allowFrom["*"]` set | Use the global list. A QQ-specific list takes precedence. |
 | `commands.allowFrom.qqbot: ["SENDER_OPENID"]` | The listed senders only |
 | `commands.allowFrom.qqbot: ["*"]` | Every sender in the group |
-| `commands.ownerAllowFrom: ["SENDER_OPENID"]` (no `allowFrom.qqbot`) | The listed owners only |
+| `commands.ownerAllowFrom: ["SENDER_OPENID"]` (no QQ or global command list) | The listed owners only |
 
 Direct chats without a configured `commands.allowFrom` behave exactly as before: an admitted
 direct-chat sender may still run commands. If `commands.allowFrom` (qqbot or `*`) is configured,

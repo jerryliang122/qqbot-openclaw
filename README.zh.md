@@ -775,11 +775,12 @@ channels.qqbot.groups.<id>.mode / unmentionedInbound    （群级，最高）
 
 | 配置 | 群里谁能执行 `/…` 命令 |
 | --- | --- |
-| 既无 `commands.allowFrom.qqbot` 也无 `commands.ownerAllowFrom` | **任何人都不行**（fail-closed） |
+| 未设 `commands.allowFrom.qqbot`、`commands.allowFrom["*"]` 和 `commands.ownerAllowFrom` | **任何人都不行**（fail-closed） |
 | `commands.allowFrom.qqbot: []`（显式空名单） | **任何人都不行** |
+| 仅设 `commands.allowFrom["*"]` | 按该全局名单判定，QQ 专属名单优先 |
 | `commands.allowFrom.qqbot: ["SENDER_OPENID"]` | 只有名单里的发送者 |
 | `commands.allowFrom.qqbot: ["*"]` | 群内所有发送者 |
-| `commands.ownerAllowFrom: ["SENDER_OPENID"]`（且无 `allowFrom.qqbot`） | 只有名单里的 owner |
+| `commands.ownerAllowFrom: ["SENDER_OPENID"]`（无 QQ 或全局命令名单） | 只有名单里的 owner |
 
 私聊行为不变：已准入的私聊发送者仍可执行命令，与升级前一致。
 
