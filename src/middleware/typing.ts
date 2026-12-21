@@ -140,9 +140,12 @@ export function c2cTypingIndicator(opts: TypingIndicatorMiddlewareOptions): Midd
 
     sendNow();
 
+    // 私聊合并时可独立停止续期，无需提前结束 webhook 的入站任务。
+    ctx.state.stopC2CTyping = stopTyping;
     try {
       await next();
     } finally {
+      delete ctx.state.stopC2CTyping;
       stopTyping('turn ended');
     }
   };

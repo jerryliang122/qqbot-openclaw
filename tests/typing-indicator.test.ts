@@ -133,6 +133,20 @@ await test('C2C 消息立即发送一次（带 msg_id 被动发送），处理�
   assert.strictEqual(calls[0], 'cm1:60', '应带 msgId（被动）和 60s 窗口');
 });
 
+await test('合并时可在 next 返回前停止续期，结束后清除停止回调', async () => {
+  const ctx = makeCtx('c2c', 'merged', []);
+  const logs: string[] = [];
+  ctx.log.debug = (line: string) => logs.push(line);
+  await c2cTypingIndicator({ accountId: 'acct-merged' })(ctx as any, async () => {
+    const stop = ctx.state.stopC2CTyping;
+    assert.ok(typeof stop === 'function');
+    stop('merged');
+    assert.ok(logs.includes('[typing] stopped: merged'));
+  });
+  assert.equal(ctx.state.stopC2CTyping, undefined);
+  assert.equal(logs.filter(line => line.includes('stopped:')).length, 1);
+});
+
 await test('锚点判死 → 本轮不再发送 typing（绝不降级为主动形态）', async () => {
   // 反应式模型：次数不再阻断；判死锚点（平台过期码）⇒ 本轮停发
   clearQuotaCache();
