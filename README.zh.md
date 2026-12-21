@@ -803,8 +803,8 @@ channels.qqbot.groups.<id>.mode / unmentionedInbound    （群级，最高）
 
 **触发与授权**：中断词按 OpenClaw 全量触发词判定（`stop`、`停止`、`abort`、`esc` 等），只认
 **当前用户正文**——引用、语音转写、附件名、问答交互答案里的中断词一律不算。取消授权与命令授权
-同源：群聊需发送者级授权（`commands.allowFrom.qqbot` / `commands.ownerAllowFrom`，未配置时群内仅
-owner，见上一节）；**未授权、授权异常或授权超时 ⇒ 一条消息都不取消**（fail-closed，照常派发）。
+同源：群聊需发送者级授权（`commands.allowFrom.qqbot` / `commands.ownerAllowFrom`，两者都未配置时
+**无人可中断**，见上一节表格）；**未授权、授权异常或授权超时 ⇒ 一条消息都不取消**（fail-closed，照常派发）。
 私聊沿用渠道准入：已准入的发送者可取消自己防抖窗内的待提交消息。中断请求本身、斜杠命令、
 ask_user 答案独立提交，永不误删。
 
