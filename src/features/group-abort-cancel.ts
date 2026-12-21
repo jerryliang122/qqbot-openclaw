@@ -40,9 +40,8 @@ import { isAbortRequestText } from 'openclaw/plugin-sdk/command-primitives-runti
  *    里，**既不删除也不登记台账**：并发领取的行由后续 drain 轮次正常处置，
  *    删除失败的行留在队列（方向安全：宁保留不误删）。
  * 2. **已领取未提交（本进程 claim、批次尚未派发）**：写进程内**取消台账**；
- *    组批器（`ingress-batcher.ts`）派发前二次过滤，命中行**不派发**，并用
- *    **自己的 claim token** 经官方 `delete(claim)` 结算，**结算后立即清除
- *    台账条目**（防同 id 新行被误判已取消）。中断方不持他批的 token ⇒
+ *    组批器派发前过滤，队首由 drain 在 completed 后结算，额外行用自己的
+ *    claim token 执行 delete(claim)。过滤后清除对应台账。
  *    这里只登记、不删除（删除也拦不住已在派发的内存批次）。
  * 3. **提交中（onDeferred，派发已启动 / turn 已交回复车道）**：**不可取消**
  *    ——内存派发已越过过滤点，删除队列行不能撤回已提交的 turn。如实保留。

@@ -482,8 +482,7 @@ export async function dispatchClaimedGroupEvent(
 
   // ②′ 授权中断台账二次过滤（issue #263 任务 C）：入队后授权只能登记
   // 「已领取未提交」的行（中断方不持他批 claim token），本批派发前在此
-  // 消费台账——命中的成员**不派发**，并用**自己的 claim token** 经官方
-  // delete(claim) 结算（结算后清除台账条目，防同 id 新行误拦）；其余成员
+  // 消费取消台账：队首由 drain 完成，额外行由组批器结算。
   // 照常重组派发（混合批次保留其他成员消息）。
   const activeMembers: BatchMember[] = [];
   const cancelledMembers: BatchMember[] = [];
@@ -497,6 +496,12 @@ export async function dispatchClaimedGroupEvent(
   const settlementFailedClaimIds = new Set<string>();
   for (const m of cancelledMembers) {
     const rowId = m.claim?.id ?? buildIngressQueueId(handle.accountId, m.payload.messageId);
+    // 队首由 SDK drain 在收到 completed 后写入墓碑。提前删除会导致
+    // complete(claim) 返回 false，车道一直被占用，后续 /stop 无法领取。
+    if (m.claim === claim) {
+      clearRowCancelledByAbort(rowId);
+      continue;
+    }
     let settled = true;
     if (m.claim) {
       let deleted = false;
@@ -523,10 +528,7 @@ export async function dispatchClaimedGroupEvent(
       );
     }
   }
-  // 主行（drain 持有的队首行）被取消 ⇒ 本轮**不派发**：存活成员释放回队列
-  // （下一轮重派——不丢、不重复），claim 由我们自己的 token 删除后按
-  // completed 结算（行已删除 ⇒ 无重放面）。正常路径主行是本批最早的消息、
-  // 授权中断取消不了「提交中」的它 ⇒ 该分支只在崩溃恢复重派时命中。
+  // 队首取消时只释放存活的额外行，主行的结算和重试均归 drain。
   const primaryCancelled = cancelledMembers.some((m) => m.claim === claim);
   if (primaryCancelled) {
     if (activeMembers.some((m) => m.claim !== null)) {
@@ -535,10 +537,6 @@ export async function dispatchClaimedGroupEvent(
         handle,
         'release',
       );
-    }
-    // completed 会让 drain 结算主行。删除失败时必须保留其重试资格。
-    if (settlementFailedClaimIds.has(claim.id)) {
-      return { kind: 'failed-retryable', error: new Error('[ingress] primary abort settlement failed') };
     }
     log?.info(
       `[ingress] primary cancelled by authorized abort — 不派发本批，存活成员已释放重排 group=${shortId(primary.groupOpenid)}`,

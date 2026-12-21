@@ -575,7 +575,8 @@ await test('claim 删除失败（token 不匹配 / 并发）⇒ 行保留，不�
   assert.ok(headClaim, 'claim 仍有效');
   q.queue.delete = async () => false;
   const result = await dispatchClaimedGroupEvent(headClaim!, makeLifecycle(q, laneKey), makeHandle(q, runtime));
-  assert.equal(result.kind, 'failed-retryable', '主行删除失败时不能通知 drain 完成');
+  assert.equal(result.kind, 'completed', '主行由 drain 结算，不调用 delete');
+  assert.equal(q.rows.get(headClaim!.id)?.status, 'claimed');
   assert.equal(isRowCancelledByAbort(headClaim!.id), false);
   resetGroupAbortCancelStateForTest();
 });
@@ -644,8 +645,45 @@ await test('abortPending 行作为队首 ⇒ 单独成轮（不组批）', async
 // ── 5. 主行被取消（崩溃恢复重派形态）⇒ 不派发、存活成员释放重排 ────────
 
 group('5. 主行被取消 ⇒ 本轮不派发，存活成员释放回队列重排');
+await test('真实 SDK drain 取消队首后释放同群车道并继续领取 /stop', async () => {
+  await beforeEachTest();
+  const { createChannelIngressDrain } = await import('openclaw/plugin-sdk/channel-outbound');
+  const q = makeFakeQueue();
+  const runtime = makeQueueRuntime(OWNER_CFG, q);
+  const handle = makeHandle(q, runtime);
+  const laneKey = `qqbot:${ACCOUNT}:group:${GROUP}`;
+  const head = makePayload({ messageId: 'first', content: 'QQA', receivedAtMs: 1000 });
+  const stop = makePayload({ messageId: 'next', content: '/stop', receivedAtMs: 1001, bypass: true, abortPending: true });
+  const seen: string[] = [];
+  const drain = createChannelIngressDrain({
+    queue: q.queue,
+    ownerId: 'test-263',
+    dispatchClaimedEvent: async (claim, lifecycle) => {
+      seen.push(claim.id);
+      if (claim.id === 'next') return { kind: 'completed' };
+      await q.queue.enqueue('next', stop, { laneKey, receivedAt: 1001 });
+      await runGroupAbortCancellation({ payload: stop, runtime, accountId: ACCOUNT, queue: q.queue });
+      return dispatchClaimedGroupEvent(claim, lifecycle, handle);
+    },
+  });
+  try {
+    await q.queue.enqueue('first', head, { laneKey, receivedAt: 1000 });
+    for (let i = 0; i < 2; i++) {
+      await drain.drainOnce({ recoverStaleClaims: false });
+      await drain.waitForIdle();
+    }
+    assert.deepEqual(seen, ['first', 'next']);
+    assert.equal(drain.activeLaneKeys().size, 0);
+    assert.equal(q.rows.get('first')?.status, 'completed');
+    assert.equal(q.rows.get('next')?.status, 'completed');
+  } finally {
+    await drain.dispose();
+    resetGroupAbortCancelStateForTest();
+  }
+});
 
-await test('主行已领取且被授权中断取消 ⇒ 删除主行 claim、存活成员释放、返回 completed', async () => {
+
+await test('主行已领取且被授权中断取消 ⇒ 保留主行交 drain 结算、存活成员释放、返回 completed', async () => {
   await beforeEachTest();
   const q = makeFakeQueue();
   const runtime = makeQueueRuntime(OWNER_CFG, q);
@@ -665,7 +703,7 @@ await test('主行已领取且被授权中断取消 ⇒ 删除主行 claim、存
   assert.deepEqual(outcome.ledgeredRowIds, [buildIngressQueueId(ACCOUNT, 'mHead10')], '主行走台账（ledgeredRowIds）');
   assert.ok(!outcome.ledgeredRowIds.includes(buildIngressQueueId(ACCOUNT, 'mF')), '乙 F 不在取消范围');
 
-  // 重派轮：主行派发前的过滤点命中台账 ⇒ 不派发、删主行、释放存活成员
+  // 重派轮：主行派发前的过滤点命中台账 ⇒ 不派发、保留主行、释放存活成员
   const handle = makeHandle(q, runtime);
   const lifecycle = makeLifecycle(q, laneKey);
   const result = await dispatchClaimedGroupEvent(headClaim!, lifecycle, handle, undefined).then(
@@ -673,7 +711,7 @@ await test('主行已领取且被授权中断取消 ⇒ 删除主行 claim、存
     () => 'dispatch-failed',
   );
   assert.equal(result, 'completed', '主行被取消 ⇒ 返回 completed（不派发、不移交回复车道）');
-  assert.ok(!q.rows.has(buildIngressQueueId(ACCOUNT, 'mHead10')), '主行以自己的 claim token 删除');
+  assert.equal(q.rows.get(buildIngressQueueId(ACCOUNT, 'mHead10'))?.status, 'claimed', '保留主行交 SDK drain 结算');
   assert.equal(isRowCancelledByAbort(buildIngressQueueId(ACCOUNT, 'mHead10')), false, '台账条目结算后清除');
   assert.equal(q.rows.get(buildIngressQueueId(ACCOUNT, 'mF'))?.status, 'pending', '存活成员 F 释放回队列（下一轮重派，不丢）');
   resetGroupAbortCancelStateForTest();
@@ -837,7 +875,7 @@ await test('9.1 授权延迟：闸门暂缓派发（不提前提交），结算�
 
   const kind = await dispatchDone;
   assert.equal(kind, 'completed', '主行被取消 ⇒ 本轮不派发（completed），未提前提交');
-  assert.ok(!q.rows.has(buildIngressQueueId(ACCOUNT, 'mJ')), '过滤点以自己的 token 结算被取消的 A');
+  assert.equal(q.rows.get(buildIngressQueueId(ACCOUNT, 'mJ'))?.status, 'claimed', '保留主行交 SDK drain 结算');
   assert.equal(isAbortGatePending(ACCOUNT, GROUP), false, '闸已释放');
   resetGroupAbortCancelStateForTest();
 });
