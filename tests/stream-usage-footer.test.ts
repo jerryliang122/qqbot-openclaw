@@ -51,7 +51,7 @@ const FINAL_BODY = `${'最终总结正文。'.repeat(90)}\nEND`;
 
 // ============ Part 1: StreamingController.computeUnsentRemainder 单元 ============
 
-function makeController(opts: { sendMode?: 'stream' | 'static'; sendStatic?: (t: string) => Promise<void> }) {
+function makeController() {
   return new StreamingController({
     gateway: {
       openStream: () => ({
@@ -62,15 +62,14 @@ function makeController(opts: { sendMode?: 'stream' | 'static'; sendStatic?: (t:
     target: { scope: 'c2c', targetId: 'u1', msgId: 'm1' } as any,
     accountId: 'test',
     replyToId: 'm1',
-    sendMode: opts.sendMode,
-    sendStatic: opts.sendStatic ?? (async () => {}),
+    sendStatic: async () => {},
   });
 }
 
 group('Part 1: computeUnsentRemainder（控制器单元）');
 
 await test('stream: final 为已流出段落的扩展 → 返回 footer 增量', async () => {
-  const ctrl = makeController({ sendMode: 'stream' });
+  const ctrl = makeController();
   await ctrl.onPartialReply('这是回答');
   await ctrl.onPartialReply('这是回答全文');
   await ctrl.finalize();
@@ -81,14 +80,14 @@ await test('stream: final 为已流出段落的扩展 → 返回 footer 增量',
 });
 
 await test('stream: final 与已流出一致 → 空串（纯去重）', async () => {
-  const ctrl = makeController({ sendMode: 'stream' });
+  const ctrl = makeController();
   await ctrl.onPartialReply('回答');
   await ctrl.finalize();
   assert.strictEqual(ctrl.computeUnsentRemainder('回答'), '');
 });
 
 await test('stream: 多段 turn（final 拼接全部段落）→ 定位最后一段之后的增量', async () => {
-  const ctrl = makeController({ sendMode: 'stream' });
+  const ctrl = makeController();
   // 段A 流出后，段B 与之无公共前缀 → 判为新段 → 另起一条消息（原样送达）
   await ctrl.onPartialReply('第一段较长的开头文本');
   await ctrl.onPartialReply('第二段结论');
@@ -101,19 +100,19 @@ await test('stream: 多段 turn（final 拼接全部段落）→ 定位最后一
 });
 
 await test('stream: final 完全不含已流出段落（模型重写）→ 空串（维持丢弃）', async () => {
-  const ctrl = makeController({ sendMode: 'stream' });
+  const ctrl = makeController();
   await ctrl.onPartialReply('原始回答');
   await ctrl.finalize();
   assert.strictEqual(ctrl.computeUnsentRemainder(`完全不同的回答\n${FOOTER}`), '');
 });
 
 await test('stream: 未经流式（无基准）→ 空串', async () => {
-  const ctrl = makeController({ sendMode: 'stream' });
+  const ctrl = makeController();
   assert.strictEqual(ctrl.computeUnsentRemainder(`回答\n${FOOTER}`), '');
 });
 
 await test('stream: 空白差异容忍（归一化前缀匹配取原始偏移切片）', async () => {
-  const ctrl = makeController({ sendMode: 'stream' });
+  const ctrl = makeController();
   // 流式文本中间双空格，final 文本单空格——tail.length 与匹配前缀的原始
   // 长度不一致，必须按原始偏移切片（否则会截掉 footer 首字符）
   await ctrl.onPartialReply('回答  继续');
@@ -130,7 +129,7 @@ await test('stream: 空白差异容忍（归一化前缀匹配取原始偏移切
 });
 
 await test('stream: 旧段内嵌在重写文本中间（非行首边界）→ 空串（不误发）', async () => {
-  const ctrl = makeController({ sendMode: 'stream' });
+  const ctrl = makeController();
   await ctrl.onPartialReply('旧段结论');
   await ctrl.finalize();
   // 模型重写：旧段片段出现在行内（前一字符非换行），之后还有大段新文本——
@@ -140,7 +139,7 @@ await test('stream: 旧段内嵌在重写文本中间（非行首边界）→ �
 });
 
 await test('stream: 旧段在行首边界命中（多段拼接形态）→ 正常切出 footer', async () => {
-  const ctrl = makeController({ sendMode: 'stream' });
+  const ctrl = makeController();
   await ctrl.onPartialReply('旧段结论');
   await ctrl.finalize();
   const composed = `前文段落\n旧段结论\n${FOOTER}`;
@@ -151,18 +150,6 @@ await test('stream: 旧段在行首边界命中（多段拼接形态）→ 正�
   );
 });
 
-await test('static: flushSegment + finalize 后仍可计算差量', async () => {
-  const sentStatic: string[] = [];
-  const ctrl = makeController({ sendMode: 'static', sendStatic: async (t) => { sentStatic.push(t); } });
-  await ctrl.onPartialReply('段A文本');
-  await ctrl.flushSegment();
-  await ctrl.onPartialReply('段B文本');
-  await ctrl.finalize();
-  assert.deepStrictEqual(sentStatic, ['段A文本', '段B文本']);
-  // final 只含最后一段 + footer（另一常见组装形态）
-  assert.strictEqual(ctrl.computeUnsentRemainder(`段B文本\n${FOOTER}`), `\n${FOOTER}`);
-});
-
 await test('absorb: stream 模式尾巴并入当前会话（前缀增长），finalize 一次收尾', async () => {
   const updates: string[] = [];
   const ctrl = new StreamingController({
@@ -170,7 +157,6 @@ await test('absorb: stream 模式尾巴并入当前会话（前缀增长），fi
     target: { scope: 'c2c', targetId: 'u1', msgId: 'm1' } as any,
     accountId: 'test',
     replyToId: 'm1',
-    sendMode: 'stream',
   });
   await ctrl.onPartialReply('回答全文');
   await ctrl.absorbFinalText(`回答全文\n${FOOTER}`);
@@ -188,7 +174,6 @@ await test('absorb: 回调入队后、执行前 signal 中止 → 不吸收（TO
     target: { scope: 'c2c', targetId: 'u1', msgId: 'm1' } as any,
     accountId: 'test',
     replyToId: 'm1',
-    sendMode: 'stream',
   });
   await ctrl.onPartialReply('回答全文');
   const ac = new AbortController();
@@ -212,7 +197,6 @@ await test('absorb: 流式段落带尾随空白 → 合并边界去重（无双�
     target: { scope: 'c2c', targetId: 'u1', msgId: 'm1' } as any,
     accountId: 'test',
     replyToId: 'm1',
-    sendMode: 'stream',
   });
   // provider 末帧带尾随换行；final 文本已 trim、分隔符为单个 \n
   await ctrl.onPartialReply('回答全文\n');
@@ -223,31 +207,6 @@ await test('absorb: 流式段落带尾随空白 → 合并边界去重（无双�
     `回答全文\n${FOOTER}`,
     `合并边界应去重空白（不得出现双空行），实际: ${JSON.stringify(updates[updates.length - 1])}`,
   );
-});
-
-await test('absorb: static 缓冲带尾随空白 → 合并后一条消息无双空行', async () => {
-  const sentStatic: string[] = [];
-  const ctrl = makeController({ sendMode: 'static', sendStatic: async (t) => { sentStatic.push(t); } });
-  await ctrl.onPartialReply('段文本\n\n');
-  await ctrl.absorbFinalText(`段文本\n${FOOTER}`);
-  await ctrl.finalize();
-  assert.deepStrictEqual(
-    sentStatic,
-    [`段文本\n${FOOTER}`],
-    `static 合并应与 final 文本边界一致，实际: ${JSON.stringify(sentStatic)}`,
-  );
-});
-
-await test('absorb: static 缓冲已 flush 后尾巴独占缓冲（退化为单独一条，无前导空行）', async () => {
-  const sentStatic: string[] = [];
-  const ctrl = makeController({ sendMode: 'static', sendStatic: async (t) => { sentStatic.push(t); } });
-  await ctrl.onPartialReply('段A文本');
-  await ctrl.flushSegment();
-  await ctrl.absorbFinalText(`段A文本\n${FOOTER}`);
-  await ctrl.finalize();
-  assert.strictEqual(sentStatic.length, 2);
-  assert.strictEqual(sentStatic[0], '段A文本');
-  assert.strictEqual(sentStatic[1], FOOTER, `第二条应为 footer 本体（无前导空行），实际: ${JSON.stringify(sentStatic[1])}`);
 });
 
 // ============ Part 2: dispatch 层（真实 dispatchToOpenClaw） ============
@@ -401,7 +360,7 @@ async function runDispatch(opts: {
   } as any;
 
   const gw = installFakeGateway({ failSendText: opts.failSendText, failSecondUpdate: opts.failSecondUpdate });
-  await dispatchToOpenClaw(ctx, msg, account, runtime, undefined, { legacyProgress: true });
+  await dispatchToOpenClaw(ctx, msg, account, runtime);
   return gw;
 }
 
@@ -409,7 +368,7 @@ group('Part 2: dispatch 层（真实 dispatchToOpenClaw）');
 
 await test('stream 模式: final 含 footer → 尾巴并入流式会话，同一条消息收尾', async () => {
   const gw = await runDispatch({
-    streaming: { mode: 'stream' },
+    streaming: { mode: 'partial' },
     simulate: async (c) => {
       await c.replyOptions?.onPartialReply?.({ text: '这是回答' });
       await c.replyOptions?.onPartialReply?.({ text: '这是回答全文' });
@@ -435,7 +394,7 @@ await test('stream 模式: final 含 footer → 尾巴并入流式会话，同�
 
 await test('stream 模式: 多段 turn → footer 并入最后一段的流式会话', async () => {
   const gw = await runDispatch({
-    streaming: { mode: 'stream' },
+    streaming: { mode: 'partial' },
     simulate: async (c) => {
       await c.replyOptions?.onPartialReply?.({ text: '第一段较长的开头' });
       await c.replyOptions?.onPartialReply?.({ text: '第二段结论' }); // 新段 → 另起一条消息
@@ -456,7 +415,7 @@ await test('stream 模式: 多段 turn → footer 并入最后一段的流式会
 
 await test('stream 模式: final 与流出内容一致 → 不补发（无重复）', async () => {
   const gw = await runDispatch({
-    streaming: { mode: 'stream' },
+    streaming: { mode: 'partial' },
     simulate: async (c) => {
       await c.replyOptions?.onPartialReply?.({ text: '回答' });
       await c.delivery?.deliver?.({ text: '回答' }, { kind: 'final' });
@@ -467,7 +426,7 @@ await test('stream 模式: final 与流出内容一致 → 不补发（无重复
 
 await test('stream 模式: tool payload 封口当前段后到达的 final → 兜底单独补发 footer', async () => {
   const gw = await runDispatch({
-    streaming: { mode: 'stream' },
+    streaming: { mode: 'partial' },
     simulate: async (c) => {
       await c.replyOptions?.onPartialReply?.({ text: '这是回答全文' });
       // verbose 开启时框架会投递 tool payload = 段边界 → 当前段收尾（会话关闭），
@@ -488,12 +447,11 @@ await test('stream 模式: tool payload 封口当前段后到达的 final → �
   );
 });
 
-await test('static 模式: footer 并入最后一段，整段一条消息发出', async () => {
+await test('progress 模式: footer 并入最后一段，整段一条消息发出', async () => {
   const gw = await runDispatch({
-    streaming: { mode: 'stream', sendMode: 'static' },
+    streaming: { mode: 'partial', sendMode: 'static' },
     simulate: async (c) => {
-      await c.replyOptions?.onPartialReply?.({ text: '这是回答' });
-      await c.replyOptions?.onPartialReply?.({ text: '这是回答全文' });
+      assert.equal(c.replyOptions.onPartialReply, undefined);
       await c.delivery?.deliver?.(
         { text: `这是回答全文\n${FOOTER}` },
         { kind: 'final' },
@@ -507,23 +465,22 @@ await test('static 模式: footer 并入最后一段，整段一条消息发出'
   );
 });
 
-await test('static 模式: 正文发送失败 → 不补发 footer（避免只见 footer 不见正文）', async () => {
+await test('progress 模式: 正文发送失败 → 不补发 footer（避免只见 footer 不见正文）', async () => {
   const gw = await runDispatch({
-    streaming: { mode: 'stream', sendMode: 'static' },
+    streaming: { mode: 'partial', sendMode: 'static' },
     failSendText: true,
     simulate: async (c) => {
-      await c.replyOptions?.onPartialReply?.({ text: '这是回答全文' });
-      await c.delivery?.deliver?.(
-        { text: `这是回答全文\n${FOOTER}` },
-        { kind: 'final' },
+      await assert.rejects(
+        c.delivery!.deliver!({ text: `这是回答全文\n${FOOTER}` }, { kind: 'final' }),
+        /QQ API unavailable/,
       );
     },
   });
-  assert.strictEqual(gw.sentTexts.length, 1, '只应有合并正文+footer这一次失败尝试');
+  assert.equal(gw.sentTexts.filter(text => text.includes('Usage:')).length, 1);
   assert.strictEqual(
     gw.sentTexts[0],
     `这是回答全文\n${FOOTER}`,
-    '失败的是合并后的整段发送（absorb 已并入 footer）',
+    '失败的是合并后的整段发送',
   );
   assert.ok(
     !gw.sentTexts.slice(1).some((t) => t.includes('Usage:')),
@@ -534,7 +491,7 @@ await test('static 模式: 正文发送失败 → 不补发 footer（避免只�
 await test('stream 模式: 请求级 signal 在 final 暂存后中止 → 不补发 footer', async () => {
   const requestAbort = new AbortController();
   const gw = await runDispatch({
-    streaming: { mode: 'stream' },
+    streaming: { mode: 'partial' },
     requestSignal: requestAbort.signal,
     simulate: async (c) => {
       await c.replyOptions?.onPartialReply?.({ text: '这是回答全文' });
@@ -558,7 +515,7 @@ await test('stream 模式: 请求级 signal 在 final 暂存后中止 → 不补
 await test('stream 模式: 请求级 signal 在 final 投递前中止 → 不吸收、流不增长', async () => {
   const requestAbort = new AbortController();
   const gw = await runDispatch({
-    streaming: { mode: 'stream' },
+    streaming: { mode: 'partial' },
     requestSignal: requestAbort.signal,
     simulate: async (c) => {
       await c.replyOptions?.onPartialReply?.({ text: '这是回答全文' });
@@ -587,7 +544,7 @@ await test('stream 模式: 请求级 signal 在 final 投递前中止 → 不吸
 
 await test('stream 模式: footer 吸收 update 被平台明确拒绝 → 流照常收尾 + 兜底补发 footer', async () => {
   const gw = await runDispatch({
-    streaming: { mode: 'stream' },
+    streaming: { mode: 'partial' },
     failSecondUpdate: 'definitive',
     simulate: async (c) => {
       await c.replyOptions?.onPartialReply?.({ text: '这是回答全文' });
@@ -612,7 +569,7 @@ await test('stream 模式: footer 吸收 update 被平台明确拒绝 → 流照
 
 await test('stream 模式: footer 吸收 update 网络层失败（结果不明）→ 流照常收尾、不兜底（防重复）', async () => {
   const gw = await runDispatch({
-    streaming: { mode: 'stream' },
+    streaming: { mode: 'partial' },
     failSecondUpdate: 'ambiguous',
     simulate: async (c) => {
       await c.replyOptions?.onPartialReply?.({ text: '这是回答全文' });
@@ -652,16 +609,6 @@ await test('非流式: final 文本（含 footer）原样单条发送（回归�
 });
 
 await test('shouldSuppressFinalTailFallback 判定矩阵：仅「正文确定未送达」才抑制', async () => {
-  // static 失败（sendStatic 抛错）→ 正文未投递 → 抑制
-  const staticFail = makeController({
-    sendMode: 'static',
-    sendStatic: async () => { throw new Error('send error'); },
-  });
-  await staticFail.onPartialReply('正文');
-  await staticFail.finalize();
-  assert.strictEqual(staticFail.currentPhase, 'failed');
-  assert.strictEqual(staticFail.shouldSuppressFinalTailFallback, true, 'static 失败应抑制');
-
   // stream 失败但已有分片被接受（如 footer update 被拒）→ 正文可见 → 不抑制
   const streamWithChunks = new StreamingController({
     gateway: {
@@ -673,7 +620,6 @@ await test('shouldSuppressFinalTailFallback 判定矩阵：仅「正文确定未
     target: { scope: 'c2c', targetId: 'u1', msgId: 'm1' } as any,
     accountId: 'test',
     replyToId: 'm1',
-    sendMode: 'stream',
   });
   // 先用一个成功的控制器推正文？构造更直接：update 永远失败 → 0 分片 → 抑制
   await streamWithChunks.onPartialReply('正文');
@@ -682,7 +628,7 @@ await test('shouldSuppressFinalTailFallback 判定矩阵：仅「正文确定未
 
   // stream 失败且正文已被接受 → 不抑制（本用例经 dispatch 层 failSecondUpdate 覆盖，
   // 这里直接构造：成功推正文后手动 abort（failed）模拟吸收后失败）
-  const streamAfterAccept = makeController({ sendMode: 'stream' });
+  const streamAfterAccept = makeController();
   await streamAfterAccept.onPartialReply('正文');
   await streamAfterAccept.abort('update_error');
   assert.strictEqual(streamAfterAccept.currentPhase, 'failed');
@@ -703,7 +649,6 @@ await test('shouldSuppressFinalTailFallback 判定矩阵：仅「正文确定未
       target: { scope: 'c2c', targetId: 'u1', msgId: 'm1' } as any,
       accountId: 'test',
       replyToId: 'm1',
-      sendMode: 'stream',
     });
   };
   const definitive = mkFailingAfterAccept(Object.assign(new Error('API Error'), { httpStatus: 400, name: 'ApiError' }));
@@ -719,24 +664,23 @@ await test('shouldSuppressFinalTailFallback 判定矩阵：仅「正文确定未
   assert.strictEqual(ambiguous.shouldSuppressFinalTailFallback, true, '正文已接受后结果不明（httpStatus=0）应抑制');
 
   // 正常 done → 不抑制
-  const done = makeController({ sendMode: 'stream' });
+  const done = makeController();
   await done.onPartialReply('正文');
   await done.finalize();
   assert.strictEqual(done.shouldSuppressFinalTailFallback, false, 'done 不抑制');
 });
 
-// ============ Part 3: issue #44 —— static 模式 final 正文静默丢失 ============
+// ============ Part 3: issue #44 —— progress 模式 final 正文静默丢失 ============
 
-group('Part 3: issue #44 static 模式 final 正文补发（端到端）');
+group('Part 3: issue #44 progress 模式 final 正文补发（端到端）');
 
-await test('static: 多段 flush 后末段无 partial → final 正文整段补发（issue #44 复现）', async () => {
+await test('progress: 多段 preamble 后末段无 partial → final 正文整段补发（issue #44 复现）', async () => {
   const gw = await runDispatch({
     streaming: { mode: 'partial', sendMode: 'static' },
     simulate: async (c) => {
-      // 5 段工具前置文本，每段在工具开始前 flush（dispatch 的 onToolStart 路径）
+      // 连续五条原生前置说明。
       for (const seg of ['segA', 'segB', 'segC', 'segD', 'segE']) {
-        await c.replyOptions?.onPartialReply?.({ text: seg });
-        await c.replyOptions?.onToolStart?.();
+        await c.replyOptions.onItemEvent({ kind: 'preamble', phase: 'end', progressText: seg });
       }
       // 最终 600+ 字正文：框架没有送来任何 partial，只有 final payload 文本
       await c.delivery?.deliver?.({ text: FINAL_BODY }, { kind: 'final' });
@@ -751,46 +695,15 @@ await test('static: 多段 flush 后末段无 partial → final 正文整段补�
   assert.ok(gw.sentTexts[5]!.length >= 600, '最终正文应完整无截断');
 });
 
-await test('static: 末段正常有 partial → 不产生额外消息（回归保护）', async () => {
-  const gw = await runDispatch({
-    streaming: { mode: 'partial', sendMode: 'static' },
-    simulate: async (c) => {
-      await c.replyOptions?.onPartialReply?.({ text: 'segA' });
-      await c.replyOptions?.onToolStart?.();
-      await c.replyOptions?.onPartialReply?.({ text: '最终正文' });
-      await c.delivery?.deliver?.({ text: `最终正文\n${FOOTER}` }, { kind: 'final' });
-    },
-  });
-  assert.strictEqual(gw.sentTexts.length, 2, `A 段 + 末段（含 footer）两条，不应有第三条，实际: ${JSON.stringify(gw.sentTexts.map((t) => t.length))}`);
-  assert.strictEqual(gw.sentTexts[1], `最终正文\n${FOOTER}`, 'footer 应并入末段');
-});
-
-await test('static: 补发后 dispatch 末尾差量兜底不重复补发（回归保护）', async () => {
-  const gw = await runDispatch({
-    streaming: { mode: 'partial', sendMode: 'static' },
-    simulate: async (c) => {
-      await c.replyOptions?.onPartialReply?.({ text: 'segA' });
-      await c.replyOptions?.onToolStart?.();
-      await c.delivery?.deliver?.({ text: FINAL_BODY }, { kind: 'final' });
-    },
-  });
-  assert.strictEqual(
-    gw.sentTexts.filter((t) => t === FINAL_BODY).length,
-    1,
-    `final 正文必须且只能出现一次（[stream-final] 兜底不得重复），实际: ${JSON.stringify(gw.sentTexts.map((t) => t.length))}`,
-  );
-});
-
-await test('static: 请求级 signal 中止的 turn 不补发 final', async () => {
+await test('progress: 请求级 signal 中止的 turn 不补发 final', async () => {
   const requestAbort = new AbortController();
   const gw = await runDispatch({
     streaming: { mode: 'partial', sendMode: 'static' },
     requestSignal: requestAbort.signal,
     simulate: async (c) => {
-      await c.replyOptions?.onPartialReply?.({ text: 'segA' });
-      await c.replyOptions?.onToolStart?.();
+      await c.replyOptions.onItemEvent({ kind: 'preamble', phase: 'end', progressText: 'segA' });
       requestAbort.abort();
-      await c.delivery?.deliver?.({ text: FINAL_BODY }, { kind: 'final' });
+      await c.delivery!.deliver!({ text: FINAL_BODY }, { kind: 'final' });
     },
   });
   assert.ok(
@@ -801,7 +714,7 @@ await test('static: 请求级 signal 中止的 turn 不补发 final', async () =
 
 await test('stream: final 与流内内容无关 → 维持丢弃（不因 #44 修复而行为变化）', async () => {
   const gw = await runDispatch({
-    streaming: { mode: 'stream' },
+    streaming: { mode: 'partial' },
     simulate: async (c) => {
       await c.replyOptions?.onPartialReply?.({ text: '原始回答' });
       await c.delivery?.deliver?.({ text: '完全不同的最终回答' }, { kind: 'final' });

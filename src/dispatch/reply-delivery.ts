@@ -205,7 +205,13 @@ export function createReplyDelivery(options: ReplyDeliveryOptions) {
     if (payload.isCommentary && !payload.isError && !payload.audioAsVoice && !resolveMediaUrls(payload).length) {
       return enqueueCommentary(payload, info);
     }
-    if (options.commentaryEnabled) await progressTail;
+    if (options.commentaryEnabled) {
+      await progressTail;
+      // A queued preamble may finish after the turn was cancelled.
+      if (combinedAbortSignal.aborted) {
+        return { visibleReplySent: false, suppression: { reason: 'no_visible_result' } };
+      }
+    }
     const delivery = createSyncDeliveryScope(deliverCtx);
     try {
       await deliverPayloadOnce(payload, info, delivery);
@@ -294,11 +300,6 @@ export function createReplyDelivery(options: ReplyDeliveryOptions) {
         const action = await handleStreamBoundary(
           streamingController, kind, text, payload.isError === true, combinedAbortSignal,
         );
-        if (action === 'resend-body') {
-          dlog?.warn(`parked finalize send failed — delivering final via default path chars=${text.length}`);
-          await sendBody(filterDeliveredMedia(payload, deliveredMediaUrls));
-          return;
-        }
         if (action === 'check-tail' && !combinedAbortSignal.aborted && !streamingController.shouldSuppressFinalTailFallback) {
           await sendFinalTailRemainder(text, 'parked late tail');
         }
@@ -314,7 +315,7 @@ export function createReplyDelivery(options: ReplyDeliveryOptions) {
           else await forwardMedia();
         }
         // final 文本暂存：absorbFinalText 未能并入（终态 / stream 无会话 /
-        // static 缓冲已 flush 后重算仍有增量等）的残余场景，由 dispatch
+        // 已封口等）的残余场景，由 dispatch
         // 末尾 [stream-final] 段按前缀差量兜底单独补发。
         // ⚠️ parked 场景（dispatch 已 return）此暂存无人消费——消费者在
         // dispatch 尾部、早已跑完；尾巴已由上方 parked 分支就地补发。这里
@@ -329,7 +330,7 @@ export function createReplyDelivery(options: ReplyDeliveryOptions) {
       }
     }
 
-    // tool 媒体立即转发（static 流式路径已在上方 flush 文本）。
+    // 工具结果中的媒体立即转发。
     if (kind === 'tool') {
       await forwardMedia();
       return;

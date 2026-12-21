@@ -179,7 +179,7 @@ async function runDispatchWithPayloads(opts: {
   account: any;
   payloads: Array<{ payload: any; info?: any }>;
   firstPartial?: string;
-  flushFirstChunk?: boolean;
+  emitPreamble?: boolean;
 }) {
   let captured: CapturedDispatch | undefined;
   const runtime = makeFakeRuntime({
@@ -190,12 +190,11 @@ async function runDispatchWithPayloads(opts: {
     },
     dispatchReply: async (params2: any) => {
       captured = params2;
-      // 流式启动：模型吐出首段（static 模式仅累积，stream 模式开流会话）
       if (opts.firstPartial !== undefined) {
-        await params2.replyOptions?.onPartialReply?.({ text: opts.firstPartial });
-        // static 模式：工具开始前 flush —— 模拟首分片实际送达用户
-        if (opts.flushFirstChunk) {
-          await params2.replyOptions?.onToolStart?.();
+        if (opts.emitPreamble) {
+          await params2.replyOptions.onItemEvent({ kind: 'preamble', phase: 'end', progressText: opts.firstPartial });
+        } else {
+          await params2.replyOptions.onPartialReply({ text: opts.firstPartial });
         }
       }
       // 框架投递 payload（按序）
@@ -206,7 +205,7 @@ async function runDispatchWithPayloads(opts: {
     },
   });
   const { msg, ctx } = makeMsgAndCtx();
-  await dispatchToOpenClaw(ctx, msg, opts.account, runtime, undefined, { legacyProgress: true });
+  await dispatchToOpenClaw(ctx, msg, opts.account, runtime);
   return { captured };
 }
 
@@ -214,7 +213,7 @@ async function runDispatchWithPayloads(opts: {
 
 group('issue #8: 流式已启动后 agent run 失败通知不被吞');
 
-await test('static 模式：首分片已送达，isError final payload 必须静态发出', async () => {
+await test('progress 模式：前置消息已送达，isError final payload 必须静态发出', async () => {
   _resetAdaptersCache();
   const { sentTexts } = installFakeGateway();
   const errorText = '⚠️ Agent run failed (model: minimax/MiniMax-M3).';
@@ -222,7 +221,7 @@ await test('static 模式：首分片已送达，isError final payload 必须静
   await runDispatchWithPayloads({
     account: makeAccount({ mode: 'partial', sendMode: 'static' }),
     firstPartial: '这是已送达用户的首段回答（1062 字符）。',
-    flushFirstChunk: true,
+    emitPreamble: true,
     payloads: [{ payload: { text: errorText, isError: true }, info: { kind: 'final' } }],
   });
 
@@ -230,24 +229,19 @@ await test('static 模式：首分片已送达，isError final payload 必须静
     sentTexts.some((s) => s.text === errorText),
     `失败通知必须经 sendText 发出，实际发送: ${JSON.stringify(sentTexts.map((s) => s.text))}`,
   );
-  assert.equal(sentTexts.length, 2, '应恰好两条：首分片（static flush）+ 失败通知');
+  assert.equal(sentTexts.length, 2, '应恰好两条：首分片（preamble）+ 失败通知');
 });
 
-await test('static 模式：非 error final payload 的流式去重早退保持不变', async () => {
+await test('progress 模式：final 重放前置说明时仅发送一次', async () => {
   _resetAdaptersCache();
   const { sentTexts } = installFakeGateway();
   const firstChunk = '这是已送达用户的首段回答。';
-  // fixture 修正（issue #44 修复后）：本用例要守的是「非 error final 仍走流式去重
-  // 早退」，final 文本必须是**已流出内容**才能真正走到去重分支。原 fixture 用的是
-  // 一段与流式内容毫不相干的文本（注释却写「与流式内容一致」），实际断言的其实是
-  // 「final 与流内无关时不得发送」——那正是 issue #44 认定的静默丢失行为。现按用例
-  // 本意改为已流出段落的精确复现（末段还有 footer 增量时由 absorb 并入缓冲）。
   const finalText = firstChunk;
 
   await runDispatchWithPayloads({
     account: makeAccount({ mode: 'partial', sendMode: 'static' }),
     firstPartial: firstChunk,
-    flushFirstChunk: true,
+    emitPreamble: true,
     payloads: [{ payload: { text: finalText }, info: { kind: 'final' } }],
   });
 

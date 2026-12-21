@@ -217,8 +217,6 @@ export function buildIngressBoundAdoptionLifecycle(params: {
 
 /** dispatchToOpenClaw 可选行为开关（c2c 防抖 admission 信号等） */
 export interface DispatchToOpenClawOptions {
-  /** Temporary rollback while native commentary is under evaluation. */
-  legacyProgress?: boolean;
   /**
    * turn 已入队框架网关（session lane 已决策：onAdopted / onDeferred /
    * onAbandoned 任一触发）时通知，恰好一次。
@@ -622,9 +620,9 @@ export async function dispatchToOpenClaw(
   const ttsRuntime = (runtime as any)?.tts ?? (runtime as any)?.channel?.runtimeContexts?.get?.('tts'); // @adapter-bypass: TTS extension point probe
 
   const mode = resolveReplyMode(account.config);
-  const nativeProgress = !isGroup && mode === 'progress' && !opts?.legacyProgress;
+  const nativeProgress = !isGroup && mode === 'progress';
   const commentaryEnabled = nativeProgress && turnVisibleReplies !== 'message_tool';
-  const streamingEnabled = !nativeProgress && shouldUseStreaming(
+  const streamingEnabled = shouldUseStreaming(
     account,
     envelope.chatScope === 'group' ? 'group' : 'c2c',
   );
@@ -944,15 +942,7 @@ function createStreamingController(
     return null;
   }
 
-  const sendMode = resolveReplyMode(account.config) === 'progress' ? 'static' : 'stream';
-
-  // 普通消息通道（sendText）：
-  // - static 模式：finalize 收尾时用一条普通 sendText 发完整文本（主通道）；
-  // - stream 模式：仅兜底补发通道——终稿与已流出内容无关且本段从未流出时，
-  //   整段补发（否则那段正文会静默丢失，issue #67）。
-  // 失败必须抛错——controller 的 completeSession/flushSegment 靠异常把
-  // 终态转为 failed（吞错会让它把失败的正文记为已投递，进而照常补发
-  // footer，用户只见 footer 不见正文）
+  // 流式末段没有任何增量时，补发独立终稿。发送失败必须抛给控制器。
   const sendStatic = async (fullText: string) => {
     const result = await sendText({
       to: envelope.senderId,
@@ -976,7 +966,6 @@ function createStreamingController(
     accountId: account.accountId,
     replyToId: envelope.messageId,
     log,
-    sendMode,
     sendStatic,
   });
 }

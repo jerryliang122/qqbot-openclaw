@@ -174,6 +174,7 @@ function installFakeGateway(opts: { failTexts?: boolean; failMedia?: boolean; fa
   const sentVoices: string[] = [];
   const sentFiles: string[] = [];
   const gw = {
+    openStream: () => ({ update: async () => {}, complete: async () => ({ id: 'stream' }) }),
     sendText: async (target: any, text: string, sendOpts: any) => {
       sentTexts.push({ text, opts: sendOpts });
       if (opts.failTexts || opts.failTextsMatching?.(text)) throw new Error('QQ API unavailable');
@@ -482,16 +483,12 @@ await test('媒体全部失败 + 失败提示也失败 → 抛失败错误（用
 });
 
 await test('流式控制器承接的调用 + 观测到的媒体失败 → undefined（不得假报不可见）', async () => {
-  // static 流式：首分片已在流内承接（缓冲），本次 deliver 的 final 被 absorb 承接、
-  // 其媒体转发失败且失败提示也失败——观测到的发送全部失败，但调用委托给了
-  // 流式控制器（缓冲文本的送达情况此刻未知）⇒ 不得回传 { visibleReplySent: false }
   const { sentTexts, sentFiles } = installFakeGateway({ failMedia: true, failTexts: true });
   _resetAdaptersCache();
   let result: unknown;
   const runtime = makeFakeRuntime({
     dispatchReply: async (params2: any) => {
-      // 流式启动：partial 进入 static 缓冲（controller.hasStarted ⇒ true）
-      await params2.replyOptions?.onPartialReply?.({ text: '已流出内容' });
+      await params2.replyOptions.onPartialReply({ text: '已流出内容' });
       result = await params2.delivery?.deliver?.(
         { text: '已流出内容', mediaUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==' },
         { kind: 'final' },
@@ -501,8 +498,8 @@ await test('流式控制器承接的调用 + 观测到的媒体失败 → undefi
   });
   const { msg, ctx } = makeMsgAndCtx();
   const account: any = makeAccount();
-  account.config.streaming = { mode: 'partial', sendMode: 'static' };
-  await dispatchToOpenClaw(ctx, msg, account, runtime, undefined, { legacyProgress: true });
+  account.config.replyMode = 'stream';
+  await dispatchToOpenClaw(ctx, msg, account, runtime);
 
   assert.ok(sentFiles.length >= 1, 'final 携带的媒体经 forwardMediaUrls 尝试过（失败）');
   assert.equal(result, undefined, '委托发送不可观测 ⇒ undefined（修复前会假报 { visibleReplySent: false }）');
