@@ -35,7 +35,9 @@
  * ## 队列状态与可取消手段（四态，官方接口结算，不碰 SQLite）
  *
  * 1. **未领取（pending）**：`queue.delete(id)` 直删。返回 false（恰被并发
- *    领取或删除失败）⇒ 保留并记入 `keptRowIds`，交由台账/下一轮处置。
+ *    领取或删除失败）⇒ 保留并记入 `keptRowIds`——该行不在本次快照的 claims
+ *    里，**既不删除也不登记台账**：并发领取的行由后续 drain 轮次正常处置，
+ *    删除失败的行留在队列（方向安全：宁保留不误删）。
  * 2. **已领取未提交（本进程 claim、批次尚未派发）**：写进程内**取消台账**；
  *    组批器（`ingress-batcher.ts`）派发前二次过滤，命中行**不派发**，并用
  *    **自己的 claim token** 经官方 `delete(claim)` 结算，**结算后立即清除
@@ -272,8 +274,11 @@ export interface GroupAbortCancellationParams {
  *
  * 由 `enqueueGroupInbound` 在**入队成功后** fire-and-forget 调用（不 await
  * ——enqueue 热路径零 await 契约）。同步举闸（首个 await 之前）⇒ 调用返回
- * 时同 账号+群 的派发已可见闸。**永不 reject**：任何异常都折算成 fail-closed
- * 结论；闸门在 finally 释放。
+ * 时同 账号+群 的派发已可见闸。**永不 reject**：catch 把任何异常（授权后
+ * 队列读 `listUnsettled` 等抛非瞬态错误、注入授权器同步抛错等）折算成
+ * fail-closed 结论（WARN 脱敏日志 + `reason: 'cancel-error'`，一行不删），
+ * 闸门在 finally 释放——调用方 `void` 本函数 ⇒ 不会产生 unhandledRejection
+ * （宿主默认分支会退出进程；仓库惯例同 `access-notice.ts` withNoticeTimeout）。
  */
 export async function scheduleGroupAbortCancellation(
   params: GroupAbortCancellationParams,
@@ -290,6 +295,22 @@ export async function scheduleGroupAbortCancellation(
       );
     }
     return outcome;
+  } catch (err) {
+    // 封口：调度是 fire-and-forget ⇒ 任何 rejection 都会成为 unhandledRejection
+    // （宿主 unhandled-rejections 默认分支 = 退出进程）。授权之后才用的队列读
+    // 抛错 / 注入授权器同步抛错等一律 fail-closed：一行不删、闸门由 finally
+    // 释放、队列继续。日志标识经 shortId 脱敏（不落完整 openid / 群 id）。
+    params.log?.warn(
+      `[ingress] abort cancel scheduling failed ⇒ fail-closed：不取消任何消息、闸门释放 sender=${shortId(params.payload.senderId)} group=${shortId(params.payload.groupOpenid)}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return {
+      evaluated: true,
+      cancelled: false,
+      reason: 'cancel-error',
+      cancelledRowIds: [],
+      keptRowIds: [],
+      ledgeredRowIds: [],
+    };
   } finally {
     releaseAbortGate(key);
   }
@@ -320,7 +341,8 @@ async function raceAuthDeadline(attempt: Promise<AuthAttempt>, timeoutMs: number
  * 对一条（已入队的）群消息执行中断授权与取消。
  *
  * 只对「可信来源的中断请求」生效；其余原样返回 `evaluated: false`。
- * 任何异常都不外抛——调度方必须继续（闸门在 finally 释放）。
+ * 本函数不持闸（闸门由调度器 acquire/finally 释放），队列读失败等异常可
+ * 外抛 ⇒ 由 `scheduleGroupAbortCancellation` 的 catch 封口折算 fail-closed。
  */
 export async function runGroupAbortCancellation(
   params: GroupAbortCancellationParams,

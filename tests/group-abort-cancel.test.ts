@@ -971,36 +971,222 @@ await test('9.6 闸门按 账号+群 维度：他群的派发不被阻塞', asyn
 
 await test('9.7 enqueue 热路径零 await（首 await = 队列入队）、零动态 import（源码级守卫）', () => {
   const src = readFileSync(new URL('../src/features/ingress-queue.ts', import.meta.url), 'utf8');
-  const bodyOf = (name: string): string => {
-    const start = src.indexOf(`function ${name}`);
+  const payloadSrc = readFileSync(new URL('../src/features/ingress-payload.ts', import.meta.url), 'utf8');
+  const bodyOf = (source: string, name: string): string => {
+    const start = source.indexOf(`function ${name}`);
     assert.ok(start > 0, `未找到 ${name}`);
-    const rest = src.slice(start);
+    const rest = source.slice(start);
     const boundaries = [rest.indexOf('\n/**'), rest.indexOf('\nexport ')].filter((n) => n > 0);
     const end = Math.min(...boundaries);
     assert.ok(end > 0, `未找到 ${name} 的函数体边界`);
     return stripComments(rest.slice(0, end));
   };
   for (const name of ['enqueueGroupInbound', 'enqueueDurableGroupInbound'] as const) {
-    const body = bodyOf(name);
+    const body = bodyOf(src, name);
     assert.doesNotMatch(body, /\bimport\s*\(/, `${name} 不得出现动态 import（enqueue 热路径契约）`);
     assert.ok(!body.includes('runGroupAbortCancellation'), `${name} 不得直接调取消授权 runner（入队后调度）`);
     const firstAwait = body.search(/\bawait\b/);
     assert.ok(firstAwait >= 0, `${name} 应有 await（队列写入）`);
   }
-  const durable = bodyOf('enqueueDurableGroupInbound');
+  const durable = bodyOf(src, 'enqueueDurableGroupInbound');
   const captureIdx = durable.indexOf('receivedAtMs: captureLocalArrivalMs(ctx)');
   assert.ok(captureIdx >= 0, '到达戳仍在链前捕获');
   const firstAwait = durable.search(/\bawait\b/);
   assert.ok(captureIdx < firstAwait, '到达戳捕获必须先于任何 await（到达序权威）');
-  const enqueueBody = bodyOf('enqueueGroupInbound');
+  // M12 变异封堵（评审）：durable 体内 await **恰一处**且必须是 enqueueGroupInbound
+  // 入队——捕获与入队之间插入任何 await 都会使计数变 2 / 位置错位而变红。
+  assert.equal((durable.match(/\bawait\b/g) ?? []).length, 1, 'enqueueDurableGroupInbound 体内 await 恰一处（捕获后直达入队，不得中途插 await）');
+  assert.ok(durable.includes('await enqueueGroupInbound('), 'durable 的唯一 await 必须是 enqueueGroupInbound 入队调用');
+  assert.equal(durable.indexOf('await enqueueGroupInbound('), firstAwait, '唯一 await = enqueueGroupInbound（capture 与 enqueue 之间不得插 await）');
+  const enqueueBody = bodyOf(src, 'enqueueGroupInbound');
   const enqueueAwait = enqueueBody.indexOf('await handle.queue.enqueue');
   assert.ok(enqueueAwait === firstAwaitOf(enqueueBody), 'enqueueGroupInbound 的首个 await 必须是队列入队（热路径零 await）');
   assert.match(enqueueBody, /payload\.abortPending === true/, '入队成功后按 abortPending 调度授权');
   assert.match(enqueueBody, /scheduleGroupAbortCancellation\(/, '调度入口接通（静态 import，非动态）');
+  // M15 变异封堵（评审）：调度必须是 fire-and-forget（void 形态），不得 await；
+  // enqueueGroupInbound 体内 await 恰一处（队列入队）。
+  assert.match(enqueueBody, /\bvoid scheduleGroupAbortCancellation\(/, '调度必须 fire-and-forget（void 形态）——await 调度器会阻塞热路径');
+  assert.doesNotMatch(enqueueBody, /\bawait\s+scheduleGroupAbortCancellation\(/, '不得 await 调度器（评审 M15）');
+  assert.equal((enqueueBody.match(/\bawait\b/g) ?? []).length, 1, 'enqueueGroupInbound 体内 await 恰一处（队列入队）');
+  assert.ok(enqueueBody.indexOf('scheduleGroupAbortCancellation(') > enqueueAwait, '调度必须在入队 await 之后（入队成功后才授权）');
+
+  // 入队路径上的同步辅助函数也纳入守卫（评审：M12 曾经辅助函数漏网）：
+  // - buildIngressPayload（ingress-payload.ts）：纯同步，体内不得出现 await / 动态 import；
+  // - getIngressAccount：保持同步声明（体内 await 只允许存在于嵌套 async 字面量
+  //   ——drain IIFE / core 回调，同步函数体顶层 await 由 TS 静态禁止），
+  //   不得动态 import，不得把授权 / 取消调度拉进句柄初始化路径。
+  const payloadBody = bodyOf(payloadSrc, 'buildIngressPayload');
+  assert.ok(!/\bawait\b/.test(payloadBody), 'buildIngressPayload 是入队路径同步辅助，不得出现 await');
+  assert.doesNotMatch(payloadBody, /\bimport\s*\(/, 'buildIngressPayload 不得动态 import');
+  assert.doesNotMatch(src, /async\s+function\s+getIngressAccount\b/, 'getIngressAccount 必须保持同步声明');
+  const handleBody = bodyOf(src, 'getIngressAccount');
+  assert.doesNotMatch(handleBody, /\bimport\s*\(/, 'getIngressAccount 不得动态 import');
+  assert.ok(!handleBody.includes('scheduleGroupAbortCancellation'), '授权取消调度不得进入句柄初始化路径');
+  assert.ok(!handleBody.includes('resolveCommandAuthorization'), '授权解析不得进入句柄初始化路径');
+  assert.match(handleBody, /void \(async \(\) => \{/, 'drain 循环必须保持 void fire-and-forget 形态');
 
   function firstAwaitOf(body: string): number {
     return body.search(/\bawait\b/);
   }
+});
+
+await test('9.8 授权后队列读抛错（非瞬态）⇒ 调度器封口：void 形态零 unhandledRejection、闸门释放、0 删除', async () => {
+  await beforeEachTest();
+  const q = makeFakeQueue();
+  const runtime = makeQueueRuntime(OWNER_CFG, q);
+  await q.queue.enqueue(buildIngressQueueId(ACCOUNT, 'mErr'), makePayload({ messageId: 'mErr', senderId: OWNER_A, content: '你好', receivedAtMs: 1000 }), { receivedAt: 1000, laneKey: 'L' });
+  const deletesBefore = q.deleteCalls.length;
+  // 生产触发形态：授权 eligible 后队列读抛非瞬态错误（state worker 异常 / 关库）
+  const poisonQueue = {
+    ...q.queue,
+    listUnsettled: async () => { throw new Error('state worker crashed (non-transient)'); },
+  } as typeof q.queue;
+  const { log, warns } = makeLog();
+  const rejections: string[] = [];
+  const onUnhandled = (reason: unknown) => { rejections.push(reason instanceof Error ? reason.message : String(reason)); };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    // 生产形态：调用方 void（fire-and-forget，见 ingress-queue.ts enqueueGroupInbound）
+    // ——调度器若封口不严，rejection 会逃逸成 unhandledRejection（宿主默认退出进程）。
+    void scheduleGroupAbortCancellation({
+      payload: makePayload({ messageId: 'mStopErr', senderId: OWNER_A, content: 'stop', abortPending: true, receivedAtMs: 1001 }),
+      runtime,
+      accountId: ACCOUNT,
+      queue: poisonQueue,
+      log: log as never,
+    });
+    await delay(120); // 授权结算 + unhandledRejection 的触发窗口
+    assert.deepEqual(rejections, [], '调度器封口 ⇒ void 形态不得产生 unhandledRejection');
+    assert.equal(isAbortGatePending(ACCOUNT, GROUP), false, '异常路径闸门必须释放');
+    assert.equal(q.deleteCalls.length, deletesBefore, '0 删除（fail-closed）');
+    assert.ok(q.rows.has(buildIngressQueueId(ACCOUNT, 'mErr')), '队列读异常 ⇒ 一行不删');
+    assert.ok(warns.some((m) => /abort cancel scheduling failed/.test(m)), '异常必须记 WARN');
+    assert.ok(warns.every((m) => !m.includes(OWNER_A) && !m.includes(GROUP)), 'WARN 必须脱敏（不得输出完整 openid / 群 id）');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+  resetGroupAbortCancelStateForTest();
+});
+
+await test('9.9 授权器同步抛错 ⇒ 调度器封口：不 reject、reason=cancel-error、闸门释放、0 删除', async () => {
+  await beforeEachTest();
+  const q = makeFakeQueue();
+  const runtime = makeQueueRuntime(OWNER_CFG, q);
+  await q.queue.enqueue(buildIngressQueueId(ACCOUNT, 'mSync'), makePayload({ messageId: 'mSync', senderId: OWNER_A, content: '你好', receivedAtMs: 1000 }), { receivedAt: 1000, laneKey: 'L' });
+  const deletesBefore = q.deleteCalls.length;
+  const rejections: string[] = [];
+  const onUnhandled = (reason: unknown) => { rejections.push(reason instanceof Error ? reason.message : String(reason)); };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    // resolveAuthorization **同步抛错**（连 Promise 都没拿到）⇒ 闸门也必须在
+    // 所有路径释放（评审必修 1：含授权器同步抛错的情形）。
+    const outcome = await scheduleGroupAbortCancellation({
+      payload: makePayload({ messageId: 'mStopSync', senderId: OWNER_A, content: 'stop', abortPending: true, receivedAtMs: 1001 }),
+      runtime,
+      accountId: ACCOUNT,
+      queue: q.queue,
+      authTimeoutMs: 500,
+      resolveAuthorization: (() => { throw new Error('auth resolver sync boom'); }) as never,
+    });
+    assert.ok(outcome, '封口 ⇒ 必须返回结果而非 reject（reject 即本断言前已红）');
+    assert.equal(outcome?.evaluated, true);
+    assert.equal(outcome?.cancelled, false);
+    assert.equal(outcome?.reason, 'cancel-error', '异常折算 fail-closed 结论');
+    assert.deepEqual(outcome?.cancelledRowIds, []);
+    assert.deepEqual(outcome?.keptRowIds, []);
+    assert.deepEqual(outcome?.ledgeredRowIds, []);
+    assert.equal(isAbortGatePending(ACCOUNT, GROUP), false, '同步抛错路径闸门也必须释放');
+    assert.equal(q.deleteCalls.length, deletesBefore, '0 删除');
+    await delay(30);
+    assert.deepEqual(rejections, [], '无 unhandledRejection');
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+  resetGroupAbortCancelStateForTest();
+});
+
+await test('9.10 组批前闸：慢授权在途时并发启动的派发必须等闸 ⇒ 授权直删 pending 的在范围行（不经台账、不被批次收集）', async () => {
+  await beforeEachTest();
+  const q = makeFakeQueue();
+  // 窗口 250ms：派发会进入收集窗口——闸必须先落，授权才能「直删优先于台账」
+  const runtime = makeQueueRuntime({ ...OWNER_CFG, messages: { inbound: { byChannel: { qqbot: 250 } } } }, q);
+  const laneKey = `qqbot:${ACCOUNT}:group:${GROUP}`;
+  const xId = buildIngressQueueId(ACCOUNT, 'mX10');
+  await q.queue.enqueue(buildIngressQueueId(ACCOUNT, 'mHead10b'), makePayload({ messageId: 'mHead10b', senderId: MEMBER_B, content: '你好Head', receivedAtMs: 999 }), { receivedAt: 999, laneKey });
+  await q.queue.enqueue(xId, makePayload({ messageId: 'mX10', senderId: OWNER_A, content: '你好X', receivedAtMs: 1000 }), { receivedAt: 1000, laneKey });
+  const headClaim = await claimRow(q, buildIngressQueueId(ACCOUNT, 'mHead10b'));
+  // 慢授权（120ms）在途 ⇒ 闸举起；同时并发启动派发
+  const sched = scheduleGroupAbortCancellation({
+    payload: makePayload({ messageId: 'mStop10b', senderId: OWNER_A, content: 'stop', abortPending: true, receivedAtMs: 1002 }),
+    runtime,
+    accountId: ACCOUNT,
+    queue: q.queue,
+    resolveAuthorization: realAuthWithDelay(120),
+  });
+  assert.equal(isAbortGatePending(ACCOUNT, GROUP), true, '调度同步举闸');
+  const dispatchDone = dispatchClaimedGroupEvent(headClaim!, makeLifecycle(q, laneKey) as never, makeHandle(q, runtime), undefined).then(
+    (r) => r.kind,
+    () => 'dispatch-failed',
+  );
+  const outcome = await sched;
+  assert.equal(outcome?.cancelled, true, '组批前闸先落 ⇒ 授权快照里在范围行仍 pending ⇒ 直删（直删优先于台账）');
+  assert.deepEqual(outcome?.cancelledRowIds, [xId]);
+  assert.deepEqual(outcome?.ledgeredRowIds, [], '不经台账（组批前闸保证授权先于收集完成）');
+  assert.ok(!q.claimCalls.includes(xId), '派发在闸后推进 ⇒ 在范围行不得被收集窗口领取');
+  assert.ok(!q.rows.has(xId), '授权已直删');
+  await dispatchDone;
+  assert.equal(isAbortGatePending(ACCOUNT, GROUP), false, '闸门已释放');
+  resetGroupAbortCancelStateForTest();
+});
+
+await test('9.11 派发前闸：中断在收集窗口内到达（经真实调度举闸）且授权晚于窗口 ⇒ 过滤点等台账写出 ⇒ 窗口内领取的行被取消', async () => {
+  await beforeEachTest();
+  const q = makeFakeQueue();
+  // 窗口 150ms；授权 220ms ⇒ 无派发前闸时过滤点会先于台账写出运行（评审变异 M15 同款交错）
+  const runtime = makeQueueRuntime({ ...OWNER_CFG, messages: { inbound: { byChannel: { qqbot: 150 } } } }, q);
+  const laneKey = `qqbot:${ACCOUNT}:group:${GROUP}`;
+  const xId = buildIngressQueueId(ACCOUNT, 'mX11');
+  const stopPayload = makePayload({ messageId: 'mStop11', senderId: OWNER_A, content: 'stop', abortPending: true, receivedAtMs: 1002 });
+  await q.queue.enqueue(buildIngressQueueId(ACCOUNT, 'mHead11'), makePayload({ messageId: 'mHead11', senderId: MEMBER_B, content: '你好Head', receivedAtMs: 999 }), { receivedAt: 999, laneKey });
+  await q.queue.enqueue(xId, makePayload({ messageId: 'mX11', senderId: OWNER_A, content: '你好X', receivedAtMs: 1000 }), { receivedAt: 1000, laneKey });
+  await q.queue.enqueue(buildIngressQueueId(ACCOUNT, 'mStop11'), stopPayload, { receivedAt: 1002, laneKey });
+  const headClaim = await claimRow(q, buildIngressQueueId(ACCOUNT, 'mHead11'));
+  const row = (id: string) => {
+    const r = q.rows.get(id)!;
+    return { id: r.id, payload: r.payload, receivedAt: r.receivedAt, laneKey: r.laneKey };
+  };
+  let scheduled = false;
+  const baseLifecycle = makeLifecycle(q, laneKey);
+  const lifecycle = {
+    ...baseLifecycle,
+    readLaneBacklog: async () => {
+      if (!scheduled) {
+        scheduled = true;
+        // 中断在窗口内到达：走**真实调度入口**（fire-and-forget 举闸 + 慢授权
+        // 220ms）——与现有「窗口内」用例直调 runner 不同，本用例经闸门（评审建议）。
+        void scheduleGroupAbortCancellation({
+          payload: stopPayload,
+          runtime,
+          accountId: ACCOUNT,
+          queue: q.queue,
+          resolveAuthorization: realAuthWithDelay(220),
+        });
+        return [row(xId)] as never; // 窗口收集把 X 领进本批
+      }
+      return [row(buildIngressQueueId(ACCOUNT, 'mStop11'))] as never; // 中断行可见 ⇒ 分界，结束收集
+    },
+  };
+  const handle = makeHandle(q, runtime);
+  const result = await dispatchClaimedGroupEvent(headClaim!, lifecycle as never, handle, undefined).then(
+    () => 'dispatched',
+    () => 'dispatch-failed',
+  );
+  assert.equal(result, 'dispatch-failed', '裸派发链抛错（预期；只观察队列状态）');
+  assert.ok(!q.rows.has(xId), '派发前闸保证台账先写 ⇒ 过滤点以自己的 token 结算窗口内领取的 X');
+  assert.equal(isRowCancelledByAbort(xId), false, '台账条目结算后清除');
+  assert.equal(isAbortGatePending(ACCOUNT, GROUP), false, '闸门已释放');
+  await delay(280); // 收尾：慢授权续体彻底结束，避免跨测试副作用
+  resetGroupAbortCancelStateForTest();
 });
 
 // ── 汇总 ─────────────────────────────────────────────────────────────
