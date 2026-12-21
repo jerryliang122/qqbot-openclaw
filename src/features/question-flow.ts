@@ -334,12 +334,9 @@ export async function deliverAskUser(ctx: AskUserDelivery): Promise<AskUserOutco
   }
   if (stream) {
     ctx.onStreamSend();
-    if (stream.isStaticSendMode) await stream.flushSegment({ signal, tolerant: true });
-    else await stream.closeSegment('ask_user', { signal });
+    await stream.closeSegment('ask_user', { signal });
   }
-  // 前言未送达时必须保留终稿补发路径。等待前言期间也可能发生取消。
-  const preambleFailed = stream?.hasStaleBuffer === true;
-  if (preambleFailed) log?.warn('[question] ask_user preamble not delivered — keeping final rescue path open');
+  // 等待前言期间也可能发生取消。
   if (signal.aborted) {
     if (questions) retirePendingMultiQuestion(questionId);
     return { kind: 'handled' };
@@ -382,7 +379,7 @@ export async function deliverAskUser(ctx: AskUserDelivery): Promise<AskUserOutco
         ));
       }
     }
-    if (!preambleFailed) stream?.markDeliveredExternally();
+    stream?.markDeliveredExternally();
     log?.debug(`[question] sent ask_user questionId=${questionId} questions=${questions?.length ?? 1} scope=${scope}`);
     return { kind: 'handled' };
   } catch (err) {

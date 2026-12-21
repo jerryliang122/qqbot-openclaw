@@ -1,7 +1,7 @@
 /**
  * StreamingController 单元测试
  *
- * 针对当前控制器 API（onPartialReply / finalize / flushSegment / abort +
+ * 针对当前控制器 API（onPartialReply / finalize / closeSegment / abort +
  * 状态机访问器），用 fake gateway 记录流式会话调用。
  *
  * 运行方式: npx tsx tests/streaming-controller.test.ts
@@ -51,7 +51,6 @@ function createController(
 ) {
   logs.length = 0;
   const { gateway, sessions } = makeFakeGateway({ failUpdates: deps.failUpdates });
-  const staticTexts: string[] = [];
   const ctrl = new StreamingController({
     gateway,
     target: { scope: "c2c", targetId: "USER_1" },
@@ -63,13 +62,9 @@ function createController(
       warn: (m: string) => logs.push(`[WARN] ${m}`),
       debug: (m: string) => logs.push(`[DEBUG] ${m}`),
     } as any,
-    ...(deps.sendMode ? { sendMode: deps.sendMode } : {}),
     ...(deps.sendStatic ? { sendStatic: deps.sendStatic } : {}),
-    ...(deps.sendMode === "static" && !deps.sendStatic
-      ? { sendStatic: async (t: string) => { staticTexts.push(t); } }
-      : {}),
   });
-  return { ctrl, sessions, staticTexts };
+  return { ctrl, sessions };
 }
 
 let passed = 0;
@@ -213,84 +208,37 @@ await test("终态后 onPartialReply 被忽略", async () => {
   assert.strictEqual(sessions[0]!.updates.length, 1, "终态后不再发送");
 });
 
-console.log("\n=== 2. static 模式 ===");
-
-await test("static：仅累积不开流式会话，finalize 一次性 sendStatic", async () => {
-  const { ctrl, sessions, staticTexts } = createController({ sendMode: "static" });
-
-  await ctrl.onPartialReply("第一段");
-  await ctrl.onPartialReply("第一段继续");
-  assert.strictEqual(sessions.length, 0, "static 模式不开流式会话");
-  assert.strictEqual(staticTexts.length, 0, "finalize 前不发送");
-
+await test("matchFinalText: 三态分类（identical / extension / unrelated）", async () => {
+  const ctrl = createController().ctrl;
+  await ctrl.onPartialReply("已承接段落");
   await ctrl.finalize();
-  assert.deepStrictEqual(staticTexts, ["第一段继续"], "finalize 发送完整累积文本");
-  assert.strictEqual(ctrl.currentPhase, "done");
-  assert.ok(ctrl.hasSentChunks, "static 模式计分片");
+
+  assert.deepStrictEqual(
+    ctrl.matchFinalText("已承接段落"),
+    { kind: "identical" },
+    "与已承接一致 → identical",
+  );
+  assert.deepStrictEqual(
+    ctrl.matchFinalText("已承接段落\nUsage: 1 in / 2 out"),
+    { kind: "extension", remainder: "\nUsage: 1 in / 2 out" },
+    "已承接段的扩展 → extension",
+  );
+  assert.deepStrictEqual(
+    ctrl.matchFinalText("毫不相干的最终回答"),
+    { kind: "unrelated" },
+    "毫无关系 → unrelated（issue #44 的指纹）",
+  );
+  // 对外语义不变：非 extension 一律空串
+  assert.strictEqual(ctrl.computeUnsentRemainder("已承接段落"), "");
+  assert.strictEqual(ctrl.computeUnsentRemainder("毫不相干的最终回答"), "");
 });
 
-await test("static：flushSegment 立即固化当前段并重置缓冲（不进终态）", async () => {
-  const { ctrl, staticTexts } = createController({ sendMode: "static" });
-
-  await ctrl.onPartialReply("段一");
-  await ctrl.flushSegment();
-  assert.deepStrictEqual(staticTexts, ["段一"], "flushSegment 应立即发送当前段");
-
-  // 新一段（前缀不匹配）→ 覆盖累积，不发送
-  await ctrl.onPartialReply("段二内容");
-  assert.strictEqual(ctrl.currentPhase, "streaming", "flush 后仍在 streaming 态");
-
-  await ctrl.flushSegment();
-  await ctrl.finalize();
-  assert.deepStrictEqual(staticTexts, ["段一", "段二内容"], "两段分别发送");
-  assert.strictEqual(ctrl.currentPhase, "done");
-});
-
-await test("static：空缓冲 flushSegment 无副作用", async () => {
-  const { ctrl, staticTexts } = createController({ sendMode: "static" });
-  await ctrl.flushSegment();
-  assert.strictEqual(staticTexts.length, 0);
-});
-
-await test("static：未提供 sendStatic → finalize 降级标记", async () => {
-  const logs2: string[] = [];
-  const { gateway } = makeFakeGateway();
-  const ctrl = new StreamingController({
-    gateway,
-    target: { scope: "c2c", targetId: "U" } as any,
-    accountId: "a",
-    replyToId: "m",
-    sendMode: "static",
-    // 故意不传 sendStatic
-  });
-  await ctrl.onPartialReply("内容");
-  await ctrl.finalize();
-  // dispatch 在 static 模式恒传 sendStatic，此分支为纯防御：
-  // 终态 failed 且未实际发送任何内容
-  assert.strictEqual(ctrl.currentPhase, "failed", "无 sendStatic 应 failed");
-});
-
-await test("static：sendStatic 抛错 → failed", async () => {
-  const { gateway } = makeFakeGateway();
-  const ctrl = new StreamingController({
-    gateway,
-    target: { scope: "c2c", targetId: "U" } as any,
-    accountId: "a",
-    replyToId: "m",
-    sendMode: "static",
-    sendStatic: async () => { throw new Error("send failed"); },
-  });
-  await ctrl.onPartialReply("内容");
-  await ctrl.finalize();
-  assert.strictEqual(ctrl.currentPhase, "failed");
-});
-
-console.log("\n=== 3. shouldUseStreaming ===");
+console.log("\n=== 2. shouldUseStreaming ===");
 
 await test("shouldUseStreaming 配置矩阵", async () => {
   const acct = (streaming: unknown) => ({ config: { streaming } }) as any;
   assert.strictEqual(shouldUseStreaming(acct({ mode: "partial" }), "c2c"), true);
-  assert.strictEqual(shouldUseStreaming(acct({ mode: "partial", sendMode: "static" }), "c2c"), true);
+  assert.strictEqual(shouldUseStreaming(acct({ mode: "partial", sendMode: "static" }), "c2c"), false);
   assert.strictEqual(shouldUseStreaming(acct({ mode: "off" }), "c2c"), false);
   assert.strictEqual(shouldUseStreaming(acct(undefined), "c2c"), false);
   assert.strictEqual(shouldUseStreaming(acct({ mode: "partial" }), "group"), false, "群聊不支持流式");

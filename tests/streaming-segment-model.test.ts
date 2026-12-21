@@ -113,7 +113,6 @@ function makeController(opts: { failUpdates?: boolean; sendStatic?: (t: string) 
     target: { scope: 'c2c', targetId: 'u1', msgId: 'm1' } as any,
     accountId: 'test',
     replyToId: 'm1',
-    sendMode: 'stream',
     sendStatic: opts.sendStatic ?? (async (t: string) => { staticTexts.push(t); }),
   });
   return { ctrl, sessions, staticTexts };
