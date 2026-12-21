@@ -25,6 +25,7 @@ import * as os from 'node:os';
 // ── 类型 ──
 
 export interface DeliverPayload {
+  isCommentary?: boolean;
   text?: string;
   mediaUrl?: string;
   mediaUrls?: string[];

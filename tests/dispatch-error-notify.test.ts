@@ -206,7 +206,7 @@ async function runDispatchWithPayloads(opts: {
     },
   });
   const { msg, ctx } = makeMsgAndCtx();
-  await dispatchToOpenClaw(ctx, msg, opts.account, runtime);
+  await dispatchToOpenClaw(ctx, msg, opts.account, runtime, undefined, { legacyProgress: true });
   return { captured };
 }
 

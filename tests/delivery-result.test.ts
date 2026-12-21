@@ -502,7 +502,7 @@ await test('流式控制器承接的调用 + 观测到的媒体失败 → undefi
   const { msg, ctx } = makeMsgAndCtx();
   const account: any = makeAccount();
   account.config.streaming = { mode: 'partial', sendMode: 'static' };
-  await dispatchToOpenClaw(ctx, msg, account, runtime);
+  await dispatchToOpenClaw(ctx, msg, account, runtime, undefined, { legacyProgress: true });
 
   assert.ok(sentFiles.length >= 1, 'final 携带的媒体经 forwardMediaUrls 尝试过（失败）');
   assert.equal(result, undefined, '委托发送不可观测 ⇒ undefined（修复前会假报 { visibleReplySent: false }）');

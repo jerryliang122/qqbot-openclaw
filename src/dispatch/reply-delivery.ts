@@ -1,3 +1,4 @@
+import { isCompleteAgentPreamble } from 'openclaw/plugin-sdk/channel-outbound';
 import type { ResolvedQQBotAccount } from '../types.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
 import { handleStreamBoundary, type StreamingController } from '../outbound/streaming-controller.js';
@@ -12,6 +13,7 @@ import { DeliverDebouncer } from '../outbound/debounce.js';
 import { deliverAskUser } from '../features/question-flow.js';
 
 interface ReplyDeliveryOptions {
+  commentaryEnabled?: boolean;
   account: ResolvedQQBotAccount;
   qualifiedTarget: string;
   replyToId: string;
@@ -147,7 +149,63 @@ export function createReplyDelivery(options: ReplyDeliveryOptions) {
     return result;
   };
 
+  // Commentary has its own receipt. It must not close progress cards, debounce
+  // into a final, or count as successful final delivery in the failure fallback.
+  const commentarySeen = new Set<string>();
+  const deliverCommentary = async (payload: DeliverPayload, info?: DeliverInfo): Promise<DeliveryResult | undefined> => {
+    const text = payload.text?.trim();
+    const source = info?.kind === 'preamble' ? 'preamble' : 'payload';
+    if (!options.commentaryEnabled || combinedAbortSignal.aborted || !text || commentarySeen.has(text)) {
+      dlog?.debug(`[commentary] source=${source} skipped chars=${text?.length ?? 0}`);
+      return { visibleReplySent: false, suppression: { reason: 'no_visible_result' } };
+    }
+    commentarySeen.add(text);
+    dlog?.info(`[commentary] source=${source} sending chars=${text.length}`);
+    const scope = createSyncDeliveryScope({
+      ...deliverCtx,
+      debouncer: undefined,
+      sendText: (to, body) => sendText({ to, text: body, accountId: account.accountId, replyToId, account }),
+    });
+    try {
+      await deliverReply({ text }, info, scope.ctx);
+      const result = scope.resolve();
+      if (result?.visibleReplySent) {
+        deliveredTexts.add(text);
+        dlog?.info(`[commentary] source=${source} accepted chars=${text.length}`);
+      }
+      else dlog?.warn(`[commentary] source=${source} unconfirmed`);
+      return result;
+    } catch {
+      dlog?.warn(`[commentary] source=${source} failed`);
+      return scope.resolve();
+    }
+  };
+
+  // Embedded tools can emit only a progress event. CLI runners mark events
+  // paired with a durable block so that the routed payload owns delivery.
+  let progressTail = Promise.resolve();
+  const enqueueCommentary = (payload: DeliverPayload, info?: DeliverInfo) => {
+    const pending = progressTail.then(() => deliverCommentary(payload, info));
+    progressTail = pending.then(() => {}, () => {});
+    return pending;
+  };
+  const onItemEvent = async (item: {
+    kind?: string; phase?: string; progressText?: string;
+    suppressDurableProgress?: boolean; hideFromChannelProgress?: boolean; suppressChannelProgress?: boolean;
+  }) => {
+    if (item.kind !== 'preamble' || item.suppressDurableProgress || item.hideFromChannelProgress
+      || item.suppressChannelProgress || !isCompleteAgentPreamble(item)) return false;
+    const text = item.progressText?.trim();
+    if (!text || /^(NO_REPLY|HEARTBEAT_OK)$/i.test(text)) return false;
+    const result = await enqueueCommentary({ text, isCommentary: true }, { kind: 'preamble' });
+    return result?.visibleReplySent === true;
+  };
+
   const deliverHandler = async (payload: DeliverPayload, info?: DeliverInfo): Promise<DeliveryResult | undefined> => {
+    if (payload.isCommentary && !payload.isError && !payload.audioAsVoice && !resolveMediaUrls(payload).length) {
+      return enqueueCommentary(payload, info);
+    }
+    if (options.commentaryEnabled) await progressTail;
     const delivery = createSyncDeliveryScope(deliverCtx);
     try {
       await deliverPayloadOnce(payload, info, delivery);
@@ -293,6 +351,7 @@ export function createReplyDelivery(options: ReplyDeliveryOptions) {
   };
 
   const finish = async () => {
+    if (options.commentaryEnabled) await progressTail;
     // 取消时丢弃缓冲，只关闭会话；正常结束先发正文，再补 usage 尾部。
     if (streamingController) {
       if (combinedAbortSignal.aborted) {
@@ -329,5 +388,5 @@ export function createReplyDelivery(options: ReplyDeliveryOptions) {
     return { deliverErrorCount, outboundSendFail, deliveredVisible, streamingCancelled };
   };
 
-  return { deliver: deliverHandler, finish };
+  return { deliver: deliverHandler, finish, onItemEvent };
 }

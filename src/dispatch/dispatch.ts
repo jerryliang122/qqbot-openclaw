@@ -217,6 +217,8 @@ export function buildIngressBoundAdoptionLifecycle(params: {
 
 /** dispatchToOpenClaw 可选行为开关（c2c 防抖 admission 信号等） */
 export interface DispatchToOpenClawOptions {
+  /** Temporary rollback while native commentary is under evaluation. */
+  legacyProgress?: boolean;
   /**
    * turn 已入队框架网关（session lane 已决策：onAdopted / onDeferred /
    * onAbandoned 任一触发）时通知，恰好一次。
@@ -619,7 +621,10 @@ export async function dispatchToOpenClaw(
   // TTS 扩展点探测（runtime.tts / runtimeContexts），非核心 channel API
   const ttsRuntime = (runtime as any)?.tts ?? (runtime as any)?.channel?.runtimeContexts?.get?.('tts'); // @adapter-bypass: TTS extension point probe
 
-  const streamingEnabled = shouldUseStreaming(
+  const mode = resolveReplyMode(account.config);
+  const nativeProgress = !isGroup && mode === 'progress' && !opts?.legacyProgress;
+  const commentaryEnabled = nativeProgress && turnVisibleReplies !== 'message_tool';
+  const streamingEnabled = !nativeProgress && shouldUseStreaming(
     account,
     envelope.chatScope === 'group' ? 'group' : 'c2c',
   );
@@ -733,7 +738,7 @@ export async function dispatchToOpenClaw(
   const replies = createReplyDelivery({
     account, qualifiedTarget, replyToId: envelope.messageId, isGroup, peerId,
     agentId: route.agentId, sessionKey: route.sessionKey, cfg, ttsRuntime,
-    streamingController, combinedAbortSignal, progressPublisher,
+    streamingController, combinedAbortSignal, progressPublisher, commentaryEnabled,
     dlog, mediaLog: log?.child('deliver'),
   });
 
@@ -824,7 +829,15 @@ export async function dispatchToOpenClaw(
       ...(turnVisibleReplies === 'message_tool'
         ? { sourceReplyDeliveryMode: 'message_tool_only' as const }
         : {}),
-      ...streamingReplyOptions(streamingController, combinedAbortSignal),
+      ...(!isGroup && (nativeProgress || mode === 'final')
+        ? { disableBlockStreaming: true, commentaryPayloadsEnabled: commentaryEnabled }
+        : streamingReplyOptions(streamingController, combinedAbortSignal)),
+      ...(commentaryEnabled ? {
+        progressPreambleEnabled: true,
+        suppressDefaultToolProgressMessages: true,
+        preserveProgressCallbackStartOrder: true,
+        onItemEvent: replies.onItemEvent,
+      } : {}),
       ...(progressPublisher
         ? {
             // progress_card 卡片快照：每次步骤更新发一条独立消息
