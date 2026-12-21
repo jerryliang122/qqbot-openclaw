@@ -366,6 +366,23 @@ await test('inspectCommandAuthorizationBasis：形态判定', () => {
   assert.equal(inspectCommandAuthorizationBasis({ commands: { allowFrom: ['x'] } }).invalid, true);
 });
 
+await test('准入缺失或拒绝时，命令名单和 Owner 均不得授权或取消', async () => {
+  for (const scope of [DIRECT_SCOPE, GROUP_SCOPE]) {
+    for (const commands of [{ allowFrom: { qqbot: [USER_OPENID] } }, { ownerAllowFrom: [USER_OPENID] }]) {
+      const facts = await resolveCommandAuthorizationAsync({
+        ctx: { ...GROUP_CTX, ChatType: scope.chatType },
+        cfg: { commands },
+        decision: evaluateCommandIntake({ text: '/stop', source: 'current-text', scope }),
+        channelAdmission: readChannelAdmission({ state: {} } as any),
+        cancellationCapability: { supported: true },
+      });
+      assert.equal(facts.commandAuthorization.frameworkAuthorized, false);
+      assert.equal(facts.abortIntent.cancellable, false);
+      assert.equal(facts.failClosed, true);
+    }
+  }
+});
+
 await test('私聊：沿用原有授权策略（已准入的发送者仍可执行命令）', async () => {
   const decision = evaluateCommandIntake({ text: '/new', source: 'current-text', scope: DIRECT_SCOPE });
   const facts = await resolveCommandAuthorizationAsync({

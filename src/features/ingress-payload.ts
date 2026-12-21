@@ -103,11 +103,10 @@ export interface QQBotIngressPayload {
    */
   bypass?: boolean;
   /**
-   * 渠道准入快照（issue #263 任务 C）：access-control 中间件写入
+   * 渠道准入快照（issue #263）：access-control 中间件写入
    * `ctx.state.channelAdmission` 的结论在**入队时**冻结——durable 行在
    * claim 后重建的 ctx 里没有中间件链，授权（经授权中断的取消）需要这份
-   * 事实。旧行缺失 ⇒ 按 `admission-unknown` 读（fail-closed；群聊授权本就
-   * 不以准入为依据，取消结论不受影响）。
+   * 事实。旧行缺失 ⇒ 按 `admission-unknown` 读（不授予命令权限）。
    */
   channelAdmission?: { admitted: boolean; reason?: string };
   /**
@@ -295,6 +294,7 @@ export function rebuildIngressMember(params: {
   if (payload.mentionPatterns) state.mentionPatterns = payload.mentionPatterns;
   if (payload.quote) state.quote = payload.quote;
   if (payload.history) state.history = payload.history;
+  if (payload.channelAdmission) state.channelAdmission = { ...payload.channelAdmission };
   if (payload.roomEventPolicy) state.roomEventPolicy = payload.roomEventPolicy;
   const assembled = params.assembledBody ?? payload.assembledBody;
   if (assembled) state.assembledBody = assembled;
