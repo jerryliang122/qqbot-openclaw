@@ -28,6 +28,7 @@ import type { PluginRuntime } from 'openclaw/plugin-sdk';
 import type { ChannelIngressQueue, ChannelIngressQueueRecord } from 'openclaw/plugin-sdk/channel-outbound';
 import {
   batchFingerprint,
+  trackIngressHandoff,
   dispatchClaimedGroupEvent,
   resetIngressEffectGuardsForTest,
   type BatchMember,
@@ -660,7 +661,17 @@ await test('真实 SDK drain 取消队首后释放同群车道并继续领取 /s
     ownerId: 'test-263',
     dispatchClaimedEvent: async (claim, lifecycle) => {
       seen.push(claim.id);
-      if (claim.id === 'next') return { kind: 'completed' };
+      if (claim.id === 'next') {
+        // 实机 /stop 直接回复，不触发任何 turn adoption 回调。
+        await q.queue.enqueue('after', makePayload({ content: 'QQC' }), { laneKey, receivedAt: 1002 });
+        return trackIngressHandoff(lifecycle).result();
+      }
+      if (claim.id === 'after') {
+        const handoff = trackIngressHandoff(lifecycle);
+        await handoff.lifecycle.onAdopted();
+        assert.equal(handoff.result().kind, 'deferred');
+        return handoff.result();
+      }
       await q.queue.enqueue('next', stop, { laneKey, receivedAt: 1001 });
       await runGroupAbortCancellation({ payload: stop, runtime, accountId: ACCOUNT, queue: q.queue });
       return dispatchClaimedGroupEvent(claim, lifecycle, handle);
@@ -668,11 +679,11 @@ await test('真实 SDK drain 取消队首后释放同群车道并继续领取 /s
   });
   try {
     await q.queue.enqueue('first', head, { laneKey, receivedAt: 1000 });
-    for (let i = 0; i < 2; i++) {
+    for (let i = 0; i < 3; i++) {
       await drain.drainOnce({ recoverStaleClaims: false });
       await drain.waitForIdle();
     }
-    assert.deepEqual(seen, ['first', 'next']);
+    assert.deepEqual(seen, ['first', 'next', 'after']);
     assert.equal(drain.activeLaneKeys().size, 0);
     assert.equal(q.rows.get('first')?.status, 'completed');
     assert.equal(q.rows.get('next')?.status, 'completed');

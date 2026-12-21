@@ -277,6 +277,21 @@ async function settleExtraClaims(
   }
 }
 
+/** SDK 的快速命令可直接回复，不进入回复车道。仅在没有交接时由 drain 收尾。 */
+export function trackIngressHandoff(source: QQBotIngressLifecycle) {
+  let handedOff = false;
+  const lifecycle: QQBotIngressLifecycle = {
+    ...source,
+    onAdopted() { handedOff = true; return source.onAdopted(); },
+    onDeferred() { handedOff = true; return source.onDeferred(); },
+    onAbandoned() { handedOff = true; return source.onAbandoned(); },
+  };
+  return {
+    lifecycle,
+    result: () => handedOff ? { kind: 'deferred' as const } : { kind: 'completed' as const },
+  };
+}
+
 /** 派发一批（重建 ctx → dispatch）。异常向上抛，由 drain 走失败处置。 */
 async function dispatchBatch(params: {
   kept: BatchMember[];
@@ -563,6 +578,7 @@ export async function dispatchClaimedGroupEvent(
   const guard = getEffectGuard(handle.accountId);
 
   try {
+    const handoff = trackIngressHandoff(lifecycle);
     const outcome = await guard.runOnce({
       eventId: fingerprint,
       effect: 'group-batch-dispatch',
@@ -577,7 +593,7 @@ export async function dispatchClaimedGroupEvent(
               handle,
               account,
               log,
-              lifecycle,
+              lifecycle: handoff.lifecycle,
             }),
           log ?? SILENT_INGRESS_LOG,
         );
@@ -600,8 +616,7 @@ export async function dispatchClaimedGroupEvent(
       );
       return { kind: 'completed' };
     }
-    // turn 的所有权交给回复车道：drain 在 turn 被采纳时结算队首行
-    return { kind: 'deferred' };
+    return handoff.result();
   } catch (err) {
     // 派发失败 ⇒ 释放额外行（它们会被重投），队首行由 drain 走失败处置
     await settleExtraClaims(extraClaims, handle, 'release');
