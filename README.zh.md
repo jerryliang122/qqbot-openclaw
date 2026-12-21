@@ -768,6 +768,28 @@ channels.qqbot.groups.<id>.mode / unmentionedInbound    （群级，最高）
 
 > 账户级默认值每次派发都从配置读取——直接改 `openclaw.json` 里的 `defaultRequireMention` 即可生效，无需重启网关。
 
+### 群里谁能执行命令
+
+群准入与命令授权是**两件事**。`groupAllowFrom` 只决定「这个群能不能接入 bot」——准入后的群成员**都**能通过这一关；
+命令授权按**发送者**逐个判定，群聊里没有明确的发送者级名单时，bot 拒绝执行命令：
+
+| 配置 | 群里谁能执行 `/…` 命令 |
+| --- | --- |
+| 既无 `commands.allowFrom.qqbot` 也无 `commands.ownerAllowFrom` | **任何人都不行**（fail-closed） |
+| `commands.allowFrom.qqbot: []`（显式空名单） | **任何人都不行** |
+| `commands.allowFrom.qqbot: ["SENDER_OPENID"]` | 只有名单里的发送者 |
+| `commands.allowFrom.qqbot: ["*"]` | 群内所有发送者 |
+| `commands.ownerAllowFrom: ["SENDER_OPENID"]`（且无 `allowFrom.qqbot`） | 只有名单里的 owner |
+
+私聊行为不变：已准入的私聊发送者仍可执行命令，与升级前一致。
+
+> **迁移说明（群聊行为变更）**。旧版本里，准入群里**任何成员**都能执行命令；升级后，群聊命令默认被拒，
+> 直到你配置上面任一份名单——例如在 `commands.allowFrom.qqbot` 里写明允许执行 `/new`、`/reset`、`/stop`
+> 等命令的成员 OpenID（可用群消息发言人标签 `[角色] 昵称（openid）：` 里的 openid）。
+> 裁决遵循框架自身的优先级：全局 `commands.allowFrom` 高于 `commands.ownerAllowFrom`，显式空名单即拒绝，
+> 配置形态非法（例如 `commands.allowFrom` 写成数组而非对象）同样拒绝。
+> `commands.text = false` **不会**禁用文本命令：OpenClaw 在没有原生命令的渠道上照常解析 `/…`。
+
 ---
 
 #### STT（语音转文字）— 自动转录用户发来的语音消息

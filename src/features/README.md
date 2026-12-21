@@ -15,6 +15,6 @@
 
 ### 命令入站契约（`command-intake.ts`）
 
-- **同步判定必须在入队前完成**（无 await）：结论冻结进载荷。命令识别只看**清洗后**的正文；平台原文、引用、历史、转写、附件名、交互答案里的 `/xxx` 与 `stop` 一律不算。
+- **同步判定必须在入队前完成**(无 await)：结论冻结进载荷。命令识别只看**清洗后**的正文；平台原文、引用、历史、转写、附件名、交互答案里的 `/xxx` 与 `stop` 不算。
 - **斜杠前缀只决定「是不是命令」，不决定「能不能执行」**：授权走 SDK `resolveCommandAuthorizationAsync`（同步版已废弃），异常或结果不确定一律 fail-closed。
-- **群聊取消的平台限制不在本模块**：`trust.cancellable` 只表达「来源可信 ∧ 已授权」，能否真取消由 C 判定。
+- **「可取消」只在授权后成立**：`trust.cancelEligible` 只表示「待授权」；`facts.abortIntent.cancellable` / `facts.cancellation` 才是授权后的事实。

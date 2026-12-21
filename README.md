@@ -629,6 +629,33 @@ Control which groups are allowed via `groupPolicy`:
 
 > Account-level defaults are read from config on every dispatch — editing `defaultRequireMention` in `openclaw.json` takes effect without restarting the gateway.
 
+### Who May Run Commands in a Group
+
+Group admission and command authority are **separate facts**. `groupAllowFrom` only decides whether a
+group may talk to the bot at all — every member of an admitted group passes that check. Command
+authority is resolved per **sender**, and in groups the bot refuses to run a command unless an
+explicit sender-level list exists:
+
+| Configuration | Who may run `/…` commands in a group |
+| --- | --- |
+| No `commands.allowFrom.qqbot` and no `commands.ownerAllowFrom` | **Nobody** (fail-closed) |
+| `commands.allowFrom.qqbot: []` (explicitly empty) | **Nobody** |
+| `commands.allowFrom.qqbot: ["SENDER_OPENID"]` | The listed senders only |
+| `commands.allowFrom.qqbot: ["*"]` | Every sender in the group |
+| `commands.ownerAllowFrom: ["SENDER_OPENID"]` (no `allowFrom.qqbot`) | The listed owners only |
+
+Private chats are unchanged: an admitted direct-chat sender may still run commands, exactly as before.
+
+> **Migration (breaking change for groups).** Earlier versions let *any* member of an admitted group run
+> commands. After upgrading, group commands are denied until you configure one of the lists above —
+> for example `commands.allowFrom.qqbot` with the OpenIDs of the members who should be able to run
+> `/new`, `/reset`, `/stop`, … Use the OpenID shown in the group speaker label
+> (`[role] nickname（openid）:`). The framework's own priority applies: a global `commands.allowFrom`
+> list wins over `commands.ownerAllowFrom`, an explicitly empty list denies, and a malformed
+> configuration (for example `commands.allowFrom` written as an array instead of an object) denies as
+> well. `commands.text = false` does **not** disable text commands here: OpenClaw parses `/…` on
+> surfaces without native commands regardless of that setting.
+
 ---
 
 ### Group vs C2C Differential Handling
