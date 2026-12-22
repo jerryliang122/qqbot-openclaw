@@ -252,6 +252,14 @@ openclaw gateway restart
 
 ## ⚙️ 进阶配置
 
+### 私聊中使用独立会话
+
+将 `channels.qqbot.sessionSwitching.enabled` 设为 `true`，重启该账号的网关。命名账号在 `channels.qqbot.accounts.<id>.sessionSwitching.enabled` 单独开启。默认关闭，群聊不受影响。
+
+开启后，获授权的私聊 `/new`（包括 `/new <model>`）会先切换到独立会话，再由 OpenClaw 处理原命令。后续消息沿用新会话，`/reset` 和 `/compact` 保持当前会话。切换不会取消旧会话的在途任务，建议先用 `/stop` 停止任务并等它结束。
+
+关闭后恢复基础路由，重新开启会读取保留的绑定。切换不会拆分已有记录或立即释放磁盘空间。历史会话的归档和冷存储由 OpenClaw 的维护策略决定。
+
 ### 多账户配置（Multi-Bot）
 
 支持在同一个 OpenClaw 实例下同时运行多个 QQ 机器人。

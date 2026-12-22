@@ -260,6 +260,14 @@ Open QQ, find your bot, and send a message!
 
 ## ⚙️ Advanced Configuration
 
+### Separate sessions for private chats
+
+Set `channels.qqbot.sessionSwitching.enabled` to `true` and restart the account gateway. For a named account set `channels.qqbot.accounts.<id>.sessionSwitching.enabled` separately. The feature defaults to off and leaves groups unchanged.
+
+In a private chat, an authorized `/new` or `/new <model>` switches to a separate session before OpenClaw processes the original command. Later messages follow that session. Both `/reset` and `/compact` stay in it. Switching does not cancel work already running in the old session. Use `/stop` first and wait for it to finish.
+
+Disabling restores the base route. Re-enabling reads the saved binding. Switching does not split existing history or immediately reclaim disk space. OpenClaw maintenance policies determine archive and cold storage eligibility.
+
 ### Multi-Account Setup (Multi-Bot)
 
 Run multiple QQ bots under a single OpenClaw instance.
