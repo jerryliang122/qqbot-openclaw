@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { sharedState } from '../utils/shared-state.js';
 import type { ResolvedQQBotAccount } from '../types.js';
 
 type Route = { sessionKey: string; agentId: string; accountId?: string };
@@ -6,7 +7,7 @@ type Conversation = { channel: 'qqbot'; accountId: string; conversationId: strin
 type Config = { session?: { store?: string } };
 
 // Only serialize route changes and lookups. Never hold a lock across a model turn (/stop).
-const pending = new Map<string, Promise<void>>();
+const pending = sharedState('sessionSwitching.pending', () => new Map<string, Promise<void>>());
 async function ordered<T>(key: string, task: () => Promise<T>): Promise<T> {
   const result = (pending.get(key) ?? Promise.resolve()).then(task);
   const tail = result.then(() => {}, () => {});
