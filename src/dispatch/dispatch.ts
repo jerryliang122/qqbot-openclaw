@@ -1,4 +1,4 @@
-import { resolvePrivateRoute } from '../features/session-switching.js';
+import { dispatchAfterReset, resolvePrivateRoute } from '../features/session-switching.js';
 import { resolveReplyMode } from '../reply-mode.js';
 /**
  * 消息转发 — 入站消息 → OpenClaw AI
@@ -464,6 +464,24 @@ function buildFallbackRoute(
  * 将经过中间件处理的入站消息转发给 OpenClaw AI
  */
 export async function dispatchToOpenClaw(
+  ctx: MiddlewareContext,
+  msg: QQBotInboundMessage,
+  account: ResolvedQQBotAccount,
+  runtime: PluginRuntime,
+  log?: PluginLogger,
+  opts?: DispatchToOpenClawOptions,
+): Promise<void> {
+  const run = () => dispatchPrepared(ctx, msg, account, runtime, log, opts);
+  if (!account.config.sessionSwitching?.enabled || msg.kind !== 'c2c') return run();
+  const assembled = (ctx.state as Record<string, unknown>).assembledBody as AssembledBody | undefined;
+  const decision = assembled?.commandDecision ?? evaluateInboundCommandIntake({
+    ctx, msg, source: 'current-text', scope: buildCommandScope(ctx, msg, account),
+  });
+  if (decision.abortIntent.requested) return run();
+  return dispatchAfterReset(account, msg.senderId, decision.commandBody, run);
+}
+
+async function dispatchPrepared(
   ctx: MiddlewareContext,
   msg: QQBotInboundMessage,
   account: ResolvedQQBotAccount,

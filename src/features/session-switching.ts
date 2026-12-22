@@ -6,7 +6,7 @@ type Route = { sessionKey: string; agentId: string; accountId?: string };
 type Conversation = { channel: 'qqbot'; accountId: string; conversationId: string };
 type Config = { session?: { store?: string } };
 
-// Only serialize route changes and lookups. Never hold a lock across a model turn (/stop).
+// 路由锁和重置命令分开排队。普通模型 turn 不持有锁，/stop 可以中断。
 const pending = sharedState('sessionSwitching.pending', () => new Map<string, Promise<void>>());
 async function ordered<T>(key: string, task: () => Promise<T>): Promise<T> {
   const result = (pending.get(key) ?? Promise.resolve()).then(task);
@@ -17,6 +17,16 @@ async function ordered<T>(key: string, task: () => Promise<T>): Promise<T> {
   } finally {
     if (pending.get(key) === tail) pending.delete(key);
   }
+}
+
+// Core 完成 /new 或 /reset 之前，同一私聊的新消息可能中止正在提交的 reset。
+export function dispatchAfterReset(
+  account: ResolvedQQBotAccount, peer: string, command: string | undefined, run: () => Promise<void>,
+): Promise<void> {
+  const key = 'reset:' + digest([account.accountId, account.appId, peer]);
+  if (command && /^\/(?:new|reset)(?:\s|$)/i.test(command)) return ordered(key, run);
+  const barrier = pending.get(key);
+  return barrier ? barrier.then(run) : run();
 }
 
 export async function startSessionBindings(accountId: string) {

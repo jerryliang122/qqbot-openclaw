@@ -79,6 +79,20 @@ async function exercise() {
     }
     const final = (await send('/new')).route.sessionKey;
     assert.notEqual(final, key);
+    const { dispatchAfterReset } = await import('../src/features/session-switching.js');
+    const order: string[] = [];
+    const gate = Promise.withResolvers<void>();
+    const switching = dispatchAfterReset(account, 'alice', '/new default', async () => {
+      await gate.promise;
+      order.push('new');
+    });
+    const reset = dispatchAfterReset(account, 'alice', '/reset', async () => { order.push('reset'); });
+    const following = dispatchAfterReset(account, 'alice', undefined, async () => { order.push('next'); });
+    await dispatchAfterReset(account, 'bob', undefined, async () => { order.push('bob'); });
+    assert.deepEqual(order, ['bob']);
+    gate.resolve();
+    await Promise.all([switching, reset, following]);
+    assert.deepEqual(order, ['bob', 'new', 'reset', 'next']);
     console.log(final);
   } finally {
     manager.stop();
