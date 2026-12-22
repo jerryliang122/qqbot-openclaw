@@ -64,6 +64,31 @@ const BASE_CTX = {
   replyToId: 'MSG_IN',
 };
 
+await test('sendMedia 文件成功后正文失败，保留文件回执并阻止整条重试', async () => {
+  const calls: string[] = [];
+  const outbound = createQQBotChannelOutbound({
+    sendMedia: async ({ source, text }) => {
+      assert.equal(text, undefined);
+      calls.push(source);
+      return { messageId: 'file-id' };
+    },
+    sendText: async ({ text }) => {
+      calls.push(text);
+      return { error: 'caption failed', failure: 'not_dispatched' as const };
+    },
+  });
+  await assert.rejects(
+    () => outbound.sendMedia({ ...BASE_CTX, text: '报告', mediaUrl: '/tmp/report.md' }),
+    (error: unknown) => {
+      assert.ok(isChannelPartialDeliveryError(error));
+      assert.equal(wouldCoreRetry(error), false);
+      assert.deepEqual(platformIds(error), ['file-id']);
+      return true;
+    },
+  );
+  assert.deepEqual(calls, ['/tmp/report.md', '报告']);
+});
+
 await test('发现2：媒体已送达 + 正文 not_dispatched ⇒ 部分投递错误，保留媒体 id，不重试', async () => {
   const bizErr = new ApiError('invalid markdown', 400, '/v2/users/u/messages', 40034011);
   const mediaSends: string[] = [];

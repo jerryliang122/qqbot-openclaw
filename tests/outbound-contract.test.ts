@@ -134,8 +134,13 @@ async function main() {
       sendMedia: async (params) => {
         assert.strictEqual(params.to, 'qqbot:c2c:user2');
         assert.strictEqual(params.source, 'https://example.com/a.png');
-        assert.strictEqual(params.text, 'caption');
+        assert.strictEqual(params.text, undefined);
         return { messageId: 'media-1' };
+      },
+      sendText: async (params) => {
+        assert.strictEqual(params.text, 'caption');
+        assert.strictEqual(params.to, 'qqbot:c2c:user2');
+        return { messageId: 'text-1' };
       },
     });
     const result = await outbound.sendMedia({
@@ -146,6 +151,7 @@ async function main() {
     });
     assert.strictEqual(result.channel, 'qqbot');
     assert.strictEqual(result.messageId, 'media-1');
+    assert.deepEqual(result.messageIds, ['media-1', 'text-1']);
   });
 
   await test('sendMedia 底层失败时抛错', async () => {

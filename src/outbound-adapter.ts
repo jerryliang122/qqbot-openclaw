@@ -482,7 +482,6 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
       const result = await quotaAdapter.sendMediaWithQuota({
         to: ctx.to,
         source: ctx.mediaUrl ?? '',
-        text: ctx.text,
         accountId: resolvedAccountId,
         replyToId: resolveExplicitReplyToId(ctx.replyToId),
         account,
@@ -491,7 +490,18 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
         messageReference: resolveMessageReference(ctx),
       });
       if (result.error) throwSendFailure(result);
-      return buildChannelDeliveryResult('media', [result]);
+      // OpenClaw 把正文作为首个媒体的 caption 传入。QQ 文件卡片可能只显示附件。
+      if (!ctx.text?.trim()) return buildChannelDeliveryResult('media', [result]);
+      let caption: ChannelOutboundDeliveryResult;
+      try {
+        caption = await sendPlainText(ctx);
+      } catch (cause) {
+        // 文件已被平台接受，不能让框架重试整条消息。
+        const accepted = createChannelDeliveryAccumulator({ kind: 'media' });
+        accepted.add({ channel: 'qqbot', messageId: result.messageId ?? '' });
+        throw accepted.partialError(cause);
+      }
+      return buildChannelDeliveryResult('media', [result, caption]);
     },
 
     /**

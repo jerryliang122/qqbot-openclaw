@@ -148,7 +148,7 @@ await test('显式锚点 + 群目标 ⇒ 出站带 message_reference.message_id 
 await test('显式锚点 + 群目标 ⇒ sendMedia 同样带引用（媒体与文本同口径）', async () => {
   clearQuotaCache();
   registerLiveAnchor('ANCHOR-2');
-  const { outbound, mediaCalls } = makeAdapter();
+  const { outbound, mediaCalls, textCalls } = makeAdapter();
 
   await (outbound as any).sendMedia({
     ...GROUP_CTX,
@@ -161,6 +161,7 @@ await test('显式锚点 + 群目标 ⇒ sendMedia 同样带引用（媒体与�
   assert.equal(mediaCalls.length, 1);
   assert.deepEqual(mediaCalls[0]!.messageReference, { message_id: 'ANCHOR-2' });
   assert.equal(mediaCalls[0]!.replyToId, 'ANCHOR-2');
+  assert.deepEqual(textCalls[0]!.messageReference, { message_id: 'ANCHOR-2' });
 });
 
 await test('显式锚点 + 群目标 ⇒ sendPayload 的媒体与正文都带同一个引用', async () => {
@@ -278,7 +279,7 @@ await test('群合批后接前一人的话，末条隐式锚点只用于被动�
   await outbound.sendText(ctx);
   await outbound.sendMedia({ ...ctx, mediaUrl });
   await outbound.sendPayload({ ...ctx, payload: { text: ctx.text, mediaUrls: [mediaUrl] } });
-  assert.equal(textCalls.length, 2);
+  assert.equal(textCalls.length, 3);
   assert.equal(mediaCalls.length, 2);
   for (const call of [...textCalls, ...mediaCalls]) {
     assert.equal(call.replyToId, 'WANG-LAST');
@@ -286,7 +287,7 @@ await test('群合批后接前一人的话，末条隐式锚点只用于被动�
   }
 
   await outbound.sendText({ ...ctx, replyToId: 'LI-HOTPOT', replyToIdSource: 'explicit' });
-  assert.deepEqual(textCalls[2]!.messageReference, { message_id: 'LI-HOTPOT' });
+  assert.deepEqual(textCalls[3]!.messageReference, { message_id: 'LI-HOTPOT' });
 });
 
 await test('无锚点来源（框架直发 / cron announce）⇒ 不带引用', async () => {
