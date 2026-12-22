@@ -1,3 +1,4 @@
+import { dispatchAfterReset, resolvePrivateRoute } from '../features/session-switching.js';
 import { resolveReplyMode } from '../reply-mode.js';
 /**
  * 消息转发 — 入站消息 → OpenClaw AI
@@ -470,6 +471,24 @@ export async function dispatchToOpenClaw(
   log?: PluginLogger,
   opts?: DispatchToOpenClawOptions,
 ): Promise<void> {
+  const run = () => dispatchPrepared(ctx, msg, account, runtime, log, opts);
+  if (!account.config.sessionSwitching?.enabled || msg.kind !== 'c2c') return run();
+  const assembled = (ctx.state as Record<string, unknown>).assembledBody as AssembledBody | undefined;
+  const decision = assembled?.commandDecision ?? evaluateInboundCommandIntake({
+    ctx, msg, source: 'current-text', scope: buildCommandScope(ctx, msg, account),
+  });
+  if (decision.abortIntent.requested) return run();
+  return dispatchAfterReset(account, msg.senderId, decision.commandBody, run);
+}
+
+async function dispatchPrepared(
+  ctx: MiddlewareContext,
+  msg: QQBotInboundMessage,
+  account: ResolvedQQBotAccount,
+  runtime: PluginRuntime,
+  log?: PluginLogger,
+  opts?: DispatchToOpenClawOptions,
+): Promise<void> {
   const dlog = log?.child('dispatch');
   const adapters = getAdapters(runtime, dlog);
   const envelope = buildEnvelope(ctx, msg, account);
@@ -556,7 +575,7 @@ export async function dispatchToOpenClaw(
     markSingleQuestionResolved(pendingSingleQuestion.questionId);
   }
 
-  const route = adapters.resolveAgentRoute?.({
+  const baseRoute = adapters.resolveAgentRoute?.({
     cfg,
     channel: 'qqbot',
     accountId: account.accountId,
@@ -565,6 +584,49 @@ export async function dispatchToOpenClaw(
       id: peerId,
     },
   }) ?? buildFallbackRoute(adapters, cfg, account.accountId, isGroup, peerId);
+
+  const routeAccountId = baseRoute.accountId ?? account.accountId;
+  const checkAuthorization = () => {
+    // ── 命令授权（统一契约；异步结算，异常 fail-closed）──
+    //
+    // 授权**不是**斜杠前缀给的：`commandAuthorized` 入参是**渠道准入**结论
+    // ——读自中间件写入的 `ctx.state.channelAdmission`（access-control：配对 /
+    // 群权限 / allowFrom），**可能未放行**（state 缺失 ⇒ admission-unknown ⇒
+    // 按未放行裁决）。到达 dispatch 只说明消息进入了派发链，**不等于**
+    // 准入已放行；真正的"能不能执行命令"由 SDK 的
+    // `resolveCommandAuthorizationAsync` 裁决（`commands.ownerAllowFrom` /
+    // `commands.allowFrom` 等）。
+    return resolveCommandAuthorizationAsync({
+      ctx: {
+        Provider: 'qqbot',
+        Surface: 'qqbot',
+        From: envelope.targetId,
+        To: envelope.targetId,
+        AccountId: routeAccountId,
+        SenderId: envelope.senderId,
+        ChatType: isGroup ? 'group' : 'direct',
+      },
+      cfg,
+      decision: commandDecision,
+      // 准入事实**来自中间件**（`ctx.state.channelAdmission`）——不得在这里
+      // 凭空构造 `admitted: true`：群准入是**群粒度**（群 openid 白名单），
+      // 与「群成员能否执行命令」无关（issue #263 任务 A 的 P0）。
+      channelAdmission: readChannelAdmission(ctx),
+    });
+  };
+  let authorization: ReturnType<typeof checkAuthorization> | undefined;
+  const authorize = () => authorization ??= checkAuthorization();
+  const switching = !isGroup && account.config.sessionSwitching?.enabled === true;
+  const route = switching ? await resolvePrivateRoute(account, cfg, baseRoute, peerId,
+    commandDecision.trust.trusted && commandDecision.candidate && /^\/new(?:\s|$)/i.test(commandDecision.commandBody ?? '')
+      ? {
+          messageId: envelope.messageId,
+          target: envelope.targetId,
+          authorized: async () => (await authorize()).commandAuthorization.frameworkAuthorized,
+        }
+      : undefined,
+  ) : baseRoute;
+  if (!route) return; // replayed /new
 
   const qualifiedTarget = envelope.targetId;
   const agentId = route.agentId ?? 'default';
@@ -679,7 +741,7 @@ export async function dispatchToOpenClaw(
   // （route.accountId / 顶层 accountId）必须同源——core 的 contextHandoffMatches
   // 逐字段比对，route 缺 accountId 时两侧会各自归一出不同值导致 evidence 被拒。
   // 正常路径 resolveAgentRoute / 兜底路由恒带 accountId，此为防御归一。
-  const routeAccountId = route.accountId ?? account.accountId;
+
 
   // 跨发言人合批：载体 ctx.state 携带去重 sender 清单（载体排最后，由
   // ingress-batcher.ts 写入）；单条/未合批回退为载体 sender 本身。参与者
@@ -837,32 +899,7 @@ export async function dispatchToOpenClaw(
     // ctxPayload 也在 try 内构建。
     const channelIngress = await evidencePromise;
 
-    // ── 命令授权（统一契约；异步结算，异常 fail-closed）──
-    //
-    // 授权**不是**斜杠前缀给的：`commandAuthorized` 入参是**渠道准入**结论
-    // ——读自中间件写入的 `ctx.state.channelAdmission`（access-control：配对 /
-    // 群权限 / allowFrom），**可能未放行**（state 缺失 ⇒ admission-unknown ⇒
-    // 按未放行裁决）。到达 dispatch 只说明消息进入了派发链，**不等于**
-    // 准入已放行；真正的"能不能执行命令"由 SDK 的
-    // `resolveCommandAuthorizationAsync` 裁决（`commands.ownerAllowFrom` /
-    // `commands.allowFrom` 等）。
-    const commandAuthorization = await resolveCommandAuthorizationAsync({
-      ctx: {
-        Provider: 'qqbot',
-        Surface: 'qqbot',
-        From: envelope.targetId,
-        To: envelope.targetId,
-        AccountId: routeAccountId,
-        SenderId: envelope.senderId,
-        ChatType: isGroup ? 'group' : 'direct',
-      },
-      cfg,
-      decision: commandDecision,
-      // 准入事实**来自中间件**（`ctx.state.channelAdmission`）——不得在这里
-      // 凭空构造 `admitted: true`：群准入是**群粒度**（群 openid 白名单），
-      // 与「群成员能否执行命令」无关（issue #263 任务 A 的 P0）。
-      channelAdmission: readChannelAdmission(ctx),
-    });
+    const commandAuthorization = await authorize();
 
     // 合批不继承载体的角色。Room 仅信任当前发言的 QQ 角色。
     const { memberRole: role, senderIsBot } = groupAuthor(msg);

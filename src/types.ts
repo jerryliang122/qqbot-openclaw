@@ -237,6 +237,7 @@ export interface QQBotAccountConfig {
    * 文件与伴随文字组成一个 turn。
    */
   inboundDebounce?: InboundDebounceConfig;
+  sessionSwitching?: { enabled?: boolean };
   replyMode?: import('./reply-mode.js').QQBotReplyMode;
   /** @deprecated Use replyMode. */
   streaming?: {

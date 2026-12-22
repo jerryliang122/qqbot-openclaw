@@ -1,3 +1,4 @@
+import { resolvePrivateRoute } from '../features/session-switching.js';
 import type { PluginRuntime } from 'openclaw/plugin-sdk';
 import { getAdapters } from '../adapter/resolve.js';
 import { resolveQQBotAccount } from '../config.js';
@@ -31,9 +32,10 @@ export async function submitChoiceTurn(input: ChoiceTurn) {
   const unavailable = () => reply('无法确认原会话，请直接发送选项文字。', anchor);
   if (!cfg || !adapters.inboundRun || !adapters.buildInboundContext || !sessionKey) return unavailable();
   const account = resolveQQBotAccount(cfg, accountId);
-  const route = adapters.resolveAgentRoute?.({
+  const base = adapters.resolveAgentRoute?.({
     cfg, channel: 'qqbot', accountId, peer: { kind: 'direct', id: peer },
   });
+  const route = base && await resolvePrivateRoute(account, cfg, base, peer);
   if (!account.enabled || account.appId !== input.appId || !route?.agentId ||
       route.sessionKey !== sessionKey || (route.accountId && route.accountId !== accountId)) return unavailable();
 

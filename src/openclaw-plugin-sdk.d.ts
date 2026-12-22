@@ -613,3 +613,21 @@ declare module "openclaw/plugin-sdk/text-grapheme" {
     allowPartial?: boolean,
   ): number;
 }
+
+// OpenClaw 2026.12.10 ships these V2 runtime subpaths without declarations.
+declare module 'openclaw/plugin-sdk/thread-bindings-runtime' {
+  export function createAccountScopedConversationBindingManagerV2(options: {
+    channel: string; accountId: string; stateKey: symbol; cfg: object;
+    toStoredTargetKind(kind: string): string;
+    toSessionBindingTargetKind(kind: string): string;
+  }): { stop(): void };
+}
+declare module 'openclaw/plugin-sdk/conversation-binding-runtime' {
+  type Conversation = { channel: string; accountId: string; conversationId: string };
+  export function resolveRuntimeConversationBindingRouteAsync<T>(params: { conversation: Conversation; route: T }):
+    Promise<{ bindingOwnerAvailable: boolean; bindingRecord: { targetSessionKey: string } | null; route: T }>;
+  export function getSessionBindingService(): {
+    getCapabilities(scope: Conversation): { adapterAvailable: boolean };
+    bind(input: { conversation: Conversation; targetKind: 'session'; placement: 'current'; targetSessionKey: string }): Promise<unknown>;
+  };
+}

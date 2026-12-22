@@ -8,9 +8,9 @@
 
 **Connect your AI assistant to QQ — private chat, group chat, and rich media, all in one plugin.**
 
-### 🚀 Current Version: `v9.4.2`
+### 🚀 Current Version: `v9.5.0`
 
-> [v9.4.2 upgrade notes](CHANGELOG.md#942---2026-12-22) · Send media captions as separate QQ messages so file cards do not hide the text.
+> [v9.5.0 upgrade notes](CHANGELOG.md#950---2026-12-22) · Opt in to separate private sessions with `/new`.
 
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![QQ Bot](https://img.shields.io/badge/QQ_Bot-API_v2-red)](https://bot.q.qq.com/wiki/)
@@ -197,7 +197,7 @@ AI can send videos directly. Supports local files and URLs.
 openclaw plugins install @jerryliang122/openclaw-qqbot
 
 # Or a specific version
-openclaw plugins install @jerryliang122/openclaw-qqbot@9.4.2
+openclaw plugins install @jerryliang122/openclaw-qqbot@9.5.0
 ```
 
 **Option B: Install from GitHub**
@@ -259,6 +259,14 @@ Open QQ, find your bot, and send a message!
 ---
 
 ## ⚙️ Advanced Configuration
+
+### Separate sessions for private chats
+
+Set `channels.qqbot.sessionSwitching.enabled` to `true` and restart the account gateway. For a named account set `channels.qqbot.accounts.<id>.sessionSwitching.enabled` separately. The feature defaults to off and leaves groups unchanged.
+
+In a private chat, an authorized `/new` or `/new <model>` switches to a separate session before OpenClaw processes the original command. Later messages follow that session. Both `/reset` and `/compact` stay in it. Switching does not cancel work already running in the old session. Use `/stop` first and wait for it to finish.
+
+Disabling restores the base route. Re-enabling reads the saved binding. Switching does not split existing history or immediately reclaim disk space. OpenClaw maintenance policies determine archive and cold storage eligibility.
 
 ### Multi-Account Setup (Multi-Bot)
 

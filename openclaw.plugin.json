@@ -383,6 +383,16 @@
             "default": true,
             "description": "网关就绪后同步单聊和群聊指令面板。关闭后保留已有面板。"
           },
+          "sessionSwitching": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "私聊 /new 切换到独立会话（默认关闭）",
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              }
+            }
+          },
           "inboundDebounce": {
             "type": "object",
             "additionalProperties": false,
@@ -859,6 +869,16 @@
                   "default": true,
                   "description": "网关就绪后同步单聊和群聊指令面板。关闭后保留已有面板。"
                 },
+                "sessionSwitching": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "description": "私聊 /new 切换到独立会话（默认关闭）",
+                  "properties": {
+                    "enabled": {
+                      "type": "boolean"
+                    }
+                  }
+                },
                 "inboundDebounce": {
                   "type": "object",
                   "additionalProperties": false,
@@ -1058,6 +1078,10 @@
         "commandPanel": {
           "label": "QQ 指令面板",
           "help": "默认开启。仅同步插件管理的单聊和群聊指令面板，不修改自定义菜单。"
+        },
+        "sessionSwitching": {
+          "label": "私聊独立会话",
+          "help": "开启后 /new 切换到独立会话，/reset 原地重置。"
         },
         "inboundDebounce": {
           "label": "私聊入站防抖",

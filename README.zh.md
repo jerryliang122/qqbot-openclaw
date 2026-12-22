@@ -13,9 +13,9 @@
 > 运行要求：OpenClaw `>= 2026.12.10`；npm 包名 [`@jerryliang122/openclaw-qqbot`](https://www.npmjs.com/package/@jerryliang122/openclaw-qqbot)。
 > 与旧版本的差异及升级指南见 [CHANGELOG](CHANGELOG.md)。上游仓库：[tencent-connect/openclaw-qqbot](https://github.com/tencent-connect/openclaw-qqbot)。
 
-### 🚀 当前版本： `v9.4.2`
+### 🚀 当前版本： `v9.5.0`
 
-> [v9.4.2 升级说明](CHANGELOG.md#942---2026-12-22) · 修复主动发送附件时 QQ 只显示文件、缺少正文的问题。
+> [v9.5.0 升级说明](CHANGELOG.md#950---2026-12-22) · 新增私聊独立会话，按需开启 `/new` 切换。
 
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![QQ Bot](https://img.shields.io/badge/QQ_Bot-API_v2-red)](https://bot.q.qq.com/wiki/)
@@ -193,7 +193,7 @@ AI 可直接发送视频，支持本地文件和公网 URL。
 openclaw plugins install @jerryliang122/openclaw-qqbot
 
 # 或安装指定版本
-openclaw plugins install @jerryliang122/openclaw-qqbot@9.4.2
+openclaw plugins install @jerryliang122/openclaw-qqbot@9.5.0
 ```
 
 **方式 B：从 GitHub 安装**
@@ -251,6 +251,14 @@ openclaw gateway restart
 ---
 
 ## ⚙️ 进阶配置
+
+### 私聊中使用独立会话
+
+将 `channels.qqbot.sessionSwitching.enabled` 设为 `true`，重启该账号的网关。命名账号在 `channels.qqbot.accounts.<id>.sessionSwitching.enabled` 单独开启。默认关闭，群聊不受影响。
+
+开启后，获授权的私聊 `/new`（包括 `/new <model>`）会先切换到独立会话，再由 OpenClaw 处理原命令。后续消息沿用新会话，`/reset` 和 `/compact` 保持当前会话。切换不会取消旧会话的在途任务，建议先用 `/stop` 停止任务并等它结束。
+
+关闭后恢复基础路由，重新开启会读取保留的绑定。切换不会拆分已有记录或立即释放磁盘空间。历史会话的归档和冷存储由 OpenClaw 的维护策略决定。
 
 ### 多账户配置（Multi-Bot）
 

@@ -1,3 +1,4 @@
+import { startSessionBindings } from '../features/session-switching.js';
 /**
  * Gateway 生命周期管理
  *
@@ -82,6 +83,8 @@ export async function startAccountWithCredentialRecovery(ctx: StartAccountContex
     mode: account.config.transport === 'webhook' ? 'webhook' : 'websocket',
     heartbeat: 'unknown',
   });
+  const bindings = account.config.sessionSwitching?.enabled
+    ? await startSessionBindings(account.accountId) : undefined;
   await gw.start(
     {
       onActivity: (field) => ctx.setStatus({ ...ctx.getStatus(), [field]: Date.now() }),
@@ -112,7 +115,7 @@ export async function startAccountWithCredentialRecovery(ctx: StartAccountContex
       },
     },
     abortSignal,
-  );
+  ).finally(() => bindings?.stop());
 }
 
 /**
