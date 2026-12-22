@@ -8,9 +8,9 @@
 
 **Connect your AI assistant to QQ — private chat, group chat, and rich media, all in one plugin.**
 
-### 🚀 Current Version: `v9.4.1`
+### 🚀 Current Version: `v9.4.2`
 
-> [v9.4.1 upgrade notes](CHANGELOG.md#941---2026-12-22) · Fix dispatch errors for merged private messages and restore automatic command panel sync in direct and group chats.
+> [v9.4.2 upgrade notes](CHANGELOG.md#942---2026-12-22) · Send media captions as separate QQ messages so file cards do not hide the text.
 
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![QQ Bot](https://img.shields.io/badge/QQ_Bot-API_v2-red)](https://bot.q.qq.com/wiki/)
@@ -197,7 +197,7 @@ AI can send videos directly. Supports local files and URLs.
 openclaw plugins install @jerryliang122/openclaw-qqbot
 
 # Or a specific version
-openclaw plugins install @jerryliang122/openclaw-qqbot@9.4.1
+openclaw plugins install @jerryliang122/openclaw-qqbot@9.4.2
 ```
 
 **Option B: Install from GitHub**
