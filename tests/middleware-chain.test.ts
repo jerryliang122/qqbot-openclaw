@@ -203,11 +203,9 @@ test('middleware-setup.ts 不含 slashCommand / secretCapture，也不 import �
     'middleware-setup.ts 不应再 import ../middleware/secret-capture.js');
 });
 
-test('lifecycle.ts 不含 syncCommandPanels / command-panel', () => {
-  assert.ok(!lifecycleSrc.includes('syncCommandPanels'),
-    'lifecycle.ts 不应重新引入 syncCommandPanels');
-  assert.ok(!lifecycleSrc.includes('command-panel'),
-    'lifecycle.ts 不应重新引入 command-panel');
+test('指令面板按账号开关，网关 ready 后异步同步', () => {
+  assert.match(lifecycleSrc, /account.config.commandPanel === false[\s\S]*createCommandPanelSync/);
+  assert.match(lifecycleSrc, /onReady:[\s\S]*void syncPanels\?\.\(\)/);
 });
 
 // ── 输出测试结果 ──────────────────────────────────────────

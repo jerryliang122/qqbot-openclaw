@@ -226,6 +226,8 @@ export interface QQBotAccountConfig {
    * "正在输入"指示器配置（仅 C2C 私聊生效）
    */
   typing?: TypingIndicatorConfig;
+  /** 网关就绪时同步 QQ 单聊和群聊指令面板，默认开启。 */
+  commandPanel?: boolean;
   /**
    * 私聊入站消息防抖合并（仅 C2C 生效；群聊合并由框架 followup 队列承担）
    *

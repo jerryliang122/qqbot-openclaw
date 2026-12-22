@@ -16,6 +16,7 @@ import {
 } from '../config.js';
 import { getQQBotRuntime } from '../runtime.js';
 import { getAdapters } from '../adapter/resolve.js';
+import { createCommandPanelSync } from '../features/command-panel.js';
 import { QQBotGateway } from './qqbot-gateway.js';
 import { migrateGroupModesOnStart } from './group-mode-migration.js';
 import { createPluginLogger } from '../utils/plugin-logger.js';
@@ -72,6 +73,9 @@ export async function startAccountWithCredentialRecovery(ctx: StartAccountContex
   // 创建 gateway 实例并注册
   const gw = new QQBotGateway(account, runtime, log);
   registerGateway(account.accountId, gw);
+  const syncPanels = account.config.commandPanel === false
+    ? undefined
+    : createCommandPanelSync(gw.bot.api, cfg, log, abortSignal);
 
   ctx.setStatus({
     ...ctx.getStatus(),
@@ -91,6 +95,7 @@ export async function startAccountWithCredentialRecovery(ctx: StartAccountContex
         });
 
         // ── Features 初始化（gateway ready 后触发）──
+        void syncPanels?.();
         initFeatures(account, ctx, log).catch((e) => {
           log?.error(`[qqbot:${account.accountId}] initFeatures error: ${e}`);
             });
