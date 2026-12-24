@@ -12,6 +12,14 @@
 
 ---
 
+## [9.5.1] - 2026-12-24
+
+### 修复
+
+- 修复升级到 OpenClaw 2026.12.19 后，QQ 消息可能因 `runtime is no longer active` 而无法处理的问题。每个账号优先使用启动任务提供的入站接口，沿用原有的会话路由，无需修改配置。[问题反馈 #12](https://github.com/jerryliang122/openclaw-qqbot/issues/12)
+
+---
+
 ## [9.5.0] - 2026-12-22
 
 - 新增可选的私聊独立会话开关 `sessionSwitching.enabled`。启用后，获授权的 `/new` 切换至独立会话，`/reset` 保持原地重置。默认关闭。

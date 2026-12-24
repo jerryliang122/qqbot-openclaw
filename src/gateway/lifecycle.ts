@@ -16,7 +16,7 @@ import {
   materializeQQBotAccountSecret,
 } from '../config.js';
 import { getQQBotRuntime } from '../runtime.js';
-import { getAdapters } from '../adapter/resolve.js';
+import { getAdapters, withAccountInbound } from '../adapter/resolve.js';
 import { createCommandPanelSync } from '../features/command-panel.js';
 import { QQBotGateway } from './qqbot-gateway.js';
 import { migrateGroupModesOnStart } from './group-mode-migration.js';
@@ -26,6 +26,7 @@ import { registerGateway, unregisterGateway, getGateway } from '../outbound/outb
 import { CHANNEL_APPROVAL_NATIVE_RUNTIME_CONTEXT_CAPABILITY } from '../features/approval-capability.js';
 
 export interface StartAccountContext {
+  channelRuntime?: Parameters<typeof withAccountInbound>[1];
   account: ResolvedQQBotAccount;
   abortSignal?: AbortSignal;
   cfg: any;
@@ -49,7 +50,7 @@ export async function startAccountWithCredentialRecovery(ctx: StartAccountContex
     prefix: `[${account.accountId}]`,
     ...(ctx.log?.info ? { output: ctx.log as PluginLogger } : {}),
   });
-  const runtime = getQQBotRuntime();
+  const runtime = withAccountInbound(getQQBotRuntime(), ctx.channelRuntime);
   const migration = migrateGroupModesOnStart(cfg, getAdapters(runtime).persistConfig, log);
   if (migration) await migration;
   if (abortSignal?.aborted) return;
