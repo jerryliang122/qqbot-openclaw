@@ -6,6 +6,7 @@
 
 import type { ResolvedQQBotAccount } from './types.js';
 import {
+  type StartAccountContext,
   startAccountWithCredentialRecovery,
   stopAccountGracefully,
   logoutAndClearCredentials,
@@ -17,6 +18,7 @@ import type { OpenClawConfig } from 'openclaw/plugin-sdk/config-contracts';
  */
 export const qqbotGatewayAdapter = {
   startAccount: async (ctx: {
+    channelRuntime?: StartAccountContext['channelRuntime'];
     account: ResolvedQQBotAccount;
     accountId: string;
     abortSignal: AbortSignal;

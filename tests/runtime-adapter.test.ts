@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import plugin, { getQQBotRuntime, qqbotPlugin } from '../index.js';
-import { getAdapters } from '../src/adapter/resolve.js';
+import { getAdapters, withAccountInbound } from '../src/adapter/resolve.js';
 import { getRequestContext, runWithRequestContext } from '../src/request-context.js';
 import { createPluginLogger } from '../src/utils/plugin-logger.js';
 
@@ -60,3 +60,41 @@ await Promise.all(['a', 'b'].map(accountId => {
 }));
 assert.equal(getRequestContext(), undefined);
 console.log('Runtime registration, optional methods, replacement, binding and tracing passed');
+
+// #12: 注册时的入站权限已回收，账户任务仍有效，路由必须继续使用插件实现。
+const stale = { async run() { throw new Error('runtime is no longer active'); } };
+const directKey = 'agent:eleos:qqbot:direct:c2c:user';
+register({ version: '2026.12.19', config, channel: {
+  inbound: stale,
+  routing: { buildAgentSessionKey: () => directKey },
+} });
+const base = getQQBotRuntime();
+assert.equal(withAccountInbound(base), base);
+assert.equal(withAccountInbound(base, {}), base);
+function startTask(id: string) {
+  const task = {
+    inbound: {
+      id,
+      async run() { return this.id; },
+      async dispatch() { return this.id; },
+      buildContext() { return this.id; },
+      ingress: { async resolve() { return id; } },
+    },
+    routing: { buildAgentSessionKey: () => 'agent:eleos:qqbot:session:hash' },
+  };
+  return withAccountInbound(base, task as unknown as typeof base.channel);
+}
+const first = startTask('default');
+const second = startTask('bot2');
+for (const runtime of [first, first, second, first]) {
+  const expected = runtime === first ? 'default' : 'bot2';
+  const bound = getAdapters(runtime);
+  assert.equal(await bound.inboundRun!({}), expected);
+  assert.equal(await bound.dispatchInbound!({}), expected);
+  assert.equal(bound.buildInboundContext!({}), expected);
+  assert.equal(await bound.resolveChannelMessageIngress!({}), expected);
+  assert.equal(bound.buildAgentSessionKey!({}), directKey);
+  assert.equal(bound.getConfig!(), config);
+}
+assert.equal(base.channel.inbound, stale);
+console.log('Account inbound isolation and QQ session routing passed');

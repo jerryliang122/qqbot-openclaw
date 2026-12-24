@@ -1,6 +1,18 @@
 import type { PluginRuntime } from 'openclaw/plugin-sdk';
 import { createPluginLogger, type PluginLogger } from '../utils/plugin-logger.js';
 
+// 账户任务持有有效的入站权限。只覆盖 inbound，保留插件路由生成的 QQ 会话键。
+// 每次启动创建独立视图，让按 runtime 引用缓存的适配器也随任务更新。
+export function withAccountInbound(
+  base: PluginRuntime,
+  task?: Partial<PluginRuntime['channel']>,
+): PluginRuntime {
+  const inbound = task?.inbound;
+  if (!inbound) return base;
+  const channel = Object.create(base.channel, { inbound: { value: inbound } });
+  return Object.create(base, { channel: { value: channel } });
+}
+
 // ── 类型 ──
 
 export interface RuntimeAdapters {
