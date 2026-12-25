@@ -516,7 +516,7 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
      * （payload.mediaUrls / mediaUrl / attachments，顶层 mediaUrl 回退），
      * 路由到本路径时**必须**由这里下发——此前只发文本 + 按钮，媒体被静默
      * 丢弃。口径与默认路径（deliver-pipeline）一致：
-     * - 媒体先行，正文（+按钮）随后（框架 sendTextMediaPayload 与
+     * - 媒体先行，正文随后，建议回复单独收尾（框架 sendTextMediaPayload 与
      *   deliver-pipeline 同序）；
      * - 逐项调 sendMediaWithQuota；audioAsVoice 时显式 mediaKind:'voice'
      *   （QQ 语音气泡；无扩展名的音频 URL 不再误判为文件）；
@@ -593,51 +593,64 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
 
       // ── 正文 + 按钮 ──
       if (keyboard || text) {
-        if (keyboard) {
-          // Only the originating SDK session can authorize a follow-up.
-          // The current destination may route to a different agent.
-          for (const row of keyboard.content.rows) {
-            for (const button of row.buttons) {
-              if (button.action?.data?.startsWith('cb:')) {
-                bindCallbackAnchor(button.action.data, resolvedAccountId, ctx.to, ctx.replyToId ?? undefined, ctx.sessionKey);
+        // QQ 会改变带键盘的正文排版。建议回复独立发送，原文只引用一次。
+        const hasChoices = keyboard?.content.rows.some(row =>
+          row.buttons.some(button => button.group_id === 'choice'));
+        const parts: Array<{ text: string; keyboard?: InlineKeyboard }> = [];
+        if (hasChoices) {
+          if (text.trim()) parts.push({ text });
+          parts.push({ text: '建议回复（也可直接输入选项）', keyboard });
+        } else {
+          parts.push({ text, keyboard });
+        }
+        let primaryId: string | undefined;
+        for (const part of parts) {
+          if (part.keyboard) {
+            // Only the originating SDK session can authorize a follow-up.
+            // The current destination may route to a different agent.
+            for (const row of part.keyboard.content.rows) {
+              for (const button of row.buttons) {
+                if (button.action?.data?.startsWith('cb:')) {
+                  bindCallbackAnchor(button.action.data, resolvedAccountId, ctx.to, ctx.replyToId ?? undefined, ctx.sessionKey);
+                }
               }
             }
           }
-        }
-        const result = await quotaAdapter.sendTextWithQuota({
-          to: ctx.to,
-          text,
-          accountId: resolvedAccountId,
-          replyToId: resolveExplicitReplyToId(ctx.replyToId),
-          account,
-          ...(keyboard ? { keyboard } : {}),
-          log: alog,
-          messageReference: resolveMessageReference(ctx),
-        });
-        if (result.error) {
-          // issue #194 审查回归（发现 2）：媒体/失败提示已送达后再失败，
-          // 必须抛「部分投递」错误并保留已送达 id——否则 retryable 的
-          // not_dispatched 会让 core 以为整条 payload 没发出去而重投，
-          // 已接受的媒体/提示被重复发送。没有已接受内容时仍按分类抛错。
-          const accepted = createChannelDeliveryAccumulator({
-            kind: firstMediaMessageId ? 'media' : 'text',
+          const result = await quotaAdapter.sendTextWithQuota({
+            to: ctx.to,
+            ...part,
+            accountId: resolvedAccountId,
+            replyToId: resolveExplicitReplyToId(ctx.replyToId),
+            account,
+            log: alog,
+            messageReference: part === parts[0] ? resolveMessageReference(ctx) : undefined,
           });
-          for (const sub of subResults) {
-            accepted.add({
-              channel: 'qqbot' as const,
-              ...(sub.messageId ? { messageId: sub.messageId } : {}),
+          if (result.error) {
+            // issue #194 审查回归（发现 2）：媒体/失败提示已送达后再失败，
+            // 必须抛「部分投递」错误并保留已送达 id——否则 retryable 的
+            // not_dispatched 会让 core 以为整条 payload 没发出去而重投，
+            // 已接受的媒体/提示被重复发送。没有已接受内容时仍按分类抛错。
+            const accepted = createChannelDeliveryAccumulator({
+              kind: firstMediaMessageId ? 'media' : 'text',
             });
+            for (const sub of subResults) {
+              accepted.add({
+                channel: 'qqbot' as const,
+                ...(sub.messageId ? { messageId: sub.messageId } : {}),
+              });
+            }
+            if (accepted.size > 0) {
+              throw accepted.partialError(result.cause ?? new Error(result.error));
+            }
+            throwSendFailure(result);
           }
-          if (accepted.size > 0) {
-            throw accepted.partialError(result.cause ?? new Error(result.error));
-          }
-          throwSendFailure(result);
+          primaryId ??= result.messageId;
+          subResults.push(result);
         }
-        subResults.push(result);
         // receipt kind：带 keyboard 归 card（卡片形态），纯文本正文归 text
         const delivery = buildChannelDeliveryResult(keyboard ? 'card' : 'text', subResults);
         // 主 id 口径（#204）：正文优先，无正文 id 时回退首个成功媒体
-        return { ...delivery, messageId: result.messageId ?? firstMediaMessageId ?? '' };
+        return { ...delivery, messageId: primaryId ?? firstMediaMessageId ?? '' };
       }
 
       // 纯媒体（无文本无按钮）：receipt kind media，主 id 取首个成功媒体

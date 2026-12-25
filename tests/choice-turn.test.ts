@@ -23,7 +23,11 @@ const gateway = { sendText: async (_to: unknown, text: string) => {
   return { id: 'sent' + sent.length };
 } };
 const log = { info() {}, debug() {}, error: console.error, warn: console.warn, child: () => log };
-const outbound = createQQBotChannelOutbound({ sendText: async () => ({ messageId: 'card' }) });
+const deliveries: Array<{ text: string; keyboard?: unknown }> = [];
+const outbound = createQQBotChannelOutbound({ sendText: async params => {
+  deliveries.push(params);
+  return { messageId: params.keyboard ? 'card' : 'body' };
+} });
 let routeKey = sessionKey;
 let turns = 0;
 let acks = 0;
@@ -62,7 +66,15 @@ async function card(origin: string | undefined = sessionKey) {
     { label: '查看详情', action: { type: 'callback', value: 'qqbot:choice' } },
   ] }] };
   const payload = (outbound.renderPresentation as Function)({ ctx, presentation, payload: { text: '请选择' } });
-  await (outbound.sendPayload as Function)({ ...ctx, payload });
+  deliveries.length = 0;
+  const result = await (outbound.sendPayload as Function)({ ...ctx, payload });
+  assert.equal(result.messageId, 'body');
+  assert.deepEqual(result.receipt.platformMessageIds, ['body', 'card']);
+  assert.equal(deliveries.length, 2);
+  assert.equal(deliveries[0].text, '请选择');
+  assert.equal(deliveries[0].keyboard, undefined);
+  assert.match(deliveries[1].text, /^建议回复/);
+  assert.equal(deliveries[1].keyboard, payload.channelData.qqbot.keyboard);
   const b = payload.channelData.qqbot.keyboard.content.rows[0].buttons[0];
   return (id: string) => handleInteraction({
     type: 11, version: 1, id, scene: 'c2c', user_openid: 'alice',
@@ -73,6 +85,16 @@ async function card(origin: string | undefined = sessionKey) {
 assert.ok(registerPluginInteractiveHandler('qqbot', registration).ok);
 registerGateway('default', gateway as never);
 try {
+  const failing = createQQBotChannelOutbound({ sendText: async ({ keyboard }) =>
+    keyboard ? { error: 'card rejected' } : { messageId: 'body' } });
+  const choice = { group_id: 'choice' };
+  const keyboard = { content: { rows: [{ buttons: [choice] }] } };
+  await assert.rejects((failing.sendPayload as Function)({
+    cfg, to: target, payload: { text: '正文', channelData: { qqbot: { keyboard } } },
+  }), (error: any) => {
+    assert.deepEqual(error.deliveryResult.receipt.platformMessageIds, ['body']);
+    return true;
+  });
   const tap = await card();
   await Promise.all([tap('one'), tap('one')]);
   assert.deepEqual(sent, ['详情如下']);

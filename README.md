@@ -1224,6 +1224,8 @@ With Markdown and DM inline buttons enabled, send this payload using `message(ac
 }
 ```
 
+QQ sends the message body first, then a separate “建议回复” (Suggested replies) card with the original option labels.
+
 Selecting Detailed sends `callback_data: Detailed` to the original DM session for an AI follow-up. OpenClaw queues the choice behind an active turn. Only the first valid choice by the recipient counts across all rows. Buttons expire after five minutes or on restart. If the session cannot be verified or a question is pending, follow the prompt to reply manually. Choices grant no command authority. Use `ask_user` to wait for answers and Approval to authorize actions.
 
 Before sending a card, text or media in the same DM, the plugin finishes the active typewriter message. Further text from that reply starts a new stream with only the remaining content. Cards and AI replies triggered by button clicks are non-streaming.
