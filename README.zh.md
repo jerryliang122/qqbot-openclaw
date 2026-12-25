@@ -13,9 +13,9 @@
 > 运行要求：OpenClaw `>= 2026.12.10`；npm 包名 [`@jerryliang122/openclaw-qqbot`](https://www.npmjs.com/package/@jerryliang122/openclaw-qqbot)。
 > 与旧版本的差异及升级指南见 [CHANGELOG](CHANGELOG.md)。上游仓库：[tencent-connect/openclaw-qqbot](https://github.com/tencent-connect/openclaw-qqbot)。
 
-### 🚀 当前版本： `v9.5.1`
+### 🚀 当前版本： `v9.5.2`
 
-> [v9.5.1 升级说明](CHANGELOG.md#951---2026-12-24) · 修复 OpenClaw 2026.12.19 上 QQ 入站消息处理失败的问题。
+> [v9.5.2 升级说明](CHANGELOG.md#952---2026-12-25) · 私聊建议回复单独发送，保留正文排版。
 
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![QQ Bot](https://img.shields.io/badge/QQ_Bot-API_v2-red)](https://bot.q.qq.com/wiki/)
@@ -193,7 +193,7 @@ AI 可直接发送视频，支持本地文件和公网 URL。
 openclaw plugins install @jerryliang122/openclaw-qqbot
 
 # 或安装指定版本
-openclaw plugins install @jerryliang122/openclaw-qqbot@9.5.1
+openclaw plugins install @jerryliang122/openclaw-qqbot@9.5.2
 ```
 
 **方式 B：从 GitHub 安装**

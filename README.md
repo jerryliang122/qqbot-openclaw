@@ -8,9 +8,9 @@
 
 **Connect your AI assistant to QQ — private chat, group chat, and rich media, all in one plugin.**
 
-### 🚀 Current Version: `v9.5.1`
+### 🚀 Current Version: `v9.5.2`
 
-> [v9.5.1 upgrade notes](CHANGELOG.md#951---2026-12-24) · Fixes incoming QQ messages failing on OpenClaw 2026.12.19.
+> [v9.5.2 upgrade notes](CHANGELOG.md#952---2026-12-25) · Sends suggested replies separately to preserve message formatting in QQ DMs.
 
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![QQ Bot](https://img.shields.io/badge/QQ_Bot-API_v2-red)](https://bot.q.qq.com/wiki/)
@@ -197,7 +197,7 @@ AI can send videos directly. Supports local files and URLs.
 openclaw plugins install @jerryliang122/openclaw-qqbot
 
 # Or a specific version
-openclaw plugins install @jerryliang122/openclaw-qqbot@9.5.1
+openclaw plugins install @jerryliang122/openclaw-qqbot@9.5.2
 ```
 
 **Option B: Install from GitHub**
