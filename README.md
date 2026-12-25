@@ -8,9 +8,9 @@
 
 **Connect your AI assistant to QQ — private chat, group chat, and rich media, all in one plugin.**
 
-### 🚀 Current Version: `v9.5.1`
+### 🚀 Current Version: `v9.5.2`
 
-> [v9.5.1 upgrade notes](CHANGELOG.md#951---2026-12-24) · Fixes incoming QQ messages failing on OpenClaw 2026.12.19.
+> [v9.5.2 upgrade notes](CHANGELOG.md#952---2026-12-25) · Sends suggested replies separately to preserve message formatting in QQ DMs.
 
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![QQ Bot](https://img.shields.io/badge/QQ_Bot-API_v2-red)](https://bot.q.qq.com/wiki/)
@@ -197,7 +197,7 @@ AI can send videos directly. Supports local files and URLs.
 openclaw plugins install @jerryliang122/openclaw-qqbot
 
 # Or a specific version
-openclaw plugins install @jerryliang122/openclaw-qqbot@9.5.1
+openclaw plugins install @jerryliang122/openclaw-qqbot@9.5.2
 ```
 
 **Option B: Install from GitHub**
@@ -1223,6 +1223,8 @@ With Markdown and DM inline buttons enabled, send this payload using `message(ac
   }
 }
 ```
+
+QQ sends the message body first, then a separate “建议回复” (Suggested replies) card with the original option labels.
 
 Selecting Detailed sends `callback_data: Detailed` to the original DM session for an AI follow-up. OpenClaw queues the choice behind an active turn. Only the first valid choice by the recipient counts across all rows. Buttons expire after five minutes or on restart. If the session cannot be verified or a question is pending, follow the prompt to reply manually. Choices grant no command authority. Use `ask_user` to wait for answers and Approval to authorize actions.
 
