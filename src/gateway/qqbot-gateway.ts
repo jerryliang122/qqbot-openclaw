@@ -113,6 +113,7 @@ export interface SendOptions {
    * （`body.keyboard`），平台拒收时由 `sendText` 降级为不带键盘重发。
    */
   keyboard?: InlineKeyboard;
+  suggestPrompt?: { text: string }[];
   /**
    * 引用回复（`body.message_reference`）——与 `msg_id` **正交**：
    * - `msg_id` 决定「这条算被动回复」（走被动窗口、不耗主动额度/频控）；
@@ -375,6 +376,8 @@ export class QQBotGateway {
     const { target: resolved, msgSeq, rollback } = this.resolveOutboundAnchor(target, opts);
     if (!resolved.msgId) recordProactiveSend(this.account.accountId);
     const keyboard = opts?.keyboard;
+    const suggestions = resolved.scope === 'c2c' && !keyboard && opts?.suggestPrompt?.length
+      ? { suggest_prompt: opts.suggestPrompt } : undefined;
     try {
       const send = () => withTimeout(
         resolved.msgId
@@ -389,9 +392,9 @@ export class QQBotGateway {
                 : { content: text }),
               ...(keyboard ? { keyboard } : {}),
               ...(opts?.messageReference ? { messageReference: opts.messageReference } : {}),
-              extra: { msg_seq: msgSeq },
+              extra: { msg_seq: msgSeq, ...suggestions },
             })
-          : keyboard
+          : keyboard || suggestions
             // 主动消息（无 msgId 锚点）带键盘：bot.sendText 不支持 keyboard，
             // 改走 bot.send 并显式带上 msg_type=2（markdown）或 msg_type=0
             ? this.bot.send({
@@ -399,7 +402,8 @@ export class QQBotGateway {
                 ...(this.account.markdownSupport
                   ? { msgType: 2, markdown: { content: text } }
                   : { msgType: 0, content: text }),
-                keyboard,
+                ...(keyboard ? { keyboard } : {}),
+                ...(suggestions ? { extra: suggestions } : {}),
               })
             : this.bot.sendText(resolved, text),
         this.textTimeout, 'sendText',

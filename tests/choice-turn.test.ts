@@ -23,7 +23,7 @@ const gateway = { sendText: async (_to: unknown, text: string) => {
   return { id: 'sent' + sent.length };
 } };
 const log = { info() {}, debug() {}, error: console.error, warn: console.warn, child: () => log };
-const deliveries: Array<{ text: string; keyboard?: unknown }> = [];
+const deliveries: Array<{ text: string; suggestPrompt?: unknown; keyboard?: unknown }> = [];
 const outbound = createQQBotChannelOutbound({ sendText: async params => {
   deliveries.push(params);
   return { messageId: params.keyboard ? 'card' : 'body' };
@@ -48,7 +48,7 @@ const runtime = {
         assert.equal(getRequestContext()?.target, target);
         assert.equal(turn.route.sessionKey, sessionKey);
         assert.equal(turn.replyOptions.queueModeOverride, 'followup');
-        assert.equal(turn.ctxPayload.BodyForAgent, 'callback_data: 查看详情');
+        assert.equal(turn.ctxPayload.BodyForAgent, 'callback_data: 查看详情以及具体的实施步骤和详细时间安排表');
         assert.equal(turn.ctxPayload.CommandAuthorized, false);
         assert.equal(event.textForCommands, '');
         assert.equal(turn.ctxPayload.SenderId, 'alice');
@@ -63,7 +63,7 @@ const runtime = {
 async function card(origin: string | undefined = sessionKey) {
   const ctx = { cfg, accountId: 'default', sessionKey: origin, to: target, replyToId: 'original' };
   const presentation = { blocks: [{ type: 'buttons', buttons: [
-    { label: '查看详情', action: { type: 'callback', value: 'qqbot:choice' } },
+    { label: '查看详情以及具体的实施步骤和详细时间安排表', action: { type: 'callback', value: 'qqbot:choice' } },
   ] }] };
   const payload = (outbound.renderPresentation as Function)({ ctx, presentation, payload: { text: '请选择' } });
   deliveries.length = 0;
@@ -85,6 +85,18 @@ async function card(origin: string | undefined = sessionKey) {
 assert.ok(registerPluginInteractiveHandler('qqbot', registration).ok);
 registerGateway('default', gateway as never);
 try {
+  for (const labels of [['简版'], ['简版', '详版', '字'.repeat(20)], ['一', '二', '三', '四']]) {
+    const ctx = { cfg, accountId: 'default', sessionKey, to: target };
+    const presentation = { blocks: [{ type: 'buttons', buttons: labels.map(label => ({
+      label, action: { type: 'callback', value: 'qqbot:choice' },
+    })) }] };
+    const payload = (outbound.renderPresentation as Function)({ ctx, presentation, payload: { text: '请选择' } });
+    deliveries.length = 0;
+    await (outbound.sendPayload as Function)({ ...ctx, payload });
+    assert.equal(deliveries.length, labels.length > 3 ? 2 : 1);
+    assert.equal(deliveries[0].keyboard, undefined);
+    assert.deepEqual(deliveries[0].suggestPrompt, labels.length > 3 ? undefined : labels.map(text => ({ text })));
+  }
   const failing = createQQBotChannelOutbound({ sendText: async ({ keyboard }) =>
     keyboard ? { error: 'card rejected' } : { messageId: 'body' } });
   const choice = { group_id: 'choice' };

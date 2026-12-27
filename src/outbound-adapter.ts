@@ -32,7 +32,7 @@ import type { MessagePresentation } from 'openclaw/plugin-sdk/interactive-runtim
 import { createChannelDeliveryAccumulator, createMessageReceiptFromOutboundResults } from 'openclaw/plugin-sdk/channel-outbound';
 import type { MessageReceipt, MessageReceiptPartKind } from 'openclaw/plugin-sdk/channel-outbound';
 import { resolveQQBotAccount, resolveQQBotInlineButtonsScope, DEFAULT_ACCOUNT_ID, isQQBotInlineButtonsEnabledForTarget } from './config.js';
-import { callbackIssuer, bindCallbackAnchor } from './features/interactive-callback.js';
+import { callbackIssuer, bindCallbackAnchor, nativeChoicePrompts } from './features/interactive-callback.js';
 import { parseTarget } from './outbound/target.js';
 import { resolveQQBotOutboundTarget } from './outbound/resolve-target.js';
 import { sanitizeQQBotText } from './outbound/sanitize.js';
@@ -65,6 +65,7 @@ export type SendTextFn = (params: {
   quotaReserved?: boolean;
   /** QQ 原生按钮（keyboard），见 `src/outbound/presentation-buttons.ts` */
   keyboard?: InlineKeyboard;
+  suggestPrompt?: { text: string }[];
   /**
    * 引用回复（`body.message_reference`）——与 `replyToId` 正交：前者只影响
    * 客户端是否渲染「引用回复」UI，后者决定这条算不算被动回复。
@@ -100,6 +101,7 @@ export interface QQBotOutboundAdapter {
     log?: PluginLogger;
     /** QQ 原生按钮（keyboard），见 `src/outbound/presentation-buttons.ts` */
     keyboard?: InlineKeyboard;
+    suggestPrompt?: { text: string }[];
     /**
      * 引用回复（与 `replyToId` 正交）。**只在锚点可用时下发**——锚点不可用
      * ⇒ 降级主动 ⇒ 不能引用一条不存在的消息。
@@ -158,7 +160,7 @@ export function createQQBotOutboundAdapter(params: QQBotOutboundAdapterParams): 
   } = params;
 
   return {
-    sendTextWithQuota: async ({ to, text, accountId, replyToId, account, log, keyboard, messageReference }) => {
+    sendTextWithQuota: async ({ to, text, accountId, replyToId, account, log, keyboard, suggestPrompt, messageReference }) => {
       const scope = inferQQBotScope(to);
       const resolvedAccountId = accountId || account.accountId;
 
@@ -183,6 +185,7 @@ export function createQQBotOutboundAdapter(params: QQBotOutboundAdapterParams): 
         account,
         quotaReserved: canReply,
         ...(keyboard ? { keyboard } : {}),
+        ...(suggestPrompt ? { suggestPrompt } : {}),
         // 引用只随**活着的锚点**下发：锚点不可用 ⇒ 降级主动 ⇒ 不带引用。
         ...(canReply && messageReference ? { messageReference } : {}),
       });
@@ -593,11 +596,16 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
 
       // ── 正文 + 按钮 ──
       if (keyboard || text) {
-        // QQ 会改变带键盘的正文排版。建议回复独立发送，原文只引用一次。
+        const suggestPrompt = keyboard && text.trim()
+          ? nativeChoicePrompts(keyboard, resolvedAccountId, ctx.to)
+          : undefined;
         const hasChoices = keyboard?.content.rows.some(row =>
           row.buttons.some(button => button.group_id === 'choice'));
-        const parts: Array<{ text: string; keyboard?: InlineKeyboard }> = [];
-        if (hasChoices) {
+        const parts: Array<{ text: string; keyboard?: InlineKeyboard; suggestPrompt?: { text: string }[] }> = [];
+        if (suggestPrompt) {
+          parts.push({ text, suggestPrompt });
+        } else if (hasChoices) {
+          // 单独发卡，避免键盘改变正文排版。
           if (text.trim()) parts.push({ text });
           parts.push({ text: '建议回复（也可直接输入选项）', keyboard });
         } else {
@@ -648,7 +656,7 @@ export function createQQBotChannelOutbound(params: QQBotOutboundAdapterParams = 
           subResults.push(result);
         }
         // receipt kind：带 keyboard 归 card（卡片形态），纯文本正文归 text
-        const delivery = buildChannelDeliveryResult(keyboard ? 'card' : 'text', subResults);
+        const delivery = buildChannelDeliveryResult(keyboard && !suggestPrompt ? 'card' : 'text', subResults);
         // 主 id 口径（#204）：正文优先，无正文 id 时回退首个成功媒体
         return { ...delivery, messageId: primaryId ?? firstMediaMessageId ?? '' };
       }

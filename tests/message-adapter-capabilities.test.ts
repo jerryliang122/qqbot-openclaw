@@ -270,7 +270,9 @@ async function main() {
   });
 
   await test('messageToolHints 说明 QQ 四种常规 action 和私聊连接检查', () => {
-    const hints = qqbotAgentPromptAdapter.messageToolHints({ cfg: undefined, accountId: null });
+    const hints = qqbotAgentPromptAdapter.messageToolHints({
+      cfg: { channels: { qqbot: { appId: '123' } } } as never, accountId: 'default',
+    });
     const joined = hints.join('\n');
 
     // ⚠️ 断言**可落地清单本身**，不是「某处出现过这个词」——只查子串的话，
@@ -293,6 +295,23 @@ async function main() {
       joined.includes('qqbot:status') && joined.includes('不可用'),
       '指导里必须写明 callback 限制',
     );
+  });
+
+  await test('仅私聊可用建议，普通按钮能力与私聊 callback 分开声明', () => {
+    const hints = (inlineButtons: string, extra = {}) => {
+      const cfg = { channels: { qqbot: { appId: '123', capabilities: { inlineButtons }, ...extra } } };
+      const params = { cfg: cfg as never, accountId: 'default' };
+      assert.deepEqual(qqbotAgentPromptAdapter.messageToolCapabilities(params), ['inlineButtons']);
+      return qqbotAgentPromptAdapter.messageToolHints(params).join(' ');
+    };
+    for (const text of [hints('group'), hints('allowlist'), hints('all', { dmPolicy: 'disabled' }),
+      hints('all', { markdownSupport: false })]) {
+      assert.doesNotMatch(text, /qqbot:choice|qqbot:status|suggest_prompt/);
+    }
+    for (const text of [hints('dm'), hints('all'), hints('allowlist', { allowFrom: ['alice'] })]) {
+      assert.match(text, /仅限私聊.*20 个字.*qqbot:choice/);
+      assert.match(text, /群聊或目标类型不明时禁止使用 callback/);
+    }
   });
 
   // ── 内联按钮作用域（capabilities.inlineButtons）────────────────────
