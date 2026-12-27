@@ -1,3 +1,4 @@
+import type { InlineKeyboard } from '../types.js';
 import { sharedState } from '../utils/shared-state.js';
 import { randomUUID } from 'node:crypto';
 import type { OpenClawConfig } from 'openclaw/plugin-sdk';
@@ -99,6 +100,24 @@ export function callbackIssuer(cfg: OpenClawConfig, accountId: string, to?: stri
     });
     return key;
   };
+}
+
+// Only convert a complete set of locally issued choices. Mixed controls need their callbacks.
+export function nativeChoicePrompts(keyboard: InlineKeyboard, accountId: string, to: string) {
+  if (inferQQBotChatType(to) !== 'direct') return;
+  const buttons = keyboard.content.rows.flatMap(row => row.buttons);
+  if (!buttons.length || buttons.length > 3) return;
+  const peer = parseTarget(to).targetId;
+  const prompts: { text: string }[] = [];
+  for (const button of buttons) {
+    const entry = pending.get(button.action?.data ?? '');
+    const text = entry?.choice?.label;
+    if (button.group_id !== 'choice' || !entry || entry.accountId !== accountId ||
+        entry.peer !== peer || entry.expires <= Date.now() || !text ||
+        text !== button.render_data?.label || Array.from(text).length > 20) return;
+    prompts.push({ text });
+  }
+  return prompts;
 }
 
 export function bindCallbackAnchor(data: string, accountId: string, to: string, anchor?: string, sessionKey?: string) {

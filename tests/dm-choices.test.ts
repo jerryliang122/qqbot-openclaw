@@ -28,8 +28,10 @@ async function render(labels: string[], to = 'qqbot:c2c:alice', config = cfg) {
 async function main() {
   assert.ok(registerPluginInteractiveHandler('qqbot', registration).ok);
   const labels = ['简版', '详版'];
-  assert.deepEqual(await render(labels, 'qqbot:group:alice'), []);
-  for (const extra of [{ markdownSupport: false }, { capabilities: { inlineButtons: 'off' } }]) {
+  for (const to of ['qqbot:group:alice', 'unknown', '']) {
+    assert.deepEqual(await render(labels, to), []);
+  }
+  for (const extra of [{ capabilities: { inlineButtons: 'group' } }, { dmPolicy: 'disabled' }, { markdownSupport: false }, { capabilities: { inlineButtons: 'off' } }]) {
     assert.deepEqual(await render(labels, undefined, { channels: { qqbot: { ...cfg.channels.qqbot, ...extra } } }), []);
   }
   assert.deepEqual(await render(['/exec', '[link](url)', '文\u202e字', '长'.repeat(48)]), []);
