@@ -386,6 +386,7 @@ async function dispatchItem(
   await runWithRequestContext(
     {
       accountId: item.account.accountId,
+      appId: item.account.appId,
       messageId: item.msg.messageId,
       openId: item.msg.senderId,
       target: targetId,

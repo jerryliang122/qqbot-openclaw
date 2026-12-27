@@ -4,6 +4,8 @@
  * 使用 createChatChannelPlugin 构建标准插件
  */
 
+import { getBotForAccount } from './bot-instance.js';
+import { privateRecallActions } from './features/private-recall.js';
 import { createChatChannelPlugin } from 'openclaw/plugin-sdk/channel-core';
 import type { OpenClawConfig } from 'openclaw/plugin-sdk/config-contracts';
 import { resolveRequireMention, resolveGroupConfig, resolveGroupToolPolicyConfig } from './config.js';
@@ -180,6 +182,8 @@ export const qqbotPlugin = createChatChannelPlugin({
     doctor: qqbotDoctor,
     gateway: qqbotGatewayAdapter,
     outbound: qqbotChannelOutbound,
+    actions: privateRecallActions((account, peer, id) =>
+      getBotForAccount(account).recallMessage({ scope: 'c2c', targetId: peer }, id)),
 
     agentPrompt: qqbotAgentPromptAdapter,
     // ⚠️ 不声明 heartbeat 适配器（PR-3 阶段 1，删除 #199 死代码）：

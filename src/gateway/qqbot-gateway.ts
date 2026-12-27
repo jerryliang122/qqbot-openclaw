@@ -36,6 +36,7 @@ import { getQQBotDataDir } from '../utils/platform.js';
 import { buildUserAgent } from '../bot-instance.js';
 import { createPluginWebhookAdapter } from '../adapter/webhook.js';
 import { getPersistedRefIndexStore } from '../features/ref-index-store.js';
+import { rememberPrivateSend } from '../features/private-recall.js';
 import { recordOutboundMessageId } from '../features/outbound-echo-store.js';
 import { recordOutboundToGroupHistory } from '../features/history-store.js';
 import { resolveGroupConfigFromAccount } from '../config.js';
@@ -817,6 +818,7 @@ export class QQBotGateway {
       // 出站 id 先登记回声表（不依赖 ext_info.ref_idx 是否返回），
       // 供 inboundGuard 识别平台回投的 bot 自身消息
       recordOutboundMessageId(accountId, msg.id);
+      rememberPrivateSend(accountId, appId, target, msg.id, mediaKind);
 
       // 修复运算符优先级问题：当 content 非空时直接使用，否则回退到媒体标签
       let finalContent = content;
@@ -881,7 +883,7 @@ export class QQBotGateway {
         // 与 sendMedia 路径同等对待——漏登记会让 bot 自己的媒体消息被
         // inboundGuard 当成用户来信。
         logTx('media', opts.target, result);
-        storeEntry(result, '', opts.target);
+        storeEntry(result, '', opts.target, 'media');
         return result;
       }
       if (opts.content !== undefined || opts.markdown) {
@@ -899,7 +901,7 @@ export class QQBotGateway {
       const msg = (result as any).message as MessageResponse | undefined;
       if (msg) {
         logTx(MEDIA_KIND_BY_TYPE.get(params.fileType) ?? 'media', params.target ?? {}, msg);
-        storeEntry(msg, '', params.target ?? { scope: '' }, params.mediaKind);
+        storeEntry(msg, '', params.target ?? { scope: '' }, params.mediaKind ?? MEDIA_KIND_BY_TYPE.get(params.fileType) ?? 'media');
       }
       return result;
     };
@@ -918,6 +920,7 @@ export class QQBotGateway {
       session.complete = async (): Promise<any> => {
         const result = await this.withContact(opts.target, () => origComplete());
         recordOutboundMessageId(accountId, result?.id);
+        rememberPrivateSend(accountId, appId, opts.target, result?.id);
         if (result?.ext_info?.ref_idx) {
           getPersistedRefIndexStore(accountId).set(result.ext_info.ref_idx, {
             messageId: result.id, content: lastContent, senderId: appId, senderName,

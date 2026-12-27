@@ -4,6 +4,7 @@
  * 提供 inboundFormattingHints、messageToolHints 等提示信息
  */
 
+import { privateRecallHints } from './features/private-recall.js';
 import type { OpenClawConfig } from 'openclaw/plugin-sdk/config-contracts';
 import { resolveQQBotInlineButtonsScope } from './config.js';
 
@@ -117,9 +118,9 @@ export const qqbotAgentPromptAdapter = {
   messageToolHints: ({ cfg, accountId }: { cfg?: OpenClawConfig; accountId?: string | null }) => {
     if (resolveQQBotInlineButtonsScope(cfg as OpenClawConfig, accountId) === 'off') {
       // 按钮已关闭 ⇒ 不给任何按钮指导（上游要求）
-      return [];
+      return privateRecallHints(accountId);
     }
-    return [...QQ_INLINE_BUTTON_HINTS];
+    return [...QQ_INLINE_BUTTON_HINTS, ...privateRecallHints(accountId)];
   },
 
   /**
