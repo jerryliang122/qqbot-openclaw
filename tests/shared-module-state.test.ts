@@ -712,6 +712,7 @@ const REQUIRED_SHARED_KEYS: Array<[string, string]> = [
   ['src/features/group-abort-cancel.ts', 'groupAbortCancel.gates'],
   ['src/features/msgid-cache.ts', 'msgidCache.cache'],
   ['src/features/outbound-echo-store.ts', 'outboundEchoStore.seen'],
+  ['src/features/private-recall.ts', 'privateRecall.records'],
   ['src/features/proactive-budget.ts', 'proactiveBudget.counters'],
   ['src/features/proactive.ts', 'proactiveKnownUsers.ledger'],
   ['src/features/push-authorization-store.ts', 'pushAuthorizationStore.store'],

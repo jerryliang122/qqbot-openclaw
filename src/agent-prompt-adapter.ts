@@ -4,6 +4,7 @@
  * 提供 inboundFormattingHints、messageToolHints 等提示信息
  */
 
+import { privateRecallHints } from './features/private-recall.js';
 import type { OpenClawConfig } from 'openclaw/plugin-sdk/config-contracts';
 import { resolveQQBotAccount, resolveQQBotInlineButtonsScope } from './config.js';
 
@@ -118,8 +119,8 @@ export const qqbotAgentPromptAdapter = {
    */
   messageToolHints: ({ cfg, accountId }: { cfg?: OpenClawConfig; accountId?: string | null }) => {
     const scope = resolveQQBotInlineButtonsScope(cfg ?? {}, accountId);
-    if (scope === 'off') return [];
-    const hints: string[] = [...QQ_INLINE_BUTTON_HINTS];
+    if (scope === 'off') return privateRecallHints(accountId);
+    const hints: string[] = [...QQ_INLINE_BUTTON_HINTS, ...privateRecallHints(accountId)];
     if (scope === 'group') return [...hints, '此账号仅群聊可用按钮，私聊请用纯文本。'];
     if (scope === 'dm') hints.push('此账号仅私聊可用按钮，群聊请用纯文本。');
     if (scope === 'allowlist') hints.push('仅白名单内的目标可用按钮，无法确认时请用纯文本。');
