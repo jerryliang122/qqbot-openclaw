@@ -238,6 +238,7 @@ export async function sendText(params: {
    * 由网关降级为不带键盘重发（正文不丢）。
    */
   keyboard?: InlineKeyboard;
+  suggestPrompt?: { text: string }[];
   /**
    * 只走被动回复（progress card 等非正文消息用）：配额不可用时直接返回
    * error（不调网关、不降级主动、不烧每日主动预算）；锚点被平台确定性
@@ -293,6 +294,7 @@ export async function sendText(params: {
       // 原错误上抛，本层 catch 返回 error、调用方丢弃）
       passiveOnly: params.passiveOnly,
       ...(params.keyboard ? { keyboard: params.keyboard } : {}),
+      ...(params.suggestPrompt ? { suggestPrompt: params.suggestPrompt } : {}),
       // 引用只在**被动锚点**成立时才有意义（引用目标 = 锚点本身）：
       // 锚点不可用 ⇒ 降级主动 ⇒ 不带引用（不能引用一条不存在的消息）。
       ...(reservation.msgId && params.messageReference

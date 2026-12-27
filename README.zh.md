@@ -13,9 +13,9 @@
 > 运行要求：OpenClaw `>= 2026.12.10`；npm 包名 [`@jerryliang122/openclaw-qqbot`](https://www.npmjs.com/package/@jerryliang122/openclaw-qqbot)。
 > 与旧版本的差异及升级指南见 [CHANGELOG](CHANGELOG.md)。上游仓库：[tencent-connect/openclaw-qqbot](https://github.com/tencent-connect/openclaw-qqbot)。
 
-### 🚀 当前版本： `v9.5.2`
+### 🚀 当前版本： `v9.6.0`
 
-> [v9.5.2 升级说明](CHANGELOG.md#952---2026-12-25) · 私聊建议回复单独发送，保留正文排版。
+> [v9.6.0 升级说明](CHANGELOG.md#960---2026-12-27) · 私聊支持原生建议回复，OpenClaw 按账号配置提示按钮能力。
 
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![QQ Bot](https://img.shields.io/badge/QQ_Bot-API_v2-red)](https://bot.q.qq.com/wiki/)
@@ -193,7 +193,7 @@ AI 可直接发送视频，支持本地文件和公网 URL。
 openclaw plugins install @jerryliang122/openclaw-qqbot
 
 # 或安装指定版本
-openclaw plugins install @jerryliang122/openclaw-qqbot@9.5.2
+openclaw plugins install @jerryliang122/openclaw-qqbot@9.6.0
 ```
 
 **方式 B：从 GitHub 安装**
@@ -964,9 +964,9 @@ ask_user 答案独立提交，永不误删。
 }
 ```
 
-QQ 会先发送正文，再单独发送“建议回复”卡片，按钮保留原选项文字。
+私聊文本或 Markdown 有正文且只含建议回复时，插件通过 `suggest_prompt` 随正文发送 1 至 3 条建议，每条最多 20 个字。原生建议由 QQ 客户端处理，不使用插件的按钮回调。超出限制、混有其他按钮或没有正文时，插件保留独立卡片。
 
-原收件人点击“详版”后，原私聊会话会收到 `callback_data: 详版`，由 AI 继续回答。当前任务仍在运行时，OpenClaw 将选择作为后续消息处理。每张卡片仅接受第一次有效选择，最多有效五分钟，服务重启后失效。无法核对原会话或正在等待问答时，请按提示直接回复文字。按钮不授予命令权限。需要等待答案时请用 `ask_user`，操作审批请用 Approval。
+使用独立卡片时，原收件人点击“详版”后，原私聊会话会收到 `callback_data: 详版`，由 AI 继续回答。当前任务仍在运行时，OpenClaw 将选择作为后续消息处理。每张卡片仅接受第一次有效选择，最多有效五分钟，服务重启后失效。无法核对原会话或正在等待问答时，请按提示直接回复文字。按钮不授予命令权限。需要等待答案时请用 `ask_user`，操作审批请用 Approval。
 
 同一私聊里，插件发送卡片、文字或媒体前会先结束当前打字机消息。如果原回复还有后续内容，插件会另开一条消息发送剩余文字。卡片本身和点击触发的 AI 续答均为非流式。
 
