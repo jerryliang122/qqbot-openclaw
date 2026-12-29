@@ -531,11 +531,22 @@ export function registerPendingMultiQuestion(
       if (pendingByConversation.get(convKey) === questionId) {
         pendingByConversation.delete(convKey);
       }
+      if (sessionKey && pendingAskUserBySession.get(sessionKey) === questionId) {
+        pendingAskUserBySession.delete(sessionKey);
+      }
     }, ttlMs),
   };
   entry.cleanupTimer.unref?.();
   pendingMultiQuestions.set(questionId, entry);
   pendingByConversation.set(convKey, questionId);
+  // 同 session 已挂着另一道题（single 或 multi）⇒ 先退役（评审 1a）：
+  // 一个 sessionKey 同时只挂一个 pending；single 不退役的话，它的陈旧
+  // 直提会答到本单上。旧的 multi（另一会话）由上面的会话退役逻辑处理，
+  // 这里统一再兜一遍 session 维度。
+  if (sessionKey) {
+    retirePendingAskUserForSession(sessionKey, questionId);
+    pendingAskUserBySession.set(sessionKey, questionId);
+  }
 }
 
 /**
@@ -601,6 +612,9 @@ export function retirePendingMultiQuestion(questionId: string): void {
   entry.resolving = false;
   const key = conversationKey(entry.accountId, entry.scope, entry.targetId);
   if (pendingByConversation.get(key) === questionId) pendingByConversation.delete(key);
+  if (entry.sessionKey && pendingAskUserBySession.get(entry.sessionKey) === questionId) {
+    pendingAskUserBySession.delete(entry.sessionKey);
+  }
 }
 
 export type MultiQuestionTapResult =
@@ -1129,12 +1143,41 @@ interface PendingSingleQuestion {
   targetId: string;
   /** 本轮 inbound 的 msg_id（显式锚点，非池化选取） */
   anchorMsgId?: string;
+  /**
+   * 框架挂起 ask_user 记录的 sessionKey——`claimPendingAgentQuestionAnswer`
+   * 的查表键（与多题 pending 的 `sessionKey` 同语义）。
+   *
+   * 缺省 ⇒ 插件直提不可用（框架按 session 查表）⇒ 单题文本作答走原路径
+   * （防抖旁路 + 转发框架），不接管。
+   */
+  sessionKey?: string;
+  /** 正在提交答案（防并发重复提交；语义对齐多题的 `resolving`） */
+  submitting: boolean;
+  /** 登记时刻（直提资格窗口 900s 的起点，见 registerPendingSingleQuestion） */
+  registeredAtMs: number;
   expiresAtMs: number;
   cleanupTimer: ReturnType<typeof setTimeout>;
 }
 
 /** gateway 默认问题超时 15min，这里留 10min 余量兜住投递延迟 */
 const DEFAULT_SINGLE_QUESTION_TTL_MS = 25 * 60 * 1000;
+
+/**
+ * 单题直提**资格窗口**（毫秒）：从登记时刻起，框架默认问题超时
+ * `normalizeQuestionTimeoutSeconds(e) = clamp(e ?? 900)` 的 **900s** 内才
+ * 允许插件直提（PR #285 评审 1b）。超窗 ⇒ 框架侧该题大概率已超时，同
+ * session（私聊默认 `dmScope = main`，多用户共用 sessionKey）可能已换成
+ * 别人的新题——陈旧直提会答到别人的题上，只走原路径转发。
+ */
+export const SINGLE_QUESTION_CLAIM_WINDOW_MS = 900 * 1000;
+
+/** 测试用：改写单题 pending 的登记时刻（直提资格窗口用例） */
+export function _setSingleQuestionRegisteredAtForTest(questionId: string, registeredAtMs: number): boolean {
+  const entry = pendingSingleQuestions.get(questionId);
+  if (!entry) return false;
+  entry.registeredAtMs = registeredAtMs;
+  return true;
+}
 
 // 待答状态桥（issue #147 B2）：与上方多问题 store 同款 sharedState 共享——
 // 双模块实例下登记与查询落在不同副本 ⇒ 用户作答丢失（原因详见上方注释）。
@@ -1146,12 +1189,60 @@ const pendingSingleQuestions = sharedState<Map<string, PendingSingleQuestion>>('
  * B 账号同 targetId 的会话。
  */
 const pendingSingleByConversation = sharedState<Map<string, string>>('pendingSingleByConversation', () => new Map());
+/**
+ * sessionKey -> questionId，single 与 multi **共用**的会话级归属索引。
+ *
+ * ── 为什么必须有（PR #285 评审 1a）──────────────────────────────────
+ * 私聊路由默认 `dmScope = main` ⇒ 不同私聊用户**共用一个 sessionKey**。
+ * A 的 Q1 在框架侧超时（默认 900s）后、插件 pending（25min TTL）仍有效时，
+ * B 在同一 session 发起 Q2 ⇒ A 迟到的文本若仍按自己的陈旧 pending 直提
+ * （`claimPendingAgentQuestionAnswer({ sessionKey, text })`），框架按
+ * sessionKey 查表命中的是 **B 的 Q2** ⇒ A 的文本答了 B 的题。
+ *
+ * 规则：一个 sessionKey 同时只挂**一个** pending（single 或 multi）；
+ * 新登记把旧的退役（single 移除 / multi 置 terminal），捕获前再校验一次。
+ */
+const pendingAskUserBySession = sharedState<Map<string, string>>('pendingAskUserBySession', () => new Map());
+
+/**
+ * 退役 session 索引上挂着的**其它** pending（keepQuestionId 保留）。
+ * single：移除两条映射 + 清定时器；multi：置 terminal（复用既有退役）。
+ */
+function retirePendingAskUserForSession(sessionKey: string, keepQuestionId: string): void {
+  const holder = pendingAskUserBySession.get(sessionKey);
+  if (!holder || holder === keepQuestionId) return;
+  const single = pendingSingleQuestions.get(holder);
+  if (single) {
+    clearTimeout(single.cleanupTimer);
+    pendingSingleQuestions.delete(holder);
+    const key = conversationKey(single.accountId, single.scope, single.targetId);
+    if (pendingSingleByConversation.get(key) === holder) {
+      pendingSingleByConversation.delete(key);
+    }
+  } else {
+    retirePendingMultiQuestion(holder);
+  }
+  if (pendingAskUserBySession.get(sessionKey) === holder) {
+    pendingAskUserBySession.delete(sessionKey);
+  }
+}
+
+/**
+ * session 归属校验（捕获前再核一次）：索引必须仍指向本 questionId。
+ * 竞态 / 已被同 session 的新题顶掉 ⇒ false（调用方不接管，走原路径）。
+ */
+export function isPendingAskUserSessionOwner(sessionKey: string, questionId: string): boolean {
+  return pendingAskUserBySession.get(sessionKey) === questionId;
+}
 
 /**
  * 登记一次单问题 ask_user 投递（供 c2c 旁路识别）。
  *
  * @param anchorMsgId 本轮 inbound 的 msg_id（显式锚点）——仅作留痕，
  *   单题卡本身在 dispatch 里直接用当轮锚点发送。
+ * @param sessionKey 框架挂起 ask_user 记录的 sessionKey——单题文本作答
+ *   插件直提（`claimPendingAgentQuestionAnswer`）的查表键；缺省 ⇒
+ *   文本作答不接管（走原路径）。
  */
 export function registerPendingSingleQuestion(
   accountId: string,
@@ -1160,15 +1251,38 @@ export function registerPendingSingleQuestion(
   targetId: string,
   ttlMs: number = DEFAULT_SINGLE_QUESTION_TTL_MS,
   anchorMsgId?: string,
+  sessionKey?: string,
 ): void {
   const existing = pendingSingleQuestions.get(questionId);
-  if (existing) clearTimeout(existing.cleanupTimer);
+  if (existing) {
+    clearTimeout(existing.cleanupTimer);
+    // 同一 questionId 被复用到**另一个会话** ⇒ 旧会话的映射与 session 索引
+    // 必须一并清掉，否则旧会话的文本会命中新条目（答案串到别人的会话；
+    // 与 registerPendingMultiQuestion 的同款防线对齐）。
+    const oldKey = conversationKey(existing.accountId, existing.scope, existing.targetId);
+    if (pendingSingleByConversation.get(oldKey) === questionId) {
+      pendingSingleByConversation.delete(oldKey);
+    }
+    if (existing.sessionKey && pendingAskUserBySession.get(existing.sessionKey) === questionId) {
+      pendingAskUserBySession.delete(existing.sessionKey);
+    }
+  }
+
+  // 同 session 已挂着另一道题（single 或 multi）⇒ 先退役（评审 1a）：
+  // 一个 sessionKey 同时只挂一个 pending，防止陈旧直提答到别人的新题上。
+  if (sessionKey) retirePendingAskUserForSession(sessionKey, questionId);
 
   const entry: PendingSingleQuestion = {
     accountId,
     scope,
     targetId,
+    submitting: false,
+    // 直提资格窗口的起点（评审 1b）：框架默认问题超时 900s
+    // （`normalizeQuestionTimeoutSeconds` 的 clamp 默认值），超窗后框架侧
+    // 大概率已换题，不再允许直提。
+    registeredAtMs: Date.now(),
     ...(anchorMsgId ? { anchorMsgId } : {}),
+    ...(sessionKey ? { sessionKey } : {}),
     expiresAtMs: Date.now() + ttlMs,
     cleanupTimer: setTimeout(() => {
       if (pendingSingleQuestions.get(questionId) === entry) {
@@ -1178,28 +1292,74 @@ export function registerPendingSingleQuestion(
       if (pendingSingleByConversation.get(key) === questionId) {
         pendingSingleByConversation.delete(key);
       }
+      if (sessionKey && pendingAskUserBySession.get(sessionKey) === questionId) {
+        pendingAskUserBySession.delete(sessionKey);
+      }
     }, ttlMs),
   };
   entry.cleanupTimer.unref?.();
   pendingSingleQuestions.set(questionId, entry);
   pendingSingleByConversation.set(conversationKey(accountId, scope, targetId), questionId);
+  if (sessionKey) pendingAskUserBySession.set(sessionKey, questionId);
 }
 
 /**
  * 按会话查找进行中的单问题（已过期 / 已清理不算）；会话键含账号维度。
+ *
+ * 登记时带过 sessionKey ⇒ 返回值带同名字段（未登记时形状与旧版逐字相同）。
  */
 export function findPendingSingleQuestionByConversation(
   accountId: string,
   scope: 'c2c' | 'group',
   targetId: string,
-): { questionId: string } | undefined {
+): { questionId: string; sessionKey?: string } | undefined {
   const questionId = pendingSingleByConversation.get(conversationKey(accountId, scope, targetId));
   if (!questionId) return undefined;
   const entry = pendingSingleQuestions.get(questionId);
   if (!entry || entry.expiresAtMs <= Date.now()) {
     return undefined;
   }
-  return { questionId };
+  return { questionId, ...(entry.sessionKey ? { sessionKey: entry.sessionKey } : {}) };
+}
+
+/**
+ * 读取单问题 pending 的提交态快照（直提拦截层用）。
+ * 不存在 / 已过期 ⇒ null（调用方走原路径）。
+ */
+export function getPendingSingleQuestionState(
+  questionId: string,
+): { sessionKey?: string; submitting: boolean; registeredAtMs: number } | null {
+  const entry = pendingSingleQuestions.get(questionId);
+  if (!entry || entry.expiresAtMs <= Date.now()) return null;
+  return {
+    ...(entry.sessionKey ? { sessionKey: entry.sessionKey } : {}),
+    submitting: entry.submitting,
+    registeredAtMs: entry.registeredAtMs,
+  };
+}
+
+/**
+ * 置「正在提交」锁（防并发重复提交；语义对齐多题的
+ * `markMultiQuestionSubmitting`）：不存在 / 已过期 / 已在提交中 ⇒ false。
+ */
+export function markSingleQuestionSubmitting(questionId: string): boolean {
+  const entry = pendingSingleQuestions.get(questionId);
+  if (!entry || entry.submitting || entry.expiresAtMs <= Date.now()) {
+    return false;
+  }
+  entry.submitting = true;
+  return true;
+}
+
+/**
+ * 释放「正在提交」锁（提交失败后调用；pending 保持武装 ⇒ 用户可重答）。
+ * 语义对齐多题的 `markMultiQuestionResolveFailed`。
+ */
+export function markSingleQuestionSubmitFailed(questionId: string): void {
+  const entry = pendingSingleQuestions.get(questionId);
+  if (entry) {
+    entry.submitting = false;
+  }
 }
 
 /**
@@ -1213,6 +1373,9 @@ export function markSingleQuestionResolved(questionId: string): void {
   const key = conversationKey(entry.accountId, entry.scope, entry.targetId);
   if (pendingSingleByConversation.get(key) === questionId) {
     pendingSingleByConversation.delete(key);
+  }
+  if (entry.sessionKey && pendingAskUserBySession.get(entry.sessionKey) === questionId) {
+    pendingAskUserBySession.delete(entry.sessionKey);
   }
 }
 

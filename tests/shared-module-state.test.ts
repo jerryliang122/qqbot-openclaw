@@ -721,6 +721,7 @@ const REQUIRED_SHARED_KEYS: Array<[string, string]> = [
   ['src/features/question-helpers.ts', 'pendingByConversation'],
   ['src/features/question-helpers.ts', 'pendingSingleQuestions'],
   ['src/features/question-helpers.ts', 'pendingSingleByConversation'],
+  ['src/features/question-helpers.ts', 'pendingAskUserBySession'],
   ['src/features/quota-manager.ts', 'quotaManager.quotaCache'],
   ['src/features/ref-index-store.ts', 'refIndexStore.stores'],
   ['src/features/typing-refresh.ts', 'typingRefresh.listeners'],

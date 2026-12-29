@@ -352,7 +352,7 @@ export async function deliverAskUser(ctx: AskUserDelivery): Promise<AskUserOutco
 
   // 单题紧贴发送登记，保证用户立即点击时可查，同时不留下取消前的记录。
   if (optionValues && scope === 'c2c') {
-    registerPendingSingleQuestion(account.accountId, questionId, scope, peerId, undefined, anchorMsgId);
+    registerPendingSingleQuestion(account.accountId, questionId, scope, peerId, undefined, anchorMsgId, ctx.sessionKey);
   }
   let index = 0;
   try {
