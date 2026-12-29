@@ -102,6 +102,12 @@ async function exercise() {
       return turns.at(-1);
     }
     assert.equal((await send('/new', false)).route.sessionKey, c.sessionKey);
+    const enabledConfig = account.config;
+    account.config = { ...enabledConfig, sessionSwitching: { enabled: false } };
+    assert.match((await send('/sessions', true, true)).text, /未开启/);
+    assert.match((await send(pick, false, true)).text, /无权/);
+    account.config = enabledConfig;
+    assert.equal((await lookup())?.sessionKey, c.sessionKey);
     const menu = await send('/sessions', true, true);
     assert.ok(menu.options.keyboard.content.rows.flatMap((row: any) => row.buttons).some((btn: any) => btn.action.data === pick));
     assert.match((await send(pick, false, true)).text, /无权/);

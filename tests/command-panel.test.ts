@@ -4,9 +4,13 @@ import { commandPanelItems, createCommandPanelSync } from '../src/features/comma
 import { resolveQQBotAccount } from '../src/config.js';
 
 const items = [{ type: 'command' as const, name: '/help', desc: 'Help' }];
+const privateItems = [...items,
+  { type: 'command' as const, name: '/sessions', desc: '查看和管理我的会话' },
+  { type: 'command' as const, name: '/switch', desc: '切换已有会话' },
+];
 const empty = { records: [], is_end: true };
 const record = (scope: string) => ({
-  scope, target_type: 'all', panel_id: 'p_123', panel: { remark: 'openclaw-qqbot:auto:' + scope, items },
+  scope, target_type: 'all', panel_id: 'p_123', panel: { remark: 'openclaw-qqbot:auto:' + scope, items: scope === 'c2c' ? privateItems : items },
 });
 
 function fixture(list: (scope: string, cursor?: string) => unknown, signal?: AbortSignal) {
@@ -94,6 +98,29 @@ test('无命令不清空，停止网关后不写入', async () => {
   assert.deepEqual(f.writes, []);
 });
 
+test('私聊预留两个位置、去重，群聊原样保留', async () => {
+  const full = Array.from({ length: 20 }, (_, i) => ({ ...items[0], name: '/cmd' + i }));
+  full[0].name = '/sessions';
+  const f = fixture(() => empty);
+  await createCommandPanelSync(f.api, {}, f.log, undefined, async () => full)();
+  const [dm, group] = f.writes.map((write: any) => write[2].panel);
+  const names = dm.items.map((item: any) => item.name);
+  assert.equal(names.length, 20);
+  assert.equal(new Set(names).size, 20);
+  assert.deepEqual(names.slice(-2), ['/sessions', '/switch']);
+  assert.deepEqual(group.items, full);
+});
+
+test('升级旧版面板只更新托管私聊指令，群聊不变', async () => {
+  const f = fixture(scope => {
+    const existing = record(scope);
+    existing.panel.items = items;
+    return { is_end: true, records: [existing] };
+  });
+  await f.sync();
+  assert.deepEqual(f.writes, [['PUT', '/v2/panels/p_123', { panel: record('c2c').panel }]]);
+});
+
 test('真实账号启动接线：默认同步两场景，关闭时不访问平台', async () => {
   const { mkdtempSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
@@ -108,7 +135,7 @@ test('真实账号启动接线：默认同步两场景，关闭时不访问平�
   const accountId = 'panel-test';
   setQQBotRuntime({ version: '2026.12.22' } as any);
   try {
-    for (const disabled of [false, true]) {
+    for (const [disabled, enabled] of [[false, false], [false, true], [true, true]]) {
       const controller = new AbortController();
       const f = fixture(() => empty);
       QQBotGateway.prototype.start = async function (callbacks) {
@@ -123,13 +150,19 @@ test('真实账号启动接线：默认同步两场景，关闭时不访问平�
       try {
         await startAccountWithCredentialRecovery({
           account: resolveQQBotAccount({ channels: { qqbot: { accounts: { [accountId]: {
-            appId: '102400000', clientSecret: 'fake-secret', ...(disabled ? { commandPanel: false } : {}),
+            sessionSwitching: { enabled }, appId: '102400000', clientSecret: 'fake-secret', ...(disabled ? { commandPanel: false } : {}),
           } } } } }, accountId),
           cfg: {}, abortSignal: controller.signal,
           getStatus: () => ({}), setStatus: () => {},
         });
         assert.deepEqual(f.reads, disabled ? [] : ['c2c', 'group']);
         assert.equal(f.writes.length, disabled ? 0 : 2);
+        for (const [, , body] of f.writes as any[]) {
+          const names = body.panel.items.map((item: any) => item.name);
+          for (const name of ['/sessions', '/switch']) {
+            assert.equal(names.includes(name), body.scope === 'c2c');
+          }
+        }
       } finally {
         controller.abort();
         unregisterGateway(accountId);

@@ -8,9 +8,9 @@
 
 **Connect your AI assistant to QQ — private chat, group chat, and rich media, all in one plugin.**
 
-### 🚀 Current Version: `v10.0.0`
+### 🚀 Current Version: `v10.0.1`
 
-> [v10.0.0 upgrade notes](CHANGELOG.md#1000---2026-12-29) · Upgrade to OpenClaw 2026.12.22 or later first. Enable private session switching and send `/sessions` in a DM to list and switch conversations.
+> [v10.0.1 upgrade notes](CHANGELOG.md#1001---2026-12-29) · QQ DM command panels now show `/sessions` and `/switch`.
 
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![QQ Bot](https://img.shields.io/badge/QQ_Bot-API_v2-red)](https://bot.q.qq.com/wiki/)
@@ -197,7 +197,7 @@ AI can send videos directly. Supports local files and URLs.
 openclaw plugins install @jerryliang122/openclaw-qqbot
 
 # Or a specific version
-openclaw plugins install @jerryliang122/openclaw-qqbot@10.0.0
+openclaw plugins install @jerryliang122/openclaw-qqbot@10.0.1
 ```
 
 **Option B: Install from GitHub**
@@ -724,7 +724,7 @@ submitted ordinary messages. Settlement by queue state:
 
 #### QQ command panels
 
-When an account connects, the plugin syncs [QQ command panels](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/menu-panel/) for direct and group chats by default. Each panel lists up to 20 essential OpenClaw commands. Tapping an item fills the input box. Sending the text still requires the usual command permissions. Use `/help` or `/commands` for the full list.
+When an account connects, the plugin syncs [QQ command panels](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/menu-panel/) for direct and group chats by default. Each panel lists up to 20 commands. The bot’s shared DM panel includes `/sessions` and `/switch` even when session switching is off. Using them requires `sessionSwitching.enabled`. The group panel is unchanged. Tapping an item fills the input box. Sending the text still requires the usual command permissions. Use `/help` or `/commands` for the full list.
 
 - Set `channels.qqbot.commandPanel` to `false` for the default account or `channels.qqbot.accounts.<id>.commandPanel` to `false` for a named account. Disabling sync leaves existing panels in place.
 - The plugin updates only the corresponding global panel marked `openclaw-qqbot:auto:c2c` or `openclaw-qqbot:auto:group`. It skips a scope with a manually created global panel or multiple global panels. Targeted panels and custom menus remain untouched.

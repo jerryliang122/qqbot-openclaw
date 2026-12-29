@@ -13,9 +13,9 @@
 > 运行要求：OpenClaw `>= 2026.12.22`；npm 包名 [`@jerryliang122/openclaw-qqbot`](https://www.npmjs.com/package/@jerryliang122/openclaw-qqbot)。
 > 与旧版本的差异及升级指南见 [CHANGELOG](CHANGELOG.md)。上游仓库：[tencent-connect/openclaw-qqbot](https://github.com/tencent-connect/openclaw-qqbot)。
 
-### 🚀 当前版本： `v10.0.0`
+### 🚀 当前版本： `v10.0.1`
 
-> [v10.0.0 升级说明](CHANGELOG.md#1000---2026-12-29) · 请先升级至 OpenClaw 2026.12.22 或更高版本。开启私聊独立会话后，发送 `/sessions` 查看和切换会话。
+> [v10.0.1 升级说明](CHANGELOG.md#1001---2026-12-29) · QQ 私聊指令面板会显示 `/sessions` 和 `/switch`。
 
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![QQ Bot](https://img.shields.io/badge/QQ_Bot-API_v2-red)](https://bot.q.qq.com/wiki/)
@@ -193,7 +193,7 @@ AI 可直接发送视频，支持本地文件和公网 URL。
 openclaw plugins install @jerryliang122/openclaw-qqbot
 
 # 或安装指定版本
-openclaw plugins install @jerryliang122/openclaw-qqbot@10.0.0
+openclaw plugins install @jerryliang122/openclaw-qqbot@10.0.1
 ```
 
 **方式 B：从 GitHub 安装**
@@ -847,7 +847,7 @@ ask_user 答案独立提交，永不误删。
 
 #### QQ 指令面板
 
-账号连接就绪后，插件默认分别同步单聊和群聊的[指令面板](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/menu-panel/)。每个面板展示最多 20 条 OpenClaw 核心常用命令。点击只会把文字填进输入框，发送后仍需通过原有权限检查。完整命令列表可用 `/help` 或 `/commands` 查看。
+账号连接就绪后，插件默认分别同步单聊和群聊的[指令面板](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/menu-panel/)。每个面板最多展示 20 条命令。同一机器人共用全局私聊面板，其中包含 `/sessions` 和 `/switch`。执行时需开启 `sessionSwitching.enabled`，群聊面板保持不变。点击只会把文字填进输入框，发送后仍需通过原有权限检查。完整命令列表可用 `/help` 或 `/commands` 查看。
 
 - 默认账号设置 `channels.qqbot.commandPanel: false` 可停止同步。命名账号单独设置 `channels.qqbot.accounts.<账号名>.commandPanel: false`。关闭后保留线上面板。
 - 插件只更新备注为 `openclaw-qqbot:auto:c2c` 或 `openclaw-qqbot:auto:group` 的对应全局面板。已有手建全局面板或多个全局面板时跳过该场景。指定用户或群的面板和自定义菜单保持原样。

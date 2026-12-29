@@ -78,6 +78,15 @@ async function syncScope(api: PanelApi, scope: Scope, items: Item[], signal?: Ab
   return 'updated';
 }
 
+function privateSessionItems(items: Item[]): Item[] {
+  const commands: Item[] = [
+    { type: 'command', name: '/sessions', desc: '查看和管理我的会话' },
+    { type: 'command', name: '/switch', desc: '切换已有会话' },
+  ];
+  const core = items.filter(item => !commands.some(cmd => cmd.name === item.name.toLowerCase()));
+  return [...core.slice(0, 20 - commands.length), ...commands];
+}
+
 // 每个网关实例独立持有进度。ready/resumed 重入时不重复写，失败的场景留待下次连接。
 export function createCommandPanelSync(
   api: PanelApi, cfg: OpenClawConfig, log: Pick<PluginLogger, 'info' | 'warn'>,
@@ -94,7 +103,8 @@ export function createCommandPanelSync(
       for (const scope of pending) {
         if (signal?.aborted) return;
         try {
-          const action = await syncScope(api, scope, items, signal);
+          const panelItems = scope === 'c2c' ? privateSessionItems(items) : items;
+          const action = await syncScope(api, scope, panelItems, signal);
           pending.delete(scope);
           log.info(`[command-panel] ${scope} ${action}`);
         } catch (err) {
