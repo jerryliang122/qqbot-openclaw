@@ -88,7 +88,7 @@ const {
 } = await import('../src/features/inbound-debounce.ts');
 const { _resetAdaptersCache } = await import('../src/adapter/resolve.ts');
 const { registerGateway } = await import('../src/outbound/outbound-service.ts');
-const { registerPendingMultiQuestion, registerPendingSingleQuestion } = await import('../src/features/question-helpers.ts');
+const { registerPendingMultiQuestion, registerPendingSingleQuestion } = await import('../src/features/question-pending.ts');
 const { setMultiQuestionSubmitterForTest } = await import('../src/features/question-submit.ts');
 
 // ── 假提交器（插件直提整单答案的替身）──
@@ -565,44 +565,19 @@ await test('多问题 sequential pending：整单形态文本被拦截层消费�
       { header: '题2', question: '选一个', options: ['a', 'b', 'c'] },
     ],
     200, // 短 TTL：cleanup timer 不悬挂测试进程
-    undefined,
-    'sequential',
   );
   assert.equal(await keepAlive(fire(scenario, answer)), true, '整单形态被接管');
   assert.equal(scenario.captured.length, 0, '整单形态不得转发框架（插件直提整单答案）');
   uninstallFakeSubmitter();
 });
 
-await test('非 sequential 形态的 pending 不参与文本拦截：文本照旧旁路直发不被合并', async () => {
-  const scenario = setupScenario({ debounceMs: W });
-  const answer = makeC2CMsgAndCtx({
-    senderId: 'USER_QM_LEGACY',
-    content: '1: 3\n2: 1',
-    assembledBody: { webBody: '1: 3\n2: 1', agentBody: '1: 3\n2: 1', rawBody: '1: 3\n2: 1' },
-  });
-  // legacy 形态（群聊旧路径）：文本不走「当前题答案」拦截，原样直发
-  // ——这是拦截层未识别时「转发框架」的第 3 层兜底路径（原文不被改写）
-  registerPendingMultiQuestion(
-    'test-account',
-    'q-legacy-bypass',
-    'c2c',
-    answer.msg.replyTarget.targetId,
-    [
-      { header: '题1', question: '选一个', options: ['a', 'b', 'c'] },
-      { header: '题2', question: '选一个', options: ['a', 'b', 'c'] },
-    ],
-    200,
-  );
-  assert.equal(await keepAlive(fire(scenario, answer)), true);
-  assert.equal(scenario.captured.length, 1, 'legacy 形态的文本照旧直发');
-  assert.equal(scenario.captured[0]!.ingest.textForCommands, '1: 3\n2: 1');
-});
-
 await test('旧的 keyed 副本丢弃窗口已退役：客户端不再代发 ⇒ 无副本可丢', async () => {
   // 退役原因：末题选项改成回调型（type=1）、提交由插件直提 ⇒ 客户端不再
   // 代发机器文本 ⇒ 不存在「同一份 keyed 答案的重复投递」。
   // 重复提交由框架 claim 的幂等覆盖（第二次 claim 返回 false）。
-  const src2 = readFileSync(new URL('../src/features/question-helpers.ts', import.meta.url), 'utf-8');
+  // 源码守卫覆盖全部 ask_user 新模块（question-helpers.ts 已拆分删除）
+  const srcFiles = ['question-pending.ts', 'question-sequential.ts', 'question-inbound.ts', 'question-flow.ts', 'question-card.ts', 'question-payload.ts'];
+  const src2 = srcFiles.map((f) => readFileSync(new URL(`../src/features/${f}`, import.meta.url), 'utf-8')).join('\n');
   assert.ok(
     !src2.includes('isDuplicateClaimedKeyedAnswerDelivery'),
     '副本丢弃窗口必须退役（否则会误吞用户改答案重发的文本）',
@@ -627,14 +602,12 @@ await test('文本作答拦截：pending 武装时单行文本被消费为当前
       { header: '题2', question: '选一个', options: ['a', 'b'] },
     ],
     1000,
-    undefined,
-    'sequential',
   );
   // sequential-text-answer 改造：窗口内文本即作答意图——被插件消费为
   // 当前题答案（不再旁路直发框架，框架对 partial 答案只会拒收重问）
   assert.equal(await keepAlive(fire(scenario, answer)), true, '已接管（消费为当前题答案）');
   assert.equal(scenario.captured.length, 0, '不得转发框架成轮');
-  const { getPendingMultiQuestionState } = await import('../src/features/question-helpers.ts');
+  const { getPendingMultiQuestionState } = await import('../src/features/question-pending.ts');
   const st = getPendingMultiQuestionState('q-text-capture');
   assert.ok(st, 'pending 保持武装（终态化仍由最终 keyed 认领负责）');
   assert.equal(st!.cursor, 1, 'cursor 推进到下一题');
@@ -657,8 +630,6 @@ await test('文本作答拦截：多行非 keyed 消费 + 引导；斜杠命令�
       { header: '题2', question: '选一个', options: ['a', 'b'] },
     ],
     1000,
-    undefined,
-    'sequential',
   );
   // 整单形态但某题留空（典型：粘贴手打模板没填完）→ 消费 + 回执要求补全，
   // 不成轮（空值行会被框架的行序兜底捡成字面量「N:」静默收下）
@@ -692,8 +663,6 @@ await test('文本作答拦截：带前导空白的文本命令不被当成答�
       { header: '题2', question: '选一个', options: ['a', 'b'] },
     ],
     1000,
-    undefined,
-    'sequential',
   );
   // 「 /new 」规范化后是命令 ⇒ 不得被当成 ask_user 的答案消费掉
   const spaced = makeC2CMsgAndCtx({
@@ -1025,7 +994,6 @@ await test('挂起 ask_user 的整单答案在 turn 运行中立即被消费并�
     [{ header: '题1', question: '选一个', options: ['a', 'b'] }],
     200, // 短 TTL：cleanup timer 不悬挂测试进程
     undefined,
-    'sequential',
     'qqbot:test:USER_ASK',
   );
   const answer = makeC2CMsgAndCtx({

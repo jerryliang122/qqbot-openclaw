@@ -88,7 +88,7 @@ const {
   resetC2CAbortLedgerForTest,
 } = await import('../src/features/c2c-abort-ledger.ts');
 const { resolveCommandAuthorizationAsync, evaluateInboundCommandIntake } = await import('../src/features/command-intake.ts');
-const { registerPendingSingleQuestion } = await import('../src/features/question-helpers.ts');
+const { registerPendingSingleQuestion } = await import('../src/features/question-pending.ts');
 
 // ── 测试基础设施（对齐 inbound-debounce.test.ts）──
 

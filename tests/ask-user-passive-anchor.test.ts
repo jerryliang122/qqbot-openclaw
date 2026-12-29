@@ -46,7 +46,7 @@ const { registerGateway, unregisterGateway } = await import('../src/outbound/out
 const { _resetAdaptersCache } = await import('../src/adapter/resolve.ts');
 const { clearQuotaCache, registerMsgIdWindow } = await import('../src/features/quota-manager.ts');
 const { cacheMsgId, clearMsgIdCache } = await import('../src/features/msgid-cache.ts');
-const { registerPendingMultiQuestion, registerPendingSingleQuestion, findPendingSingleQuestionByConversation } = await import('../src/features/question-helpers.ts');
+const { registerPendingMultiQuestion, registerPendingSingleQuestion, findPendingSingleQuestionByConversation } = await import('../src/features/question-pending.ts');
 const { handleInteraction } = await import('../src/gateway/event-handlers.ts');
 
 // ── 测试基础设施（沿用 dispatch-lifecycle.test.ts 的形态）──
@@ -387,25 +387,8 @@ await test('c2c 多题：只发第 1 题（PR2 顺序发题），带同一 msgId
   assert.ok(!body.includes('第 2/2 题'), '首卡不得含第 2 题（顺序发题）');
 });
 
-await test('群聊多题：旧路径仍一次发出全部题卡（零回归）', async () => {
-  clearQuotaCache();
-  const messageId = 'M_MULTI_GROUP';
-  const sent = await deliverAskUser(MULTI_QUESTION_PAYLOAD, {
-    messageId,
-    scope: 'group',
-    targetId: 'GROUP_1',
-  });
-  assert.equal(sent.length, 2, `群聊旧路径应发 2 张题卡，实际 ${sent.length}`);
-  assert.ok(
-    sent.every((s) => s.opts?.msgId === messageId),
-    '每张题卡都应挂同一个显式锚点',
-  );
-  assert.ok(
-    sent.every((s) => s.opts?.passiveOnly === true),
-    '每张题卡首尝试都应 passiveOnly',
-  );
-  assert.ok(sent.every((s) => !!s.opts?.keyboard), '每张题卡都应带 keyboard');
-});
+// 「群聊多题一次发全部题卡」用例已随群聊 legacy ask_user 路径删除：
+// 群聊没有 ask_user 工具，ask_user 投递路径仅 c2c（reply-delivery 群聊不进 deliverAskUser）。
 
 // ── 3. 锚点不可用 → 降级主动 ──
 
@@ -512,35 +495,8 @@ await test('状态回执（已记录 1/2）挂同一锚点', async () => {
   }
 });
 
-await test('确认卡（全部答完）挂同一锚点 + keyboard', async () => {
-  clearQuotaCache();
-  const messageId = 'M_CONFIRM_1';
-  registerMsgIdWindow({ accountId: ACCOUNT_ID, msgId: messageId, scope: 'c2c', receivedAt: Date.now() });
-  const { sent, gw } = installFakeGateway();
-  registerPendingMultiQuestion(
-    ACCOUNT_ID,
-    QID,
-    'c2c',
-    'USER_123',
-    [{ header: '甲', question: '第一题？', options: ['a1', 'a2'] }],
-    undefined,
-    messageId,
-  );
-  try {
-    await handleInteraction(
-      makeInteractionEvent(`qqbot:qm:${QID}:0:1`),
-      makeAccount(),
-      makeFakeRuntime(),
-      fakeLog,
-      async () => {},
-    );
-    assert.equal(sent.length, 1, `应发一张确认卡，实际 ${sent.length}`);
-    assert.equal(sent[0]!.opts?.msgId, messageId, '确认卡应复用登记时的锚点');
-    assert.ok(sent[0]!.opts?.keyboard, '确认卡必须带 keyboard');
-  } finally {
-    unregisterGateway(ACCOUNT_ID, gw);
-  }
-});
+// 「确认卡（全部答完）挂同一锚点」用例已随群聊 legacy ask_user 路径删除：
+// c2c 顺序发题答齐即插件直提（提交回执口径见 ask-user-multi-sequential.test.ts）。
 
 await test('未登记锚点的 pending ⇒ 回执走主动（无 msg_id）', async () => {
   clearQuotaCache();

@@ -53,12 +53,14 @@ const {
   registerPendingMultiQuestion,
   retirePendingMultiQuestion,
   findPendingSingleQuestionByConversation,
+  findPendingMultiQuestionByConversation,
   markSingleQuestionSubmitting,
   markSingleQuestionSubmitFailed,
   getPendingSingleQuestionState,
   markSingleQuestionResolved,
   isPendingAskUserSessionOwner,
-} = await import('../src/features/question-helpers.ts');
+} = await import('../src/features/question-pending.ts');
+const { recordSequentialAnswer } = await import('../src/features/question-sequential.ts');
 const { setMultiQuestionSubmitterForTest, setClaimTimeoutForTest } = await import('../src/features/question-submit.ts');
 const { enqueueC2CInboundMessage, resetC2CInboundDebouncersForTest, flushAllC2CInboundDebouncers } = await import('../src/features/inbound-debounce.ts');
 
@@ -248,7 +250,6 @@ function armMultiPending(opts: { sessionKey?: string; senderId?: string } = {}) 
     ],
     30_000,
     undefined,
-    'sequential',
     opts.sessionKey,
   );
   return qid;
@@ -367,19 +368,25 @@ await fresh('带附件 ⇒ 不接管，照旧转发框架', async () => {
   }
 });
 
-await fresh('多题 pending 在场 ⇒ 单题捕获不介入（多题拦截层优先）', async () => {
-  armMultiPending();
+await fresh('统一 conversation 索引：同会话登记单题 ⇒ 多题 pending 退役（一会话一单）', async () => {
+  const multiQid = armMultiPending();
   armPending({ sessionKey: 'qqbot:test:USER_SINGLE' });
   installFakeSubmitter();
   try {
-    const { handled, forwarded } = await fireEnqueue({ content: '第一题的答案', messageId: 'M_S5' });
-    assert.equal(handled, true, '多题拦截层接管（记为当前题答案）');
-    assert.equal(forwarded, false, '不得转发框架');
-    assert.equal(submitCalls.length, 0, '未答齐不得提交（多题流程活着）');
-    assert.ok(
-      findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', SENDER),
-      '单题 pending 未被单题捕获层动过',
+    assert.equal(
+      findPendingMultiQuestionByConversation(ACCOUNT_ID, 'c2c', SENDER),
+      undefined,
+      '多题 pending 必须被同会话的单题登记顶掉（统一 store：同一会话同一时刻只有一单）',
     );
+    assert.equal(
+      recordMultiAnswer(multiQid).status,
+      'terminal',
+      '被顶掉的多题按 terminal 静默忽略（旧卡片点不动）',
+    );
+    const { handled, forwarded } = await fireEnqueue({ content: '单题的答案', messageId: 'M_S5' });
+    assert.equal(handled, true, '单题拦截层接管');
+    assert.equal(forwarded, false, '不得转发框架');
+    assert.equal(submitCalls.length, 1, '单题直提一次');
   } finally {
     retirePendingMultiQuestion(`ask_${'d'.repeat(32)}`);
     uninstallFakeSubmitter();
@@ -544,13 +551,22 @@ group('6. 红线守卫');
 
 await test('直提只走官方认领通道，不合成入站消息', async () => {
   const { readFileSync } = await import('node:fs');
-  const src = readFileSync(new URL('../src/features/inbound-debounce.ts', import.meta.url), 'utf-8');
-  // 单题直提段不得构造入站事件（只允许既有 enqueue 入口本身）
-  const singleSection = src.slice(
-    src.indexOf('function planSingleQuestionTextCapture'),
-    src.indexOf('export async function enqueueC2CInboundMessage'),
+  // 单题直提 planner 已迁到 question-inbound.ts：该文件不得构造入站事件
+  //（合成入站 = steer 进挂起 run，红线）
+  const src = readFileSync(new URL('../src/features/question-inbound.ts', import.meta.url), 'utf-8');
+  assert.ok(
+    src.includes('function planSingleQuestionTextCapture'),
+    '前置：单题直提 planner 应在该文件',
   );
-  assert.ok(!/enqueueC2CInboundMessage\s*\(/.test(singleSection), '单题直提不得合成入站消息');
+  assert.ok(!/enqueueC2CInboundMessage\s*\(/.test(src), '单题直提不得合成入站消息');
+  const debounceSrc = readFileSync(new URL('../src/features/inbound-debounce.ts', import.meta.url), 'utf-8');
+  // 入队口保持**单一** textCapture 早退分支（c2c-arrival-order 唯一 await 守卫的载体）
+  const earlyBranch = debounceSrc.slice(
+    debounceSrc.indexOf('export async function enqueueC2CInboundMessage'),
+    debounceSrc.indexOf('const cfg = (getAdapters'),
+  ).split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
+  assert.ok(earlyBranch.includes('await textCapture.capture();'), '早退分支必须仍是 await textCapture.capture()');
+  assert.equal((earlyBranch.match(/await /g) ?? []).length, 1, '早退分支内只允许这一个 await（剥注释后）');
   const submitSrc = readFileSync(new URL('../src/features/question-submit.ts', import.meta.url), 'utf-8');
   assert.ok(submitSrc.includes('claimPendingAgentQuestionAnswer'), '提交必须走框架官方认领通道');
   assert.ok(
@@ -720,6 +736,10 @@ await fresh('首尾空白与换行逐字保留', async () => {
     uninstallFakeSubmitter();
   }
 });
+
+function recordMultiAnswer(questionId: string): { status: string } {
+  return recordSequentialAnswer(questionId, 0, 0);
+}
 
 function retirePendingSingleFor(targetId: string): void {
   const pending = findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', targetId);

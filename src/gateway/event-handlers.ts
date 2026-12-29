@@ -22,20 +22,18 @@ import {
   getQuestionGatewayRuntime,
   parseQuestionButtonData,
   parseMultiQuestionButtonData,
-  recordMultiQuestionTap,
-  recordSequentialAnswer,
+} from '../features/question-payload.js';
+import {
   getPendingMultiQuestionState,
   findPendingMultiQuestionByConversation,
-  buildSequentialFullAnswerDraft,
   markMultiQuestionResolveFailed,
   markSingleQuestionResolved,
-  getPendingMultiQuestions,
-  getPendingMultiQuestionAnchor,
-  buildMultiQuestionAnswerText,
-  formatMultiQuestionConfirmCard,
-  buildMultiQuestionConfirmKeyboard,
-  type MultiQuestionAnswer,
-} from '../features/question-helpers.js';
+  getPendingQuestionAnchor,
+} from '../features/question-pending.js';
+import {
+  recordSequentialAnswer,
+  buildSequentialFullAnswerDraft,
+} from '../features/question-sequential.js';
 import { sendSequentialQuestionCard, submitSequentialAnswers } from '../features/question-flow.js';
 import { recordKnownUser } from '../features/proactive.js';
 import { cacheMsgId } from '../features/msgid-cache.js';
@@ -49,7 +47,7 @@ import { resolveGroupConfigFromAccount, resolveGroupConfigKey, resolveGroupPolic
 import { getPackageVersion } from '../utils/pkg-version.js';
 import { getOpenClawVersion } from '../bot-instance.js';
 import { sendQuestionMessage } from '../outbound/question-send.js';
-import type { ParsedMultiQuestionAction } from '../features/question-helpers.js';
+import type { ParsedMultiQuestionAction } from '../features/question-payload.js';
 
 /**
  * 群成员昵称接入（平台 20261116 起在群消息下发事件的 author 中新增
@@ -130,11 +128,9 @@ export async function handleMessage(
     });
 
     // ── 多问题 ask_user 的最终答案不在此拦截 ──
-    // c2c 顺序发题：答案由入队口的拦截层消费并直提（见 inbound-debounce.ts
-    // 的 planSequentialTextCapture），本层不碰。
-    // 群聊 legacy：确认卡的指令按钮代发（或用户手打）的 "1: 3\n2: 1" 是
-    // 真实用户消息，必须原样放行走框架原生 keyed 文本认领；任何拦截都会
-    // 破坏认领链路。
+    // c2c 顺序发题：答案由入队口的拦截层消费并直提（见 question-inbound.ts
+    // 的 planQuestionTextCapture），本层不碰。群聊没有 ask_user 工具，
+    // 不存在群聊 ask_user 答案路径。
 
     // ── 入站防抖/合批 ──
     // 私聊：同一发送者在防抖窗口内的连续消息合并为一次 dispatch（文件 +
@@ -543,13 +539,10 @@ async function handleQuestion(
 
 // ── 多问题按钮处理（ask_user questions >= 2）──
 // 框架对多问题记录没有单题按钮解析通道（resolveOption 仅支持单问题），
-// 这里按题缓冲点选。两条路径：
-// - **c2c 顺序发题**（`mode === 'sequential'`）：逐题发卡、逐题收集，
-//   全部答齐后由插件**组合整单文本**并调框架官方认领通道
-//   （`claimPendingAgentQuestionAnswer`）整单 resolve——用户聊天里不再
-//   出现 `1: 3\n2: 1` 的机器气泡；
-// - **群聊 legacy**：所有题卡一次发出 + 集齐后确认卡（指令按钮代发真实
-//   用户消息，走框架原生的 keyed 文本认领通道）。
+// 这里按题缓冲点选。仅 **c2c 顺序发题**：逐题发卡、逐题收集，全部答齐后
+// 由插件**组合整单文本**并调框架官方认领通道（`claimPendingAgentQuestionAnswer`）
+// 整单 resolve——用户聊天里不再出现 `1: 3\n2: 1` 的机器气泡。
+// 群聊没有 ask_user 工具，legacy 多题发卡 / 确认卡路径已整体移除。
 //
 // 注意两条红线（都出过生产事故，勿回退）：
 // 1. 不要程序化提交**答案内容**（插件没有 `operator.questions` scope，
@@ -565,9 +558,9 @@ async function handleMultiQuestionTap(
   log: PluginLogger,
 ): Promise<void> {
   const operatorId = resolveOperatorId(event);
-  const scope: 'group' | 'c2c' = event.group_openid ? 'group' : 'c2c';
-  const peerId = (scope === 'group' ? event.group_openid : event.user_openid) ?? '';
-  if (!peerId) return; // 缺少会话定位信息，无法回执或发确认卡
+  const scope = 'c2c' as const;
+  const peerId = event.user_openid ?? '';
+  if (!peerId) return; // 缺少会话定位信息，无法回执或续卡
 
   log.info(
     `[question] multi tap id=${parsed.questionId} q=${parsed.questionIndex + 1} opt=${parsed.optionIndex + 1} operator=${shortId(operatorId)}`,
@@ -597,166 +590,80 @@ async function handleMultiQuestionTap(
     return;
   }
 
-  // ── c2c 顺序发题（PR2）──
-  // 点选只**收集**答案（框架要求整单齐备，见 issue #93 根因 2），下一张
-  // 题卡由这里续发；**全部答齐时直接提交**——插件组合整单文本并调框架
-  // 官方认领通道（`claimPendingAgentQuestionAnswer`），不再依赖客户端
-  // 代发机器文本。
-  const state = getPendingMultiQuestionState(parsed.questionId);
-  if (state?.mode === 'sequential') {
-    const result = recordSequentialAnswer(
-      parsed.questionId,
-      parsed.questionIndex,
-      parsed.optionIndex,
-    );
-    if (result.status === 'terminal') {
-      // pending 已终态（已提交 / 已被框架结束）⇒ **静默忽略**。
-      // 平台会重推 interaction 事件，回执会造成对用户刷屏。
-      log.info(`[question] sequential tap ignored (terminal) id=${parsed.questionId}`);
-      return;
-    }
-    if (result.status === 'resolving') {
-      // 正在提交（框架认领 await 未返回）⇒ 这一单**不再收答案**
-      // （否则会覆盖正在提交的那份答案）。回执告知用户在途，
-      // 别让他对着「没反应的卡片」反复点。
-      log.info(`[question] sequential tap ignored (resolving) id=${parsed.questionId}`);
-      await sendMultiQuestionFeedback(event, account, '正在提交答案，请稍候', log, parsed.questionId);
-      return;
-    }
-    if (result.status !== 'ok') {
-      log.info(`[question] sequential tap ignored id=${parsed.questionId} status=${result.status}`);
-      await sendMultiQuestionFeedback(event, account, '该问题已提交或已过期', log, parsed.questionId);
-      return;
-    }
-    const nextState = getPendingMultiQuestionState(parsed.questionId);
-    if (!nextState) return;
+  // ── c2c 顺序发题：点选只**收集**答案（框架要求整单齐备，见 issue #93
+  // 根因 2），下一张题卡由这里续发；**全部答齐时直接提交**——插件组合整单
+  // 文本并调框架官方认领通道，不依赖客户端代发机器文本。
+  const result = recordSequentialAnswer(
+    parsed.questionId,
+    parsed.questionIndex,
+    parsed.optionIndex,
+  );
+  if (result.status === 'terminal') {
+    // pending 已终态（已提交 / 已被框架结束）⇒ **静默忽略**。
+    // 平台会重推 interaction 事件，回执会造成对用户刷屏。
+    log.info(`[question] sequential tap ignored (terminal) id=${parsed.questionId}`);
+    return;
+  }
+  if (result.status === 'resolving') {
+    // 正在提交（框架认领 await 未返回）⇒ 这一单**不再收答案**
+    // （否则会覆盖正在提交的那份答案）。回执告知用户在途，
+    // 别让他对着「没反应的卡片」反复点。
+    log.info(`[question] sequential tap ignored (resolving) id=${parsed.questionId}`);
+    await sendMultiQuestionFeedback(event, account, '正在提交答案，请稍候', log, parsed.questionId);
+    return;
+  }
+  if (result.status !== 'ok') {
+    log.info(`[question] sequential tap ignored id=${parsed.questionId} status=${result.status}`);
+    await sendMultiQuestionFeedback(event, account, '该问题已提交或已过期', log, parsed.questionId);
+    return;
+  }
+  const nextState = getPendingMultiQuestionState(parsed.questionId);
+  if (!nextState) return;
 
-    // 全部答齐 ⇒ 组合 + 提交（不再发卡）
-    if (nextState.answers.size === nextState.questions.length) {
-      await submitSequentialAnswers({
-        state: nextState,
-        account,
-        to: formatQuestionTarget(scope, peerId),
-        log,
-      });
-      return;
-    }
-
-    // 发卡前二次复查：期间可能已被另一条入站（或并发点选）提交掉了 ⇒
-    // 续卡会成为「已作废的卡片」（按钮点不动、看着莫名其妙）⇒ 不发。
-    // `findPendingMultiQuestionByConversation` 对终态 / 提交中 / 已过期都返回
-    // undefined ⇒ 一并覆盖「已被提交」与「正在提交」两种情况。
-    const armed = findPendingMultiQuestionByConversation(account.accountId, scope, peerId);
-    if (!armed || armed.questionId !== parsed.questionId) {
-      log.info(`[question] sequential card skipped (no longer armed) id=${parsed.questionId}`);
-      return;
-    }
-
-    const cardResult = await sendSequentialQuestionCard({
+  // 全部答齐 ⇒ 组合 + 提交（不再发卡）
+  if (nextState.answers.size === nextState.questions.length) {
+    await submitSequentialAnswers({
       state: nextState,
-      index: result.nextIndex,
       account,
       to: formatQuestionTarget(scope, peerId),
       log,
     });
-    if (cardResult.error) {
-      // 续卡发送失败必须回执（镜像旧确认卡口径，评审 F1）：否则用户点选后
-      // 石沉大海——中间题卡正文不含 keyed 手打格式，没有自救入口。回执带
-      // 全量手打草稿（已答填值、未答留空）；回执本身尽力而为（发送可能
-      // 仍在失败，sendMultiQuestionFeedbackText 内部吞错仅 DEBUG 留痕）。
-      await sendMultiQuestionFeedbackText(
-        scope,
-        peerId,
-        account,
-        `⚠️ 下一题发送失败，请稍后重新点选重试；或直接回复完整答案`
-          + `（每行「题号: 答案」，选项填序号）：\n`
-          + buildSequentialFullAnswerDraft(nextState.answers, nextState.questions.length),
-        log,
-        parsed.questionId,
-      );
-    }
     return;
   }
 
-  // ── 群聊旧形态：全部题卡 + 集齐后的确认卡 ──
-  const tap = recordMultiQuestionTap(parsed.questionId, parsed.questionIndex, parsed.optionIndex);
+  // 发卡前二次复查：期间可能已被另一条入站（或并发点选）提交掉了 ⇒
+  // 续卡会成为「已作废的卡片」（按钮点不动、看着莫名其妙）⇒ 不发。
+  // `findPendingMultiQuestionByConversation` 对终态 / 提交中 / 已过期都返回
+  // undefined ⇒ 一并覆盖「已被提交」与「正在提交」两种情况。
+  const armed = findPendingMultiQuestionByConversation(account.accountId, scope, peerId);
+  if (!armed || armed.questionId !== parsed.questionId) {
+    log.info(`[question] sequential card skipped (no longer armed) id=${parsed.questionId}`);
+    return;
+  }
 
-  if (tap.status === 'unknown' || tap.status === 'terminal') {
-    log.info(`[question] multi tap ignored id=${parsed.questionId} status=${tap.status}`);
-    await sendMultiQuestionFeedback(event, account, '该问题已提交或已过期', log, parsed.questionId);
-    return;
-  }
-  if (tap.status === 'resolving') {
-    log.debug(`[question] multi tap dropped while resolving id=${parsed.questionId}`);
-    return;
-  }
-  if (tap.status === 'buffered') {
-    const pendingTitles = tap.pendingQuestions.map((q) => q.header);
-    log.info(`[question] multi buffered id=${parsed.questionId} answered=${tap.answeredCount}/${tap.total}`);
-    await sendMultiQuestionFeedback(
-      event,
+  const cardResult = await sendSequentialQuestionCard({
+    state: nextState,
+    index: result.nextIndex,
+    account,
+    to: formatQuestionTarget(scope, peerId),
+    log,
+  });
+  if (cardResult.error) {
+    // 续卡发送失败必须回执（评审 F1）：否则用户点选后石沉大海——中间题卡
+    // 正文不含 keyed 手打格式，没有自救入口。回执带全量手打草稿（已答填值、
+    // 未答留空）；回执本身尽力而为（发送可能仍在失败，sendMultiQuestionFeedbackText
+    // 内部吞错仅 DEBUG 留痕）。
+    await sendMultiQuestionFeedbackText(
+      scope,
+      peerId,
       account,
-      `✅ 已记录 ${tap.answeredCount}/${tap.total}\n还剩：${pendingTitles.join('、')}`,
+      `⚠️ 下一题发送失败，请稍后重新点选重试；或直接回复完整答案`
+        + `（每行「题号: 答案」，选项填序号）：\n`
+        + buildSequentialFullAnswerDraft(nextState.answers, nextState.questions.length),
       log,
       parsed.questionId,
     );
-    return;
   }
-  // 按钮点选路径不会产生 nomatch（选项序号来自键盘本身）
-  if (tap.status !== 'complete') return;
-
-  // complete：发确认卡，由用户一键代发真实答案消息
-  await sendMultiQuestionConfirmCard(
-    parsed.questionId,
-    tap.answers,
-    scope,
-    peerId,
-    account,
-    log,
-  );
-}
-
-/**
- * 集齐后发确认卡。正文按题展示已选内容，键盘带两个指令按钮：
- * 「✅ 提交」（enter=true，客户端自动以用户身份发出答案文本）与
- * 「✏️ 改一改」（填入输入框，用户编辑后手动发送）。
- * 发出后复位 resolving 锁——用户可以继续点选修改答案，再拿到新确认卡。
- *
- * 出站走**被动回复**：锚点 = 登记 pending 时记下的本轮 inbound msg_id
- * （与问题卡同一个锚点）——不耗每日主动预算，用户关闭「允许主动发送」
- * 时也能收到；锚点不可用（TTL 过期 / 平台判死）时自动降级为主动。
- */
-async function sendMultiQuestionConfirmCard(
-  questionId: string,
-  answers: ReadonlyMap<number, MultiQuestionAnswer>,
-  scope: 'c2c' | 'group',
-  peerId: string,
-  account: ResolvedQQBotAccount,
-  log: PluginLogger,
-): Promise<void> {
-  const answerText = buildMultiQuestionAnswerText(answers);
-  const questions = getPendingMultiQuestions(questionId);
-  const cardText = questions
-    ? formatMultiQuestionConfirmCard(questions, answers)
-    : `**✅ 答案确认**\n\n${answerText}`;
-
-  const result = await sendQuestionMessage({
-    account,
-    accountId: account.accountId,
-    to: formatQuestionTarget(scope, peerId),
-    text: cardText,
-    keyboard: buildMultiQuestionConfirmKeyboard(answerText) as never,
-    anchorMsgId: getPendingMultiQuestionAnchor(questionId),
-    log,
-  }).catch((err) => ({ error: err instanceof Error ? err.message : String(err) }));
-  // 复位锁，允许继续改答案（无论发送成功与否——锁的作用是防并发提交）
-  markMultiQuestionResolveFailed(questionId);
-  if (result.error) {
-    log.error(`[question] confirm card send error id=${questionId}: ${result.error}`);
-    await sendMultiQuestionFeedbackText(scope, peerId, account, '⚠️ 提交卡发送失败，请直接文字回复答案', log, questionId);
-    return;
-  }
-  log.info(`[question] confirm card sent id=${questionId} answers=${JSON.stringify(answerText)}`);
 }
 
 /** 尽力而为的状态回执，失败仅记日志不影响主流程 */
@@ -767,14 +674,13 @@ async function sendMultiQuestionFeedback(
   log?: PluginLogger,
   questionId?: string,
 ): Promise<void> {
-  const scope = event.group_openid ? 'group' as const : 'c2c' as const;
-  const targetId = event.group_openid ?? event.user_openid;
+  const targetId = event.user_openid;
   if (!targetId) return;
-  await sendMultiQuestionFeedbackText(scope, targetId, account, text, log, questionId);
+  await sendMultiQuestionFeedbackText('c2c', targetId, account, text, log, questionId);
 }
 
 async function sendMultiQuestionFeedbackText(
-  scope: 'c2c' | 'group',
+  scope: 'c2c',
   targetId: string,
   account: ResolvedQQBotAccount,
   text: string,
@@ -782,7 +688,7 @@ async function sendMultiQuestionFeedbackText(
   questionId?: string,
 ): Promise<void> {
   // 锚点 = pending 登记的本轮 inbound msg_id（无锚点 ⇒ 主动发送）
-  const anchorMsgId = questionId ? getPendingMultiQuestionAnchor(questionId) : undefined;
+  const anchorMsgId = questionId ? getPendingQuestionAnchor(questionId) : undefined;
   try {
     const result = await sendQuestionMessage({
       account,
@@ -801,9 +707,9 @@ async function sendMultiQuestionFeedbackText(
   }
 }
 
-/** ask_user 出站目标串（与 dispatch 的 qualifiedTarget 同构） */
-function formatQuestionTarget(scope: 'c2c' | 'group', targetId: string): string {
-  return scope === 'group' ? `qqbot:group:${targetId}` : `qqbot:c2c:${targetId}`;
+/** ask_user 出站目标串（与 dispatch 的 qualifiedTarget 同构，仅 c2c） */
+function formatQuestionTarget(scope: 'c2c', targetId: string): string {
+  return `qqbot:c2c:${targetId}`;
 }
 
 const CHANNEL_VER = getPackageVersion();

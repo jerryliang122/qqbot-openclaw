@@ -3,16 +3,14 @@
  *
  * 覆盖：
  * - parseSingleQuestionPrompt：单题框架文本反解（含失败路径）
- * - formatQuestionCard：单题版式逐字断言 + 多题版式回归（与迁移前一致）
- * - buildQuestionOptionKeyboard：单题按钮结构 + 多题按钮回归
+ * - formatQuestionCard：单题版式逐字断言 + 多题版式回归
+ * - buildQuestionOptionKeyboard：单题按钮结构 + 顺序发题多题按钮回归
  */
 import { strict as assert } from 'node:assert';
 import {
   parseSingleQuestionPrompt,
   formatQuestionCard,
-  formatMultiQuestionCard,
   buildQuestionOptionKeyboard,
-  buildMultiQuestionKeyboard,
   buildButtonLabel,
   estimateLabelWidth,
 } from '../src/features/question-card.js';
@@ -348,17 +346,16 @@ test('单题按钮：短标签一行放满', () => {
   assert.equal(keyboard.content!.rows[0].buttons.length, 2);
 });
 
-console.log('\n=== 5. 多题回归（迁移后输出必须逐字不变）===');
+console.log('\n=== 5. 多题正文（variant=multi，顺序发题首卡 / 兜底重渲共用）===');
 
-test('formatMultiQuestionCard：与迁移前一致', () => {
-  const card = formatMultiQuestionCard(
+test('formatQuestionCard(variant=multi)：加粗序号 + 完整选项与描述，剥 (Recommended)', () => {
+  const card = formatQuestionCard(
     {
       header: '硬功夫方向',
       question: '往哪边补？',
       options: ['调研/方案 (Recommended) - 搜索、分析', '数据/文档'],
     },
-    0,
-    2,
+    { variant: 'multi', index: 0, total: 2 },
   );
   assert.ok(card.includes('第 1/2 题'));
   assert.ok(card.includes('硬功夫方向'));
@@ -369,11 +366,10 @@ test('formatMultiQuestionCard：与迁移前一致', () => {
   assert.ok(card.includes('👇 点下方按钮作答'));
 });
 
-test('formatMultiQuestionCard：isOther 题带「✍️ 其他」提示（逐字）', () => {
-  const card = formatMultiQuestionCard(
+test('formatQuestionCard(variant=multi)：isOther 题带文字作答提示（逐字）', () => {
+  const card = formatQuestionCard(
     { header: '乙', question: '第二题？', options: ['b1', 'b2'], isOther: true },
-    1,
-    2,
+    { variant: 'multi', index: 1, total: 2 },
   );
   assert.equal(
     card,
@@ -391,36 +387,6 @@ test('formatMultiQuestionCard：isOther 题带「✍️ 其他」提示（逐字
       '选项不合适？点「✍️ 其他」后输入，或直接回复 "2: 你的答案"',
     ].join('\n'),
   );
-});
-
-test('formatQuestionCard(variant=multi) 与 formatMultiQuestionCard 逐字一致', () => {
-  const def = { header: '甲', question: '第一题？', options: ['a1', 'a2'], isOther: true };
-  assert.equal(
-    formatQuestionCard(def, { variant: 'multi', index: 0, total: 3 }),
-    formatMultiQuestionCard(def, 0, 3),
-  );
-});
-
-test('buildMultiQuestionKeyboard：与迁移前一致（结构 + 按钮数据）', () => {
-  const keyboard = buildMultiQuestionKeyboard(QID, 1, {
-    header: '乙',
-    question: '第二题？',
-    options: ['b1', 'b2'],
-    isOther: true,
-  });
-  const buttons = keyboard.content!.rows.flatMap((r) => r.buttons);
-  assert.equal(buttons.length, 3);
-  assert.equal(buttons[0].id, 'q1_0');
-  assert.equal(buttons[0].render_data!.label, '① b1');
-  assert.equal(buttons[0].render_data!.visited_label, '已选');
-  assert.equal(buttons[0].action!.data, `qqbot:qm:${QID}:1:0`);
-  assert.equal(buttons[0].group_id, 'question-1');
-  const other = buttons[2]!;
-  assert.equal(other.id, 'q1_other');
-  assert.equal(other.render_data!.label, '✍️ 其他');
-  assert.equal(other.action!.type, 2);
-  assert.equal(other.action!.data, '2: ');
-  assert.equal(other.action!.enter, false);
 });
 
 test('buildButtonLabel：剥 (Recommended) / 超宽截断（与迁移前一致）', () => {

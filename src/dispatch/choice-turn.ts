@@ -2,7 +2,7 @@ import { resolvePrivateRoute } from '../features/session-switching.js';
 import type { PluginRuntime } from 'openclaw/plugin-sdk';
 import { getAdapters } from '../adapter/resolve.js';
 import { resolveQQBotAccount } from '../config.js';
-import { findMultiQuestionEntryByConversation, findPendingSingleQuestionByConversation } from '../features/question-helpers.js';
+import { findMultiQuestionEntryByConversation, findPendingSingleQuestionByConversation } from '../features/question-pending.js';
 import { resolveVisibleRepliesMode } from '../features/room-event.js';
 import { resolveQqbotAccessPolicy } from '../middleware/access-policy.js';
 import { runWithRequestContext } from '../request-context.js';

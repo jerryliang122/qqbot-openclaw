@@ -44,7 +44,7 @@ import {
 import { buildIngressPayload, decodeIngressPayload, rebuildIngressMember } from '../src/features/ingress-payload.js';
 import { dispatchToOpenClaw, readChannelAdmission, resolveCommandIntakeSource } from '../src/dispatch/dispatch.js';
 import { isBypassGroupItem } from '../src/features/group-inbound-shared.js';
-import { markSingleQuestionResolved, registerPendingSingleQuestion } from '../src/features/question-helpers.js';
+import { markSingleQuestionResolved, registerPendingSingleQuestion } from '../src/features/question-pending.js';
 import { _resetAdaptersCache } from '../src/adapter/resolve.js';
 import { registerGateway } from '../src/outbound/outbound-service.js';
 

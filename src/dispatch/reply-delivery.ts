@@ -4,7 +4,7 @@ import type { PluginLogger } from '../utils/plugin-logger.js';
 import { handleStreamBoundary, type StreamingController } from '../outbound/streaming-controller.js';
 import type { ProgressCardPublisher } from '../outbound/progress-card-publisher.js';
 import { sendText } from '../outbound/outbound-service.js';
-import { isAskUserPayload, isNonSingleAskUserPayload } from '../features/question-helpers.js';
+import { isAskUserPayload, isNonSingleAskUserPayload } from '../features/question-payload.js';
 import { sendMedia } from '../outbound/media-send.js';
 import { deliverReply, resolveMediaUrls, type DeliverPayload, type DeliverInfo, type DeliverContext } from '../outbound/deliver-pipeline.js';
 import { filterDeliveredMedia, forwardMediaUrls } from '../outbound/media-forward.js';
@@ -261,11 +261,12 @@ export function createReplyDelivery(options: ReplyDeliveryOptions) {
     }
 
     // 题卡失败时必须让 block 正文穿过流式早退，保留原有去重和结算路径。
+    // ask_user 题卡路径**仅 c2c**：群聊若异常收到 askUser payload，按普通
+    // payload 走原投递路径（不建 pending、不渲染题卡）。
     const candidate = payload as Parameters<typeof isAskUserPayload>[0];
-    if (text && (isAskUserPayload(candidate) || isNonSingleAskUserPayload(candidate))) {
+    if (text && !isGroup && (isAskUserPayload(candidate) || isNonSingleAskUserPayload(candidate))) {
       const outcome = await deliverAskUser({
         ask: candidate.channelData.askUser, text, account, peerId,
-        scope: isGroup ? 'group' : 'c2c',
         to: qualifiedTarget, anchorMsgId: replyToId, sessionKey,
         signal: combinedAbortSignal, stream: streamingController, log: dlog,
         onStreamSend: () => { delivery.unobserved = true; },

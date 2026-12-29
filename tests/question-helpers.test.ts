@@ -1,44 +1,53 @@
 /**
- * question-helpers 单元测试
+ * question payload / pending / 单题回退键盘 单元测试
+ *
+ * （原 question-helpers.test.ts；`question-helpers.ts` 已拆分为
+ * `question-payload.ts`（payload 契约）/ `question-pending.ts`（统一
+ * pending store）/ `question-sequential.ts`（顺序状态机）——群聊 legacy
+ * 路径（确认卡 / recordMultiQuestionTap / buildMultiQuestionAnswerText /
+ * formatMultiQuestionCard / buildMultiQuestionKeyboard）随群聊 ask_user
+ * 路径移除，相关用例一并删除。）
  */
 import { strict as assert } from 'node:assert';
 import {
   buildQuestionKeyboard,
-  buildMultiQuestionKeyboard,
-  buildButtonLabel,
-  buildMultiQuestionAnswerText,
-  buildMultiQuestionConfirmKeyboard,
-  formatMultiQuestionConfirmCard,
-  estimateLabelWidth,
-  formatMultiQuestionCard,
-  getPendingMultiQuestions,
-  splitOptionLabel,
   parseQuestionButtonData,
   parseMultiQuestionButtonData,
   parseMultiQuestionPrompt,
   isAskUserPayload,
   isNonSingleAskUserPayload,
+} from '../src/features/question-payload.js';
+import {
+  estimateLabelWidth,
+  splitOptionLabel,
+  buildButtonLabel,
+} from '../src/features/question-card.js';
+import {
   registerPendingMultiQuestion,
-  recordMultiQuestionTap,
   findPendingMultiQuestionByConversation,
   markMultiQuestionResolved,
   markMultiQuestionResolveFailed,
+  markMultiQuestionSubmitting,
   registerPendingSingleQuestion,
   findPendingSingleQuestionByConversation,
   markSingleQuestionResolved,
-  type MultiQuestionAnswer,
-} from '../src/features/question-helpers.js';
+  getPendingMultiQuestionState,
+} from '../src/features/question-pending.js';
+import {
+  recordSequentialAnswer,
+  recordSequentialTextAnswer,
+} from '../src/features/question-sequential.js';
 
-/** 把 complete 结果的答案快照渲染成 "题号: 值" 文本便于断言（选项序号 1-based） */
-function answerSnapshotText(result: {
-  answers: ReadonlyMap<number, MultiQuestionAnswer>;
-}): string {
-  return buildMultiQuestionAnswerText(result.answers);
-}
-
-function test(name: string, fn: () => void) {
+function test(name: string, fn: () => void | Promise<void>) {
   try {
-    fn();
+    const r = fn();
+    if (r instanceof Promise) {
+      return r.then(() => console.log(`  ✅ ${name}`), (err) => {
+        console.error(`  ❌ ${name}`);
+        console.error(`     ${err instanceof Error ? err.message : String(err)}`);
+        process.exitCode = 1;
+      });
+    }
     console.log(`  ✅ ${name}`);
   } catch (err) {
     console.error(`  ❌ ${name}`);
@@ -146,7 +155,7 @@ test('optionValues 含非字符串元素 -> false', () => {
   );
 });
 
-console.log('\n=== 2. buildQuestionKeyboard ===');
+console.log('\n=== 2. buildQuestionKeyboard（单题反解失败回退形态） ===');
 
 test('构建 2 个按钮', () => {
   const keyboard = buildQuestionKeyboard(
@@ -410,7 +419,7 @@ test('普通闲聊文本 -> null', () => {
   assert.equal(parseMultiQuestionPrompt(''), null);
 });
 
-console.log('\n=== 6. 标签截断 / 宽度估算 / 卡片格式 ===');
+console.log('\n=== 6. 标签截断 / 宽度估算 ===');
 
 test('estimateLabelWidth：汉字 2、ASCII 1', () => {
   assert.equal(estimateLabelWidth('ab'), 2);
@@ -432,80 +441,6 @@ test('buildButtonLabel：超宽截断加省略号', () => {
   const label = buildButtonLabel(long);
   assert.ok(label.endsWith('…'));
   assert.ok(estimateLabelWidth(label) <= 24);
-});
-
-test('formatMultiQuestionCard：正文含加粗序号 + 完整选项与描述，剥 (Recommended)', () => {
-  const card = formatMultiQuestionCard(
-    {
-      header: '硬功夫方向',
-      question: '往哪边补？',
-      options: ['调研/方案 (Recommended) - 搜索、分析', '数据/文档'],
-    },
-    0,
-    2,
-  );
-  assert.ok(card.includes('第 1/2 题'));
-  assert.ok(card.includes('硬功夫方向'));
-  assert.ok(card.includes('往哪边补？'));
-  assert.ok(card.includes('**1.** 调研/方案 —— 搜索、分析'));
-  assert.ok(card.includes('**2.** 数据/文档'));
-  assert.ok(!card.includes('(Recommended)'));
-  assert.ok(card.includes('👇 点下方按钮作答'));
-});
-
-test('formatMultiQuestionCard：isOther 题带文字作答提示', () => {
-  const card = formatMultiQuestionCard(
-    { header: '乙', question: '第二题？', options: ['b1', 'b2'], isOther: true },
-    1,
-    2,
-  );
-  assert.ok(card.includes('✍️ 其他'));
-  assert.ok(card.includes('"2: 你的答案"'));
-});
-
-console.log('\n=== 7. buildMultiQuestionKeyboard（自适应分行 + 其他按钮） ===');
-
-test('短标签：所有选项一行放满，标签带 ①② 序号前缀', () => {
-  const keyboard = buildMultiQuestionKeyboard(MULTI_ID, 0, {
-    header: '甲', question: 'q', options: ['a1', 'a2'],
-  });
-  assert.equal(keyboard.content!.rows.length, 1);
-  assert.equal(keyboard.content!.rows[0].buttons.length, 2);
-  assert.equal(keyboard.content!.rows[0].buttons[0].render_data!.label, '① a1');
-  assert.equal(keyboard.content!.rows[0].buttons[1].render_data!.label, '② a2');
-  assert.equal(keyboard.content!.rows[0].buttons[0].action!.data, `qqbot:qm:${MULTI_ID}:0:0`);
-  assert.equal(keyboard.content!.rows[0].buttons[0].group_id, 'question-0');
-});
-
-test('长标签：自动改为每行 2 个', () => {
-  const longOption = '这是一个足够长的选项名称用来触发分行逻辑展示';
-  const keyboard = buildMultiQuestionKeyboard(MULTI_ID, 0, {
-    header: '甲', question: 'q', options: [longOption, longOption, longOption, longOption],
-  });
-  assert.equal(keyboard.content!.rows.length, 2);
-  assert.equal(keyboard.content!.rows[0].buttons.length, 2);
-  assert.equal(keyboard.content!.rows[1].buttons.length, 2);
-});
-
-test('isOther 题：追加「✍️ 其他」指令按钮（type=2 预填、不自动发送）', () => {
-  const keyboard = buildMultiQuestionKeyboard(MULTI_ID, 1, {
-    header: '乙', question: 'q', options: ['b1', 'b2'], isOther: true,
-  });
-  const allButtons = keyboard.content!.rows.flatMap((r) => r.buttons);
-  const otherButton = allButtons.find((b) => b.id === 'q1_other');
-  assert.ok(otherButton);
-  assert.equal(otherButton.render_data!.label, '✍️ 其他');
-  assert.equal(otherButton.action!.type, 2);
-  assert.equal(otherButton.action!.data, '2: ');
-  assert.equal(otherButton.action!.enter, false);
-  assert.ok(otherButton.action!.unsupport_tips);
-  // 指令按钮不进互斥组
-  assert.equal(otherButton.group_id, undefined);
-  // 选项按钮保持回调型
-  const optionButton = allButtons.find((b) => b.id === 'q1_0');
-  assert.ok(optionButton);
-  assert.equal(optionButton.action!.type, 1);
-  assert.equal(optionButton.action!.data, `qqbot:qm:${MULTI_ID}:1:0`);
 });
 
 console.log('\n=== 7. parseMultiQuestionButtonData ===');
@@ -539,122 +474,71 @@ test('字段数不对 -> null', () => {
   assert.equal(parseMultiQuestionButtonData(`qqbot:qm:${MULTI_ID}:0:1:2`), null);
 });
 
-test('round-trip: buildMultiQuestionKeyboard -> parseMultiQuestionButtonData', () => {
-  const keyboard = buildMultiQuestionKeyboard(MULTI_ID, 0, {
-    header: '甲', question: 'q', options: ['A', 'B'],
-  });
-  const buttons = keyboard.content!.rows.flatMap((r) => r.buttons);
-  for (let i = 0; i < 2; i++) {
-    const data = buttons[i]!.action!.data!;
-    const parsed = parseMultiQuestionButtonData(data);
-    assert.ok(parsed);
-    assert.equal(parsed.questionId, MULTI_ID);
-    assert.equal(parsed.questionIndex, 0);
-    assert.equal(parsed.optionIndex, i);
-  }
-});
-
-console.log('\n=== 8. 多问题暂存 store ===');
+console.log('\n=== 8. 多题 pending store（统一生命周期） ===');
 
 const PARSED_QUESTIONS = parseMultiQuestionPrompt(REAL_TWO_QUESTION_TEXT)!;
-const PARSED_ISOTHER_QUESTIONS = parseMultiQuestionPrompt([
-  'Question for you:',
-  '',
-  '1. 甲', '第一题？', '1. a1', '2. a2', 'Other: reply with your own answer.',
-  '',
-  '2. 乙', '第二题？', '1. b1', '2. b2',
-].join('\n'))!;
 
 function resetPending(questions = PARSED_QUESTIONS): void {
   registerPendingMultiQuestion('test-account', MULTI_ID, 'c2c', 'peer-1', questions);
 }
 
 test('未登记 -> unknown', () => {
-  const result = recordMultiQuestionTap(MULTI_ID, 0, 0);
+  const result = recordSequentialAnswer(MULTI_ID, 0, 0);
   assert.deepEqual(result, { status: 'unknown' });
 });
 
 test('会话索引：登记后可按会话查到，终态后查不到', () => {
   resetPending();
   assert.deepEqual(findPendingMultiQuestionByConversation('test-account', 'c2c', 'peer-1'), { questionId: MULTI_ID });
-  assert.equal(findPendingMultiQuestionByConversation('test-account', 'group', 'peer-1'), undefined);
   // 账号维度隔离：openid 是 per-account 的，他账号同 targetId 查不到
   assert.equal(findPendingMultiQuestionByConversation('other-account', 'c2c', 'peer-1'), undefined);
   markMultiQuestionResolved(MULTI_ID);
   assert.equal(findPendingMultiQuestionByConversation('test-account', 'c2c', 'peer-1'), undefined);
 });
 
-test('逐题缓冲 -> 集齐后 complete 并携带答案快照', () => {
+test('逐题点选推进（顺序发题状态机）', () => {
   resetPending();
-
-  const first = recordMultiQuestionTap(MULTI_ID, 0, 2);
-  assert.equal(first.status, 'buffered');
-  if (first.status === 'buffered') {
-    assert.equal(first.answeredCount, 1);
-    assert.equal(first.total, 2);
-    assert.equal(first.pendingQuestions.length, 1);
-    assert.equal(first.pendingQuestions[0].header, '最近烦心');
-  }
-
-  const second = recordMultiQuestionTap(MULTI_ID, 1, 0);
-  assert.equal(second.status, 'complete');
-  if (second.status === 'complete') {
-    // 第 1 题选第 3 项；第 2 题选第 1 项
-    assert.equal(answerSnapshotText(second), '1: 3\n2: 1');
-    assert.deepEqual(second.answers.get(0), { optionIndex: 2 });
-    assert.deepEqual(second.answers.get(1), { optionIndex: 0 });
-  }
-
+  assert.equal(recordSequentialAnswer(MULTI_ID, 0, 2).status, 'ok');
+  assert.equal(getPendingMultiQuestionState(MULTI_ID)!.cursor, 1);
+  assert.equal(recordSequentialAnswer(MULTI_ID, 1, 0).status, 'ok');
+  assert.equal(getPendingMultiQuestionState(MULTI_ID)!.cursor, 1, '末题 cursor 钳制');
   // 提交后为终态
   markMultiQuestionResolved(MULTI_ID);
-  assert.equal(recordMultiQuestionTap(MULTI_ID, 0, 0).status, 'terminal');
+  assert.equal(recordSequentialAnswer(MULTI_ID, 0, 0).status, 'terminal');
 });
 
 test('同题重复点选，最后一次为准', () => {
   resetPending();
-  recordMultiQuestionTap(MULTI_ID, 0, 0);
-  recordMultiQuestionTap(MULTI_ID, 0, 1);
-  const second = recordMultiQuestionTap(MULTI_ID, 1, 1);
-  assert.equal(second.status, 'complete');
-  if (second.status === 'complete') {
-    assert.equal(answerSnapshotText(second), '1: 2\n2: 2');
-  }
+  recordSequentialAnswer(MULTI_ID, 0, 0);
+  recordSequentialAnswer(MULTI_ID, 0, 1);
+  const state = getPendingMultiQuestionState(MULTI_ID)!;
+  assert.deepEqual(state.answers.get(0), { optionIndex: 1 });
 });
 
-test('乱序作答也按题序输出', () => {
+test('提交锁：齐备前置锁 / resolving / 释放后可重取', () => {
   resetPending();
-  recordMultiQuestionTap(MULTI_ID, 1, 3);
-  const first = recordMultiQuestionTap(MULTI_ID, 0, 0);
-  assert.equal(first.status, 'complete');
-  if (first.status === 'complete') {
-    assert.equal(answerSnapshotText(first), '1: 1\n2: 4');
-  }
-});
-
-test('complete 后 resolving 期间的新点选 -> resolving', () => {
-  resetPending();
-  assert.equal(recordMultiQuestionTap(MULTI_ID, 0, 0).status, 'buffered');
-  assert.equal(recordMultiQuestionTap(MULTI_ID, 1, 0).status, 'complete');
-  assert.equal(recordMultiQuestionTap(MULTI_ID, 0, 1).status, 'resolving');
-});
-
-test('派发失败复位后可再次触发 complete', () => {
-  resetPending();
-  recordMultiQuestionTap(MULTI_ID, 0, 0);
-  assert.equal(recordMultiQuestionTap(MULTI_ID, 1, 0).status, 'complete');
+  assert.equal(markMultiQuestionSubmitting(MULTI_ID), true, '未终态 ⇒ 可取锁');
+  assert.equal(recordSequentialAnswer(MULTI_ID, 0, 0).status, 'resolving', '提交中不收答案');
+  assert.equal(markMultiQuestionSubmitting(MULTI_ID), false, '已持有 ⇒ false');
   markMultiQuestionResolveFailed(MULTI_ID);
-  // 重新点选任一题（已齐）再次 complete，且取最后一次选择
-  const retry = recordMultiQuestionTap(MULTI_ID, 1, 1);
-  assert.equal(retry.status, 'complete');
-  if (retry.status === 'complete') {
-    assert.equal(answerSnapshotText(retry), '1: 1\n2: 2');
-  }
+  assert.equal(recordSequentialAnswer(MULTI_ID, 0, 0).status, 'ok', '释放后照常推进');
 });
 
 test('索引越界 -> unknown', () => {
   resetPending();
-  assert.equal(recordMultiQuestionTap(MULTI_ID, 5, 0).status, 'unknown');
-  assert.equal(recordMultiQuestionTap(MULTI_ID, 0, 9).status, 'unknown');
+  assert.equal(recordSequentialAnswer(MULTI_ID, 5, 0).status, 'unknown');
+  assert.equal(recordSequentialAnswer(MULTI_ID, 0, 9).status, 'unknown');
+});
+
+test('文本作答：压平单行 / 末题 complete', () => {
+  resetPending();
+  assert.equal(recordSequentialTextAnswer(MULTI_ID, '就选\na 吧').status, 'ok');
+  assert.equal(
+    (getPendingMultiQuestionState(MULTI_ID)!.answers.get(0) as { text: string }).text,
+    '就选 a 吧',
+    '多行压平为单行',
+  );
+  assert.equal(recordSequentialTextAnswer(MULTI_ID, '第二个答案').status, 'complete');
 });
 
 test('TTL 过期 -> unknown', async () => {
@@ -662,79 +546,12 @@ test('TTL 过期 -> unknown', async () => {
   const TTL_ID = 'ask_ffffffffffffffffffffffffffffffff';
   registerPendingMultiQuestion('test-account', TTL_ID, 'c2c', 'peer-ttl', PARSED_QUESTIONS, 5);
   await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(recordMultiQuestionTap(TTL_ID, 0, 0).status, 'unknown');
-  assert.equal(getPendingMultiQuestions(TTL_ID), null);
+  assert.equal(recordSequentialAnswer(TTL_ID, 0, 0).status, 'unknown');
+  assert.equal(getPendingMultiQuestionState(TTL_ID), null);
   assert.equal(findPendingMultiQuestionByConversation('test-account', 'c2c', 'peer-ttl'), undefined);
 });
 
-console.log('\n=== 9. 确认卡答案文本 ===');
-
-test('答案快照 -> keyed 文本（数字选项 1-based，按题序）', () => {
-  const answers = new Map<number, MultiQuestionAnswer>([
-    [1, { optionIndex: 0 }],
-    [0, { optionIndex: 2 }],
-  ]);
-  assert.equal(buildMultiQuestionAnswerText(answers), '1: 3\n2: 1');
-});
-
-test('isOther 自由文本按原文进入 keyed 文本', () => {
-  const answers = new Map<number, MultiQuestionAnswer>([
-    [0, { text: '我想自己写答案' }],
-    [1, { optionIndex: 0 }],
-  ]);
-  assert.equal(buildMultiQuestionAnswerText(answers), '1: 我想自己写答案\n2: 1');
-});
-
-console.log('\n=== 10. 确认卡（正文 + 指令按钮） ===');
-
-test('确认卡正文按题展示已选标签', () => {
-  resetPending();
-  const questions = getPendingMultiQuestions(MULTI_ID)!;
-  const answers = new Map<number, MultiQuestionAnswer>([
-    [0, { optionIndex: 2 }],
-    [1, { optionIndex: 0 }],
-  ]);
-  const text = formatMultiQuestionConfirmCard(questions, answers);
-  assert.ok(text.startsWith('**✅ 答案确认**'));
-  assert.ok(text.includes(`**1.** ${PARSED_QUESTIONS[0]!.header}：`));
-  assert.ok(text.includes(`**2.** ${PARSED_QUESTIONS[1]!.header}：`));
-  // 第 1 题第 3 项的标签应出现在正文里
-  assert.ok(text.includes(splitOptionLabel(PARSED_QUESTIONS[0]!.options[2]!)));
-});
-
-test('确认卡正文：isOther 文本答案原样展示，未答题标注', () => {
-  resetPending();
-  const questions = getPendingMultiQuestions(MULTI_ID)!;
-  const text = formatMultiQuestionConfirmCard(
-    questions,
-    new Map<number, MultiQuestionAnswer>([[0, { text: '自由内容' }]]),
-  );
-  assert.ok(text.includes(`**1.** ${PARSED_QUESTIONS[0]!.header}：自由内容`));
-  assert.ok(text.includes(`**2.** ${PARSED_QUESTIONS[1]!.header}：（未作答）`));
-});
-
-test('确认卡键盘：两个指令按钮携带完整答案文本', () => {
-  const kb = buildMultiQuestionConfirmKeyboard('1: 3\n2: 1');
-  const rows = kb.content.rows;
-  assert.equal(rows.length, 1);
-  const [submit, edit] = rows[0]!.buttons;
-  assert.equal(submit!.render_data.label, '✅ 提交');
-  assert.equal(submit!.action.type, 2);
-  assert.equal(submit!.action.data, '1: 3\n2: 1');
-  assert.equal(submit!.action.enter, true);
-  assert.equal(edit!.render_data.label, '✏️ 改一改');
-  assert.equal(edit!.action.type, 2);
-  assert.equal(edit!.action.data, '1: 3\n2: 1');
-  assert.equal(edit!.action.enter, false);
-});
-
-test('getPendingMultiQuestions：未登记 -> null，登记后返回题目定义', () => {
-  assert.equal(getPendingMultiQuestions('ask_00000000000000000000000000000000'), null);
-  resetPending();
-  assert.equal(getPendingMultiQuestions(MULTI_ID)!.length, 2);
-});
-
-console.log('\n=== 11. 单问题 pending store（PR1）===');
+console.log('\n=== 9. 单题 pending store ===');
 
 const SINGLE_ID = 'ask_11111111111111111111111111111111';
 
@@ -750,7 +567,6 @@ test('登记后可按会话查到；清理后查不到', () => {
 test('账号维度隔离：openid 是 per-account 的，他账号同 targetId 查不到', () => {
   registerPendingSingleQuestion('test-account', SINGLE_ID, 'c2c', 'peer-1');
   assert.equal(findPendingSingleQuestionByConversation('other-account', 'c2c', 'peer-1'), undefined);
-  assert.equal(findPendingSingleQuestionByConversation('test-account', 'group', 'peer-1'), undefined);
   markSingleQuestionResolved(SINGLE_ID);
 });
 

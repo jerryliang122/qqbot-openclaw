@@ -10,6 +10,19 @@
 
 ## [未发布]
 
+### 变更
+
+- **`ask_user` 重构为 c2c only：群聊 legacy ask_user 路径整体移除**。群聊没有 `ask_user` 工具（框架按会话面授予工具），不为群聊维护 ask_user 路径。移除的机制：群聊多题「一次发全部题卡」的发卡分支、多题「确认卡」（`✅ 提交` / `✏️ 改一改` 指令按钮代发 keyed 文本）、`recordMultiQuestionTap` 等群聊点选缓冲路径、群入站的「multi pending 在场 ⇒ 合批旁路」分支、多题 pending 的 `legacy`/`sequential` 形态字段（只保留 c2c sequential）。群聊异常收到 askUser payload 时按普通 payload 走原投递路径（不建 pending、不渲染题卡）；群聊其他功能（入站队列、合批、派发、取消、命令）不受影响。
+
+### 重构
+
+- **single + multi 的 ask_user pending 生命周期统一**：原先单题与多题各自维护一套 pending store（4 个 Map、各自 TTL / 提交锁 / 清理逻辑），现收敛为 `src/features/question-pending.ts` 的一个统一 store——一个 `PendingAsk` 判别联合（`kind: 'single' | 'multi'`）+ 三张共享索引（`pendingAskQuestions` / `pendingAskByConversation` / `pendingAskBySession`），所有退出路径（resolve / retire / TTL 清理 / cleanup timer）统一走内部 `dropPending`（清 entry、清两条索引、clearTimeout）。
+  - **TTL 统一为 70min**（框架 `ask_user` timeoutSeconds 可由模型指定、clamp 上限 3600s，投递 payload 拿不到 `timeoutSeconds`/`expiresAtMs`，只能按上限 + 10min 投递余量兜底）——多题 TTL 此前是 25min，`timeoutSeconds > 15min` 的多题会在框架侧仍等答案时被插件提前清掉 pending（同类 bug，随本次统一修复）。
+  - **提交锁统一**：single/multi 都用同一对 `mark*QuestionSubmitting` / `mark*ResolveFailed`（此前多题叫 `resolving`、单题叫 `submitting`，语义相同、命名分叉）。
+  - **索引清理收口**：`markMultiQuestionResolved` / `retirePendingMultiQuestion` 现在同样清掉 conversation 与 session 两条索引（此前 `markMultiQuestionResolved` 漏清 session 索引）；多题终态后条目保留到 TTL ⇒ 旧卡片点选按 terminal 静默忽略（而不是 unknown）。统一 conversation 索引 ⇒ 一个会话同一时刻只有一单 pending，single/multi 互顶（后登记的退役先登记的，对齐框架「一个 session 只挂一道题」）。
+  - **模块拆分**：`question-helpers.ts` 删除，职责拆到 `question-payload.ts`（payload 判定 / 按钮回调解析 / gateway runtime / 单题回退键盘）、`question-pending.ts`（统一 pending store）、`question-sequential.ts`（多题顺序状态机与 keyed 文本纯函数）、`question-inbound.ts`（c2c 入队口的文本作答拦截 planner，多题优先 `??` 单题；`inbound-debounce.ts` 保持「单一 `await textCapture.capture()` 早退分支」——`tests/c2c-arrival-order.test.ts` 的源码级守卫不变）。
+  - 守卫同步：`tests/question-pending-shared.test.ts`（新 3 key + 双实例 + 索引清理回归）、`tests/shared-module-state.test.ts`（key 清单）、`tests/ask-user-multi-sequential.test.ts`（新增「多题默认 TTL 覆盖框架上限：25min / 65min 仍可用、70min 后过期」回归）；所有红线断言（不代替用户作答、不合成入站、提交只走官方认领通道、归属校验、日志脱敏、唯一 await 守卫）逐条保留、未弱化。
+
 ### 修复
 
 - **单题 `ask_user` 的纯文本作答改为插件直提（仅私聊）**。此前用户不点按钮、直接回复文本时，插件只做防抖旁路并原样转发框架，答案认领完全依赖框架入站认领——该链路有多个会**静默失败**的闸门（requester principal / tool-authority 指纹不匹配、`messageInjectionDisposition`、无挂起记录等），一旦不满足，答案被排队到挂起的 `ask_user` run 之后 ⇒ 问题一直挂到超时（默认 15min）且用户收不到任何反馈。现在与多题同款走框架官方认领通道 `claimPendingAgentQuestionAnswer({ sessionKey, text })`（`question-submit.ts` 的别名 `submitQuestionAnswerText`）：插件只**搬运**用户真实输入（**原样**，不压平、不改写），不合成入站消息、不代替用户作答。

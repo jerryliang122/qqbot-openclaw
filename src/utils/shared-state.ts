@@ -10,7 +10,7 @@
  *   实例注册表为空，主动发送全部报 `Bot "<accountId>" not running`；
  * - `src/features/ingress-batcher.ts` 的幂等守卫（issue #147 B2）——守卫分裂，
  *   同一批群消息被判「未派发过」⇒ 重复派发；
- * - `src/features/question-helpers.ts` 的 ask_user 待答 pending（issue #147 B2）
+ * - `src/features/question-pending.ts` 的 ask_user 待答 pending（issue #147 B2）
  *   ——按钮回调 / 文字答案进了另一实例 ⇒ 用户作答丢失。
  *
  * **修法**：把状态挂到 `globalThis[Symbol.for('openclaw-qqbot.<key>')]`——
