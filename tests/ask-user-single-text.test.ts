@@ -57,9 +57,22 @@ const {
   markSingleQuestionSubmitFailed,
   getPendingSingleQuestionState,
   markSingleQuestionResolved,
+  isPendingAskUserSessionOwner,
+  _setSingleQuestionRegisteredAtForTest,
+  SINGLE_QUESTION_CLAIM_WINDOW_MS,
 } = await import('../src/features/question-helpers.ts');
-const { setMultiQuestionSubmitterForTest } = await import('../src/features/question-submit.ts');
-const { enqueueC2CInboundMessage, resetC2CInboundDebouncersForTest } = await import('../src/features/inbound-debounce.ts');
+const { setMultiQuestionSubmitterForTest, setClaimTimeoutForTest } = await import('../src/features/question-submit.ts');
+const { enqueueC2CInboundMessage, resetC2CInboundDebouncersForTest, flushAllC2CInboundDebouncers } = await import('../src/features/inbound-debounce.ts');
+
+/** 防抖 flush timer 是 unref 的：等待依赖 flush 的入队 promise 时挂 ref 心跳 */
+async function keepAlive<T>(p: Promise<T>): Promise<T> {
+  const heartbeat = setInterval(() => {}, 50);
+  try {
+    return await p;
+  } finally {
+    clearInterval(heartbeat);
+  }
+}
 
 const ACCOUNT_ID = 'test-account';
 const SENDER = 'USER_SINGLE';
@@ -90,7 +103,13 @@ function installFakeSubmitter(impl?: typeof submitImpl): void {
 function uninstallFakeSubmitter(): void {
   setMultiQuestionSubmitterForTest(null);
   submitCalls = [];
+  submitLogArmed = false;
 }
+
+// 评审 3 用：日志陷阱开关（提交器 claim 成功后武装，log.info 抛错）
+let submitLogArmed = false;
+function armSubmitLogTrap(): void { submitLogArmed = true; }
+function disarmSubmitLogTrap(): void { submitLogArmed = false; }
 
 // ── 测试基础设施 ──
 
@@ -137,15 +156,16 @@ function makeFakeRuntime(counters?: { inboundRuns: number }) {
   } as any;
 }
 
-function makeMsgAndCtx(opts: { content: string; messageId: string; attachments?: unknown[] }) {
+function makeMsgAndCtx(opts: { content: string; messageId: string; attachments?: unknown[]; senderId?: string }) {
+  const senderId = opts.senderId ?? SENDER;
   const msg = {
     kind: 'c2c',
     messageId: opts.messageId,
     content: opts.content,
-    senderId: SENDER,
+    senderId,
     senderName: 'Tester',
     attachments: opts.attachments ?? [],
-    replyTarget: { scope: 'c2c', targetId: SENDER },
+    replyTarget: { scope: 'c2c', targetId: senderId },
     timestamp: Date.now(),
   } as any;
   const ctx = {
@@ -194,7 +214,8 @@ async function fireEnqueue(opts: {
   content: string;
   messageId: string;
   attachments?: unknown[];
-}) {
+  senderId?: string;
+}, log: any = fakeLog) {
   _resetAdaptersCache();
   const { msg, ctx } = makeMsgAndCtx(opts);
   const counters = { inboundRuns: 0 };
@@ -202,7 +223,7 @@ async function fireEnqueue(opts: {
   const { sent, gw } = installFakeGateway();
   const account = makeAccount();
   try {
-    const handled = await enqueueC2CInboundMessage(ctx, msg, account, runtime, fakeLog);
+    const handled = await enqueueC2CInboundMessage(ctx, msg, account, runtime, log);
     return { handled, forwarded: counters.inboundRuns > 0, sent };
   } finally {
     unregisterGateway(ACCOUNT_ID, gw);
@@ -213,16 +234,16 @@ function makeQuestionId(seed: string): string {
   return `ask_${seed.padEnd(32, '0').slice(0, 32).replace(/[^a-f0-9]/g, '0')}`;
 }
 
-function armPending(opts: { sessionKey?: string; qid?: string } = {}) {
+function armPending(opts: { sessionKey?: string; qid?: string; senderId?: string } = {}) {
   const qid = opts.qid ?? makeQuestionId(Math.random().toString(16).slice(2));
-  registerPendingSingleQuestion(ACCOUNT_ID, qid, 'c2c', SENDER, 30_000, 'M_ANCHOR', opts.sessionKey);
+  registerPendingSingleQuestion(ACCOUNT_ID, qid, 'c2c', opts.senderId ?? SENDER, 30_000, 'M_ANCHOR', opts.sessionKey);
   return qid;
 }
 
-function armMultiPending() {
+function armMultiPending(opts: { sessionKey?: string; senderId?: string } = {}) {
   const qid = `ask_${'d'.repeat(32)}`;
   registerPendingMultiQuestion(
-    ACCOUNT_ID, qid, 'c2c', SENDER,
+    ACCOUNT_ID, qid, 'c2c', opts.senderId ?? SENDER,
     [
       { header: '甲', question: 'q1', options: ['a1', 'a2'] },
       { header: '乙', question: 'q2', options: ['b1', 'b2'] },
@@ -230,6 +251,7 @@ function armMultiPending() {
     30_000,
     undefined,
     'sequential',
+    opts.sessionKey,
   );
   return qid;
 }
@@ -538,6 +560,206 @@ await test('直提只走官方认领通道，不合成入站消息', async () =>
     '单题直提复用多题提交器（同一官方通道）',
   );
 });
+
+// ── 7. PR #285 评审修复 ──
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+group('7. 评审 1a：同 session 旧 pending 退役（dmScope=main 共享 session）');
+
+await fresh('同 sessionKey 登记新单题 ⇒ 旧单题退役、旧用户文本不直提、照旧转发', async () => {
+  // A 登记单题 pending（sessionKey=S）；随后 B 在同一 session（S）发起新题
+  const qidA = armPending({ sessionKey: 'qqbot:test:shared-session', senderId: 'PEER_A' });
+  armPending({ sessionKey: 'qqbot:test:shared-session', senderId: 'PEER_B' });
+  installFakeSubmitter();
+  try {
+    assert.equal(
+      findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', 'PEER_A'),
+      undefined,
+      'A 的陈旧 pending 必须被退役',
+    );
+    assert.ok(
+      findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', 'PEER_B'),
+      'B 的 pending 武装',
+    );
+    const pendingFire = fireEnqueue({ content: 'A 的迟到答案', messageId: 'M_R1', senderId: 'PEER_A' });
+    await sleep(20); // 等入队落入防抖缓冲
+    const heartbeat = setInterval(() => {}, 50);
+    try {
+      await flushAllC2CInboundDebouncers();
+    } finally {
+      clearInterval(heartbeat);
+    }
+    const { forwarded } = await pendingFire;
+    assert.equal(submitCalls.length, 0, 'A 的文本不得直提（会命中 B 的新题）');
+    assert.equal(forwarded, true, '照旧走原路径转发');
+  } finally {
+    uninstallFakeSubmitter();
+    retirePendingSingleFor('PEER_B');
+  }
+});
+
+await fresh('同 sessionKey 登记**多题** pending ⇒ 旧单题退役、不直提', async () => {
+  const qidA = armPending({ sessionKey: 'qqbot:test:shared-session-2', senderId: 'PEER_A' });
+  const multiQid = armMultiPending({ sessionKey: 'qqbot:test:shared-session-2', senderId: 'PEER_B' });
+  installFakeSubmitter();
+  try {
+    assert.equal(
+      findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', 'PEER_A'),
+      undefined,
+      'A 的单题 pending 必须被多题登记退役',
+    );
+    const pendingFire = fireEnqueue({ content: 'A 的迟到答案', messageId: 'M_R2', senderId: 'PEER_A' });
+    await sleep(20);
+    const heartbeat = setInterval(() => {}, 50);
+    try {
+      await flushAllC2CInboundDebouncers();
+    } finally {
+      clearInterval(heartbeat);
+    }
+    const { forwarded } = await pendingFire;
+    assert.equal(submitCalls.length, 0, '不得直提');
+    assert.equal(forwarded, true, '照旧转发');
+    assert.ok(
+      isPendingAskUserSessionOwner('qqbot:test:shared-session-2', multiQid),
+      'session 索引归属新多题',
+    );
+    void qidA;
+  } finally {
+    uninstallFakeSubmitter();
+    retirePendingMultiQuestion(multiQid);
+  }
+});
+
+group('7b. 评审 1b：直提资格窗口（框架默认问题超时 900s）');
+
+await fresh('窗口内照旧直提', async () => {
+  armPending({ sessionKey: 'qqbot:test:USER_SINGLE' });
+  installFakeSubmitter();
+  try {
+    const { forwarded } = await fireEnqueue({ content: '窗口内答案', messageId: 'M_R3' });
+    assert.equal(submitCalls.length, 1, '窗口内必须直提');
+    assert.equal(forwarded, false, '不转发框架');
+  } finally {
+    uninstallFakeSubmitter();
+  }
+});
+
+await fresh('超窗（>900s）⇒ 不接管、照旧转发', async () => {
+  const qid = armPending({ sessionKey: 'qqbot:test:USER_SINGLE' });
+  assert.equal(
+    _setSingleQuestionRegisteredAtForTest(qid, Date.now() - SINGLE_QUESTION_CLAIM_WINDOW_MS - 1000),
+    true,
+    '前置：登记时刻拨到窗口之前',
+  );
+  installFakeSubmitter();
+  try {
+    const { forwarded } = await keepAlive(fireEnqueue({ content: '超窗的答案', messageId: 'M_R4' }));
+    assert.equal(submitCalls.length, 0, '超窗不得直提');
+    assert.equal(forwarded, true, '照旧转发（消息不丢）');
+    // pending 由 dispatch 起点既有逻辑清（新语义：超窗后插件不再管它）
+  } finally {
+    uninstallFakeSubmitter();
+    markSingleQuestionResolved(qid);
+  }
+});
+
+group('7c. 评审 2：认领超时（结果未知）不回落转发');
+
+await fresh('claim 超时后才 resolve(true) ⇒ 不转发、回执超时、pending 武装、无二次 dispatch', async () => {
+  armPending({ sessionKey: 'qqbot:test:USER_SINGLE' });
+  setClaimTimeoutForTest(10);
+  installFakeSubmitter(async () => {
+    // 底层 claim 挂 40ms 才成功——本地 10ms 已判超时（结果未知）
+    await sleep(40);
+    return true;
+  });
+  try {
+    const { forwarded, sent } = await fireEnqueue({ content: '慢答案', messageId: 'M_R5' });
+    assert.equal(submitCalls.length, 1, '只提交一次');
+    assert.equal(forwarded, false, '超时（结果未知）绝不回落转发');
+    const receipt = sent.find((s) => String(s.text).includes('答案提交超时'));
+    assert.ok(receipt, '必须回执超时');
+    assert.ok(
+      findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', SENDER),
+      'pending 保持武装（用户可重试）',
+    );
+    await sleep(60); // 等底层 promise 落地——原答案不得被二次处理/转发
+    const pendingFire = fireEnqueue({ content: '第二条消息', messageId: 'M_R5B' });
+    await sleep(20);
+    const heartbeat = setInterval(() => {}, 50);
+    try {
+      await flushAllC2CInboundDebouncers();
+    } finally {
+      clearInterval(heartbeat);
+    }
+    const { forwarded: forwardedAgain } = await pendingFire;
+    assert.equal(forwardedAgain, false, '新答案仍被接管（pending 武装可重试）');
+    assert.equal(submitCalls.length, 2, '第二次提交来自**新**消息');
+    assert.equal(submitCalls[0]!.text, '慢答案', '第一次提交 = 原答案');
+    assert.equal(submitCalls[1]!.text, '第二条消息', '底层落地不会让原答案被重复提交');
+  } finally {
+    setClaimTimeoutForTest(null);
+    uninstallFakeSubmitter();
+  }
+});
+
+group('7d. 评审 3：成功日志抛错不改变提交结果');
+
+await fresh('claim 返回 true 后 log.info 抛错 ⇒ 仍 submitted（pending 清、不转发、提交一次）', async () => {
+  armPending({ sessionKey: 'qqbot:test:USER_SINGLE' });
+  installFakeSubmitter(async () => {
+    armSubmitLogTrap(); // claim 成功后武装日志陷阱
+    return true;
+  });
+  const captured: string[] = [];
+  const trapLog: any = {
+    info: (m: unknown) => {
+      const line = String(m);
+      captured.push(line);
+      // 只炸提交器内部的成功日志（精确匹配，thunk 自己的日志不炸）
+      if (submitLogArmed && line.startsWith('[question] answer submitted')) throw new Error('logger exploded');
+    },
+    warn: (m: unknown) => { captured.push(String(m)); },
+    error: (m: unknown) => { captured.push(String(m)); },
+    debug: () => {},
+    child: () => trapLog,
+  };
+  try {
+    const { forwarded } = await fireEnqueue({ content: '日志会炸的答案', messageId: 'M_R6' }, trapLog);
+    assert.equal(submitCalls.length, 1, '提交器调用一次');
+    assert.equal(forwarded, false, '绝不因日志抛错而回落转发');
+    assert.equal(
+      findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', SENDER),
+      undefined,
+      'submitted ⇒ pending 已清',
+    );
+  } finally {
+    disarmSubmitLogTrap();
+    uninstallFakeSubmitter();
+  }
+});
+
+group('7e. 评审 4：提交文本原样（含首尾空白）');
+
+await fresh('首尾空白与换行逐字保留', async () => {
+  armPending({ sessionKey: 'qqbot:test:USER_SINGLE' });
+  installFakeSubmitter();
+  try {
+    const answer = '  答案中间  保留空格  \n尾随换行\n';
+    const { forwarded } = await fireEnqueue({ content: answer, messageId: 'M_R7' });
+    assert.equal(submitCalls.length, 1);
+    assert.equal(submitCalls[0]!.text, answer, '提交文本必须与用户输入逐字相同（含首尾空白）');
+    assert.equal(forwarded, false);
+  } finally {
+    uninstallFakeSubmitter();
+  }
+});
+
+function retirePendingSingleFor(targetId: string): void {
+  const pending = findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', targetId);
+  if (pending) markSingleQuestionResolved(pending.questionId);
+}
 
 // ── 汇总 ──
 

@@ -158,7 +158,7 @@ import { assembleBody } from '../dispatch/body-assembler.js';
 import { getAdapters } from '../adapter/resolve.js';
 import { runWithRequestContext } from '../request-context.js';
 import { dispatchToOpenClaw, type DispatchToOpenClawOptions } from '../dispatch/index.js';
-import { findMultiQuestionEntryByConversation, findPendingMultiQuestionByConversation, findPendingSingleQuestionByConversation, getPendingMultiQuestionState, getPendingSingleQuestionState, markSingleQuestionResolved, markSingleQuestionSubmitFailed, markSingleQuestionSubmitting, buildSequentialFullAnswerDraft, containsKeyedAnswerLine, matchFullKeyedAnswer, applyFullKeyedAnswer, recordSequentialTextAnswer } from './question-helpers.js';
+import { findMultiQuestionEntryByConversation, findPendingMultiQuestionByConversation, findPendingSingleQuestionByConversation, getPendingMultiQuestionState, getPendingSingleQuestionState, isPendingAskUserSessionOwner, markSingleQuestionResolved, markSingleQuestionSubmitFailed, markSingleQuestionSubmitting, buildSequentialFullAnswerDraft, containsKeyedAnswerLine, matchFullKeyedAnswer, applyFullKeyedAnswer, recordSequentialTextAnswer, SINGLE_QUESTION_CLAIM_WINDOW_MS } from './question-helpers.js';
 import { sendSequentialQuestionCard, submitSequentialAnswers } from './question-flow.js';
 import { submitQuestionAnswerText } from './question-submit.js';
 import { sendText } from '../outbound/outbound-service.js';
@@ -860,9 +860,11 @@ function planSequentialTextCaptureThunk(params: {
  *   仍可用），**不转发框架**；
  * - 提交进行中（in-flight 锁）⇒ **消费掉** + 回执「请稍候」，**绝不转发
  *   框架**（转发了会排进挂起 run 的 followup 队列，重新制造死锁）；
- * - `already-resolved` / `error` / `unsupported` / 认领超时 ⇒ **不吞消息**：
+ * - `already-resolved` / `error` / `unsupported` ⇒ **不吞消息**：
  *   回落原路径转发框架（`dispatchToOpenClaw`，`runWithRequestContext` 包裹），
- *   `log.warn` 留痕；回落时**不清 pending**（dispatch 起点既有逻辑清）。
+ *   `log.warn` 留痕；回落时**不清 pending**（dispatch 起点既有逻辑清）；
+ *   认领**超时**除外——结果未知（底层 claim 仍可能成功）⇒ 不转发、释放锁、
+ *   保持 pending 武装、回执请重试（防同一答案被处理两次）。
  *
  * **同步规划、异步执行**：决策 + 状态推进（含 in-flight 锁——必须在任何
  * await 之前取）完全同步；出站 / 提交 / 回落封装成 thunk。形态对齐
@@ -907,8 +909,10 @@ function planSingleQuestionTextCaptureThunk(params: {
   log?: PluginLogger;
 }): (() => Promise<void>) | null {
   const { ctx, msg, account, runtime, log } = params;
-  const text = String(msg.content ?? '').trim();
-  if (!text) return null;
+  // 判空用 trim；**提交值用 raw**——原样搬运（含首尾空白），不 trim 不改写
+  //（PR #285 评审 4：trim 会丢首尾空白，框架单题整条文本即答案）。
+  const raw = String(msg.content ?? '');
+  if (!raw.trim()) return null;
 
   // 带附件的消息不捕获（既有语义）：附件价值高于「把它当答案」，
   // 整条消息照旧放行（防抖旁路 → 转发框架）。
@@ -938,6 +942,9 @@ function planSingleQuestionTextCaptureThunk(params: {
   // 无 pending / 无 sessionKey ⇒ 不接管（直提查表键缺失，走原路径）。
   if (!pending || !pending.sessionKey) return null;
 
+  const state = getPendingSingleQuestionState(pending.questionId);
+  if (!state) return null; // 竞态：pending 刚失效 → 走原路径
+
   const dlog = log?.child('inbound-debounce');
   const to = `qqbot:c2c:${msg.replyTarget.targetId}`;
   const replyToId = String(msg.messageId ?? '');
@@ -951,10 +958,9 @@ function planSingleQuestionTextCaptureThunk(params: {
   const keyRef = sessionKeyDigest(pending.sessionKey);
 
   // ── 提交进行中（in-flight 锁已被人持有）──
-  // 消费掉 + 回执「请稍候」，绝不转发框架（挂起记录仍在 ⇒ 转发会排队进
-  // 挂起 run 的 followup 队列）。窗口可达 20s（认领超时）。
-  const state = getPendingSingleQuestionState(pending.questionId);
-  if (!state) return null; // 竞态：pending 刚失效 → 走原路径
+  // **必须先于归属 / 窗口判定**：in-flight 期间一律消费掉 + 回执「请稍候」，
+  // 绝不转发框架（挂起记录仍在 ⇒ 转发会排队进挂起 run 的 followup 队列）。
+  // 窗口可达 20s（认领超时）。
   if (state.submitting) {
     return async () => {
       await bestEffortText('正在提交答案，请稍候——提交完成后可以再发一次。');
@@ -964,13 +970,31 @@ function planSingleQuestionTextCaptureThunk(params: {
     };
   }
 
+  // ── 会话归属校验（评审 1a）──
+  // 私聊默认 `dmScope = main`：不同用户共用 sessionKey。同 session 已登记
+  // 新题（别人的 Q2）时，本条陈旧 pending 必须让位——索引不指向自己 ⇒
+  // 不接管（直提会按 sessionKey 查表命中别人的题）。
+  if (!isPendingAskUserSessionOwner(pending.sessionKey, pending.questionId)) return null;
+
+  // ── 直提资格窗口（评审 1b）──
+  // 框架默认问题超时 900s（`normalizeQuestionTimeoutSeconds` 的 clamp 默认值）；
+  // 超窗后框架侧该题大概率已结束、同 session 可能已换成别人的新题 ⇒
+  // 不接管，走原路径转发（框架自己的入站认领闸门自行裁决）。
+  if (Date.now() - state.registeredAtMs > SINGLE_QUESTION_CLAIM_WINDOW_MS) {
+    dlog?.debug(
+      `[question] single text answer skipped: claim window elapsed id=${pending.questionId} msgId=${msg.messageId}`,
+    );
+    return null;
+  }
+
   // in-flight 锁必须在 **await 之前**取（本函数同步段内，安全）。
   if (!markSingleQuestionSubmitting(pending.questionId)) {
     return null; // 竞态兜底：锁被并发取走 / 刚过期 → 走原路径
   }
 
-  // 提交文本 = 用户真实输入**原样**（不压平、不改写——单题框架侧整条
-  // 文本即答案；多题才压平）。
+  // 提交文本 = 用户真实输入**原样**（含首尾空白，不 trim、不压平、不改写
+  // ——单题框架侧整条文本即答案；多题才压平）。
+  const text = raw;
   //
   // 回落转发（不吞消息）：pending 交给 dispatch 起点既有逻辑清。
   const fallbackDispatch = () =>
@@ -1011,12 +1035,14 @@ function planSingleQuestionTextCaptureThunk(params: {
     }
 
     if (result.status === 'submitted') {
-      // 助手续跑后会自己回话 ⇒ 不发任何回执
+      // 助手续跑后会自己回话 ⇒ 不发任何回执（先清 pending、后日志）
       markSingleQuestionResolved(pending.questionId);
+      dlog?.info(
+        `[question] single text answer submitted id=${pending.questionId} session=${keyRef} msgId=${msg.messageId}`,
+      );
       return;
     }
 
-    // ⚠️ 以下分支一律「先副作用、后日志」：logger 抛错不得吞掉用户消息。
     if (result.status === 'invalid') {
       // 框架拒收 ⇒ 释放锁、pending 保持武装（可重答、按钮仍可用）；
       // 不转发框架（答案语义已被否决，转发只会制造重问循环）。
@@ -1028,7 +1054,22 @@ function planSingleQuestionTextCaptureThunk(params: {
       return;
     }
 
-    // already-resolved / error / unsupported / 认领超时 ⇒ **不吞消息**。
+    // ── 认领**超时 = 结果未知**（评审 2）──
+    // `withTimeout` 只结束本地等待，底层 claim 仍可能成功。此时回落转发
+    // = 同一答案可能被处理两次（直提成功 + 入站再处理一遍）⇒ 不转发：
+    // 释放锁、保持 pending 武装，回执请用户重试。
+    const timeout = result.status === 'error'
+      && (result.error as { timeout?: boolean } | undefined)?.timeout === true;
+    if (timeout) {
+      markSingleQuestionSubmitFailed(pending.questionId);
+      await bestEffortText('答案提交超时，未确认是否送达——请稍后重试一次');
+      dlog?.warn(
+        `[question] single text answer timed out (unconfirmed) id=${pending.questionId} session=${keyRef} msgId=${msg.messageId}`,
+      );
+      return;
+    }
+
+    // already-resolved / error / unsupported ⇒ **不吞消息**。
     markSingleQuestionSubmitFailed(pending.questionId);
     await fallbackDispatch();
     dlog?.warn(

@@ -156,6 +156,22 @@ function describeError(error: unknown): string {
   return String(error);
 }
 
+/**
+ * 安全日志：logger 抛错不得改变提交器的返回状态（PR #285 评审 3）。
+ *
+ * claim 已返回 true 之后若 `log.info` 抛错而异常逃出 try 块，提交器会掉进
+ * error 分支 ⇒ 外层回落转发 ⇒ 同一答案被处理两次。硬保证：
+ * **claim 返回 true ⇒ 一定返回 `{ status: 'submitted' }`**。
+ */
+function safeLog(log: PluginLogger | undefined, fn: () => void): void {
+  if (!log) return;
+  try {
+    fn();
+  } catch {
+    // 日志失败静默——绝不影响提交结果
+  }
+}
+
 // ============ 主入口 ============
 
 /**
@@ -186,7 +202,7 @@ export async function submitMultiQuestionAnswer(params: {
   // 没有 sessionKey ⇒ 无法定位框架的挂起记录（框架查表键缺失）。
   // 不当成「已结束」——它意味着路由解析没给出 key，属于可诊断的失败。
   if (!sessionKey || !sessionKey.trim()) {
-    log?.warn?.('[question] submit skipped: no sessionKey');
+    safeLog(log, () => log?.warn?.('[question] submit skipped: no sessionKey'));
     return { status: 'error', error: new Error('missing sessionKey') };
   }
 
@@ -197,17 +213,17 @@ export async function submitMultiQuestionAnswer(params: {
   try {
     const consumed = await withTimeout(claim({ sessionKey, text }), claimTimeoutMs);
     if (consumed) {
-      log?.info?.(`[question] answer submitted session=${keyRef} chars=${text.length}`);
+      safeLog(log, () => log?.info?.(`[question] answer submitted session=${keyRef} chars=${text.length}`));
       return { status: 'submitted' };
     }
-    log?.info?.(`[question] answer not consumed (already resolved) session=${keyRef}`);
+    safeLog(log, () => log?.info?.(`[question] answer not consumed (already resolved) session=${keyRef}`));
     return { status: 'already-resolved' };
   } catch (err) {
     if (isInvalidAnswerError(err)) {
-      log?.warn?.(`[question] answer rejected as invalid session=${keyRef}: ${describeError(err)}`);
+      safeLog(log, () => log?.warn?.(`[question] answer rejected as invalid session=${keyRef}: ${describeError(err)}`));
       return { status: 'invalid', reason: describeError(err) };
     }
-    log?.error?.(`[question] submit failed session=${keyRef}: ${describeError(err)}`);
+    safeLog(log, () => log?.error?.(`[question] submit failed session=${keyRef}: ${describeError(err)}`));
     return { status: 'error', error: err };
   }
 }

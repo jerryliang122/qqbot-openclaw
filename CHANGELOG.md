@@ -14,10 +14,12 @@
 
 - **单题 `ask_user` 的纯文本作答改为插件直提（仅私聊）**。此前用户不点按钮、直接回复文本时，插件只做防抖旁路并原样转发框架，答案认领完全依赖框架入站认领——该链路有多个会**静默失败**的闸门（requester principal / tool-authority 指纹不匹配、`messageInjectionDisposition`、无挂起记录等），一旦不满足，答案被排队到挂起的 `ask_user` run 之后 ⇒ 问题一直挂到超时（默认 15min）且用户收不到任何反馈。现在与多题同款走框架官方认领通道 `claimPendingAgentQuestionAnswer({ sessionKey, text })`（`question-submit.ts` 的别名 `submitQuestionAnswerText`）：插件只**搬运**用户真实输入（**原样**，不压平、不改写），不合成入站消息、不代替用户作答。
   - **接管条件**：私聊、文本非空、无附件、非斜杠命令（斜杠仍是逃生通道）、该会话有 pending 单题且登记了 `sessionKey`（`deliverAskUser` 现把当轮 `route.sessionKey` 一并登记）；多题 pending 在场时多题拦截层优先。**群聊不登记、不接管，行为不变。**
-  - **结果语义**：`submitted` ⇒ 清 pending、不回执（助手自己续跑）；`invalid` ⇒ 回执「答案没被接受，请按题目要求重新作答」+ pending 保持武装、不转发；提交进行中 ⇒ 消费 + 回执「正在提交答案，请稍候」、**绝不转发**（转发会排进挂起 run 的 followup 队列，重新制造死锁）；`already-resolved` / `error` / `unsupported` / 认领超时 / 意外异常 ⇒ 释放锁并回落原路径转发，**不吞消息**。
-  - **锁与日志顺序**：in-flight 锁在同步段、任何 await 之前取；提交窗口内的意外抛错也必须释放锁（否则该会话后续文本会被「正在提交」吞到 TTL）；各分支一律「先副作用、后日志」——logger 抛错不得吞掉用户消息。
+  - **结果语义**：`submitted` ⇒ 清 pending、不回执（助手自己续跑）；`invalid` ⇒ 回执「答案没被接受，请按题目要求重新作答」+ pending 保持武装、不转发；提交进行中 ⇒ 消费 + 回执「正在提交答案，请稍候」、**绝不转发**（转发会排进挂起 run 的 followup 队列，重新制造死锁）；**认领超时（结果未知）⇒ 不转发**（`withTimeout` 只结束本地等待，底层 claim 仍可能成功，回落转发会让同一答案被处理两次）+ 回执「答案提交超时，未确认是否送达——请稍后重试一次」+ 保持 pending 武装；`already-resolved` / `error` / `unsupported` / 意外异常 ⇒ 释放锁并回落原路径转发，**不吞消息**。
+  - **会话归属与直提资格窗口**（PR #285 评审）：私聊默认 `dmScope = main`，**不同用户共用一个 sessionKey**——A 的题在框架侧超时后，若 B 在同 session 发起新题，A 迟到的文本按 sessionKey 直提会答到 B 的题上。SDK 侧既无 caller 校验版 claim、也无「该题是否仍 pending」的查询接口，故插件侧两道防线：① 新增 session 级归属索引 `pendingAskUserBySession`（single / multi 共用）——任何 ask_user 在某 session 登记时先**退役**同 session 下的其它 pending，捕获前再校验索引仍指向自己；② 直提只在**框架默认问题超时窗口内**（900s，`normalizeQuestionTimeoutSeconds` 的 clamp 默认值）允许，超窗走原路径。**残留**：跨进程 / 跨渠道在同一 session 发起的 ask_user 探测不到（框架共享 session 本身的固有行为）。
+  - **锁与日志顺序**：in-flight 锁在同步段、任何 await 之前取，且**先于归属 / 窗口判定**（in-flight 期间一律消费不转发）；提交窗口内的意外抛错也必须释放锁（否则该会话后续文本会被「正在提交」吞到 TTL）；提交器日志全部走 `safeLog`（**claim 返回 true ⇒ 必然 `submitted`**，logger 抛错不得改变提交结果、不得引发重复转发）；各分支一律「先副作用、后日志」。
+  - **提交文本原样**：判空用 `trim()`，提交值用**原文**（含首尾空白，不 trim / 不压平 / 不改写）。
   - **已知后果**：直提不经入站路径 ⇒ 用户那条答案不作为 user turn 落进会话历史（模型仍通过 `ask_user` 的 tool result 拿到答案），与多题同款。
-  - 守卫：`tests/ask-user-single-text.test.ts`（17 例：登记形状 / 提交锁 / 直提成功 / 无 sessionKey、斜杠、附件、多题在场不接管 / `invalid`、回落、提交中、意外抛错语义 / 答案来源口径 / 红线守卫）。
+  - 守卫：`tests/ask-user-single-text.test.ts`（24 例：登记形状 / 提交锁 / 直提成功 / 无 sessionKey、斜杠、附件、多题在场不接管 / `invalid`、回落、提交中、意外抛错语义 / 同 session 新题顶掉旧单题（同用户与多题两种）/ 900s 窗口内外 / 认领超时不重复处理 / 成功日志抛错仍 `submitted` / 首尾空白逐字保留 / 答案来源口径 / 红线守卫）。
 
 ---
 
