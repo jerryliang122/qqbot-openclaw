@@ -10,7 +10,7 @@
 
 ### 🚀 Current Version: `v10.0.1`
 
-> [v10.0.1 upgrade notes](CHANGELOG.md#1001---2026-12-29) · QQ DM command panels now show `/sessions` and `/switch` when session switching is enabled.
+> [v10.0.1 upgrade notes](CHANGELOG.md#1001---2026-12-29) · QQ DM command panels now show `/sessions` and `/switch`.
 
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![QQ Bot](https://img.shields.io/badge/QQ_Bot-API_v2-red)](https://bot.q.qq.com/wiki/)
@@ -724,7 +724,7 @@ submitted ordinary messages. Settlement by queue state:
 
 #### QQ command panels
 
-When an account connects, the plugin syncs [QQ command panels](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/menu-panel/) for direct and group chats by default. Each panel lists up to 20 commands. Enabling `sessionSwitching.enabled` for an account adds `/sessions` and `/switch` to its DM panel only. Tapping an item fills the input box. Sending the text still requires the usual command permissions. Use `/help` or `/commands` for the full list.
+When an account connects, the plugin syncs [QQ command panels](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/menu-panel/) for direct and group chats by default. Each panel lists up to 20 commands. The bot’s shared DM panel includes `/sessions` and `/switch` even when session switching is off. Using them requires `sessionSwitching.enabled`. The group panel is unchanged. Tapping an item fills the input box. Sending the text still requires the usual command permissions. Use `/help` or `/commands` for the full list.
 
 - Set `channels.qqbot.commandPanel` to `false` for the default account or `channels.qqbot.accounts.<id>.commandPanel` to `false` for a named account. Disabling sync leaves existing panels in place.
 - The plugin updates only the corresponding global panel marked `openclaw-qqbot:auto:c2c` or `openclaw-qqbot:auto:group`. It skips a scope with a manually created global panel or multiple global panels. Targeted panels and custom menus remain untouched.

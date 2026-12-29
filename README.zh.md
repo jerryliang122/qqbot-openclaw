@@ -15,7 +15,7 @@
 
 ### 🚀 当前版本： `v10.0.1`
 
-> [v10.0.1 升级说明](CHANGELOG.md#1001---2026-12-29) · 开启独立会话后，QQ 私聊指令面板会显示 `/sessions` 和 `/switch`。
+> [v10.0.1 升级说明](CHANGELOG.md#1001---2026-12-29) · QQ 私聊指令面板会显示 `/sessions` 和 `/switch`。
 
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![QQ Bot](https://img.shields.io/badge/QQ_Bot-API_v2-red)](https://bot.q.qq.com/wiki/)
@@ -847,7 +847,7 @@ ask_user 答案独立提交，永不误删。
 
 #### QQ 指令面板
 
-账号连接就绪后，插件默认分别同步单聊和群聊的[指令面板](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/menu-panel/)。每个面板最多展示 20 条命令。开启该账号的 `sessionSwitching.enabled` 后，私聊面板会加入 `/sessions` 和 `/switch`，群聊面板保持不变。点击只会把文字填进输入框，发送后仍需通过原有权限检查。完整命令列表可用 `/help` 或 `/commands` 查看。
+账号连接就绪后，插件默认分别同步单聊和群聊的[指令面板](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/menu-panel/)。每个面板最多展示 20 条命令。同一机器人共用全局私聊面板，其中包含 `/sessions` 和 `/switch`。执行时需开启 `sessionSwitching.enabled`，群聊面板保持不变。点击只会把文字填进输入框，发送后仍需通过原有权限检查。完整命令列表可用 `/help` 或 `/commands` 查看。
 
 - 默认账号设置 `channels.qqbot.commandPanel: false` 可停止同步。命名账号单独设置 `channels.qqbot.accounts.<账号名>.commandPanel: false`。关闭后保留线上面板。
 - 插件只更新备注为 `openclaw-qqbot:auto:c2c` 或 `openclaw-qqbot:auto:group` 的对应全局面板。已有手建全局面板或多个全局面板时跳过该场景。指定用户或群的面板和自定义菜单保持原样。

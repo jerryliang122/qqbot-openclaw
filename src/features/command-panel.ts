@@ -90,9 +90,7 @@ function privateSessionItems(items: Item[]): Item[] {
 // 每个网关实例独立持有进度。ready/resumed 重入时不重复写，失败的场景留待下次连接。
 export function createCommandPanelSync(
   api: PanelApi, cfg: OpenClawConfig, log: Pick<PluginLogger, 'info' | 'warn'>,
-  { signal, sessionSwitching = false, loadItems = commandPanelItems }: {
-    signal?: AbortSignal; sessionSwitching?: boolean; loadItems?: typeof commandPanelItems;
-  } = {},
+  signal?: AbortSignal, loadItems = commandPanelItems,
 ) {
   const pending = new Set<Scope>(['c2c', 'group']);
   let busy = false;
@@ -105,7 +103,7 @@ export function createCommandPanelSync(
       for (const scope of pending) {
         if (signal?.aborted) return;
         try {
-          const panelItems = scope === 'c2c' && sessionSwitching ? privateSessionItems(items) : items;
+          const panelItems = scope === 'c2c' ? privateSessionItems(items) : items;
           const action = await syncScope(api, scope, panelItems, signal);
           pending.delete(scope);
           log.info(`[command-panel] ${scope} ${action}`);

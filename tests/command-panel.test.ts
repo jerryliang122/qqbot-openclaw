@@ -4,9 +4,13 @@ import { commandPanelItems, createCommandPanelSync } from '../src/features/comma
 import { resolveQQBotAccount } from '../src/config.js';
 
 const items = [{ type: 'command' as const, name: '/help', desc: 'Help' }];
+const privateItems = [...items,
+  { type: 'command' as const, name: '/sessions', desc: '查看和管理我的会话' },
+  { type: 'command' as const, name: '/switch', desc: '切换已有会话' },
+];
 const empty = { records: [], is_end: true };
 const record = (scope: string) => ({
-  scope, target_type: 'all', panel_id: 'p_123', panel: { remark: 'openclaw-qqbot:auto:' + scope, items },
+  scope, target_type: 'all', panel_id: 'p_123', panel: { remark: 'openclaw-qqbot:auto:' + scope, items: scope === 'c2c' ? privateItems : items },
 });
 
 function fixture(list: (scope: string, cursor?: string) => unknown, signal?: AbortSignal) {
@@ -23,7 +27,7 @@ function fixture(list: (scope: string, cursor?: string) => unknown, signal?: Abo
     async put(path: string, body: unknown) { writes.push(['PUT', path, body]); },
   };
   const log = { info() {}, warn(message: string) { warnings.push(message); } };
-  const sync = createCommandPanelSync(api, {}, log, { signal, loadItems: async () => items });
+  const sync = createCommandPanelSync(api, {}, log, signal, async () => items);
   return { reads, writes, warnings, sync, api, log };
 }
 
@@ -87,29 +91,34 @@ test('列表不完整时禁止写入，重连仅重试失败场景', async () =>
 test('无命令不清空，停止网关后不写入', async () => {
   const controller = new AbortController();
   const f = fixture(() => { controller.abort(); return empty; }, controller.signal);
-  await createCommandPanelSync(f.api, {}, f.log, { loadItems: async () => [] })();
+  await createCommandPanelSync(f.api, {}, f.log, undefined, async () => [])();
   assert.deepEqual(f.reads, []);
   await f.sync();
   assert.deepEqual(f.reads, ['c2c']);
   assert.deepEqual(f.writes, []);
 });
 
-test('私聊预留两个位置、去重，群聊原样保留；关闭后只更新托管私聊面板', async () => {
+test('私聊预留两个位置、去重，群聊原样保留', async () => {
   const full = Array.from({ length: 20 }, (_, i) => ({ ...items[0], name: '/cmd' + i }));
   full[0].name = '/sessions';
   const f = fixture(() => empty);
-  await createCommandPanelSync(f.api, {}, f.log, { sessionSwitching: true, loadItems: async () => full })();
+  await createCommandPanelSync(f.api, {}, f.log, undefined, async () => full)();
   const [dm, group] = f.writes.map((write: any) => write[2].panel);
   const names = dm.items.map((item: any) => item.name);
   assert.equal(names.length, 20);
   assert.equal(new Set(names).size, 20);
   assert.deepEqual(names.slice(-2), ['/sessions', '/switch']);
   assert.deepEqual(group.items, full);
-  const off = fixture(scope => ({ is_end: true, records: [
-    scope === 'c2c' ? { ...record(scope), panel: dm } : record(scope),
-  ] }));
-  await off.sync();
-  assert.deepEqual(off.writes, [['PUT', '/v2/panels/p_123', { panel: record('c2c').panel }]]);
+});
+
+test('升级旧版面板只更新托管私聊指令，群聊不变', async () => {
+  const f = fixture(scope => {
+    const existing = record(scope);
+    existing.panel.items = items;
+    return { is_end: true, records: [existing] };
+  });
+  await f.sync();
+  assert.deepEqual(f.writes, [['PUT', '/v2/panels/p_123', { panel: record('c2c').panel }]]);
 });
 
 test('真实账号启动接线：默认同步两场景，关闭时不访问平台', async () => {
@@ -151,7 +160,7 @@ test('真实账号启动接线：默认同步两场景，关闭时不访问平�
         for (const [, , body] of f.writes as any[]) {
           const names = body.panel.items.map((item: any) => item.name);
           for (const name of ['/sessions', '/switch']) {
-            assert.equal(names.includes(name), enabled && body.scope === 'c2c');
+            assert.equal(names.includes(name), body.scope === 'c2c');
           }
         }
       } finally {

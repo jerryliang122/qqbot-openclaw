@@ -16,7 +16,7 @@
 
 ### 修复
 
-- 开启账号的 `sessionSwitching.enabled` 后，网关连接就绪时会将 `/sessions` 和 `/switch` 同步到 QQ 托管私聊指令面板。关闭独立会话后，下次同步会移除这两项。群聊面板、手建面板和命令权限校验保持不变。
+- 网关就绪时，QQ 托管私聊指令面板常规同步 `/sessions` 和 `/switch`。同一机器人共用全局私聊面板。执行时仍校验命令权限，未开启 `sessionSwitching.enabled` 时提示功能未开启。群聊和手建面板保持不变。
 - `commandPanel: false` 仍会停止同步并保留线上面板。升级后请重启对应账号的网关。
 
 ---

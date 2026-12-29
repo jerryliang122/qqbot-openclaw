@@ -618,7 +618,7 @@ async function dispatchPrepared(
   const authorize = () => authorization ??= checkAuthorization();
   const switching = !isGroup && account.config.sessionSwitching?.enabled === true;
   const command = commandDecision.commandBody;
-  if (switching && msg.kind === 'c2c' && commandDecision.trust.trusted && commandDecision.candidate &&
+  if (!isGroup && msg.kind === 'c2c' && commandDecision.trust.trusted && commandDecision.candidate &&
       command && /^\/(?:sessions|switch)(?:\s|$)/i.test(command)) {
     const reply = await managePrivateSessions(account, cfg, baseRoute, peerId, command,
       async () => (await authorize()).commandAuthorization.frameworkAuthorized

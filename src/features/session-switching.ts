@@ -112,7 +112,8 @@ export async function managePrivateSessions(
   account: ResolvedQQBotAccount, cfg: Config, base: Route, peer: string, command: string,
   authorized: () => Promise<boolean>,
 ): Promise<SessionReply> {
-  if (!account.config.sessionSwitching?.enabled || !await authorized()) return { text: '无权管理此会话。' };
+  if (!await authorized()) return { text: '无权管理此会话。' };
+  if (!account.config.sessionSwitching?.enabled) return { text: '当前机器人未开启私聊多会话，请联系管理员开启 sessionSwitching.enabled。' };
   return withPrivateBinding(account, base, peer, async ({ previous, ownedPrefix, bind, useDefault }) => {
     const { agentId } = base;
     const { resolveStorePath, listSessionEntriesAsync, getSessionEntryAsync } =
