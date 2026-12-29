@@ -17,7 +17,7 @@ const diagnostics: string[] = [];
 const logger = createPluginLogger({
   output: { ...console, debug: (message) => diagnostics.push(message) },
 });
-register({ version: '2026.12.10', config: { current: {} } });
+register({ version: '2026.12.22', config: { current: {} } });
 const missing = getAdapters(getQQBotRuntime(), logger);
 assert.equal(missing.inboundRun, null);
 assert.equal(missing.getConfig, null);
@@ -35,7 +35,7 @@ const config = {
     assert.equal(mutate(this), 'updated');
   },
 };
-register({ version: '2026.12.10', channel: { inbound }, config });
+register({ version: '2026.12.22', channel: { inbound }, config });
 assert.deepEqual(registrations, [qqbotPlugin, qqbotPlugin]);
 const adapters = getAdapters(getQQBotRuntime(), logger);
 assert.notEqual(adapters, missing);

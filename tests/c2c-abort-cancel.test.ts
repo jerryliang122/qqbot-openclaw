@@ -9,7 +9,7 @@
  *    跨发送者 / 已有任务在跑 / 退出清理 / 等待者释放；
  * 4. **fail-closed**：未授权 / 授权异常 / 授权超时 ⇒ A、B、C 全部保留并照常
  *    提交，**无伪造回执**；
- * 5. 触发边界：裸词（`stop` / `停止`）触发取消；引用伪指令、语音转写、
+ * 5. 触发边界：`/stop`触发取消；引用伪指令、语音转写、
  *    附件名、ask_user 交互答案（单题）、问答输入**不**触发取消；
  *    文件/附件、语音消息的取消边界；
  * 6. 中断**不重复执行**（同一消息不得派发两次）、**不阻塞队列**。
@@ -285,7 +285,7 @@ await test('授权成功 ⇒ 只提交中断和 C；A/B 的等待者均结束', 
   installAuthorizedAuthorizer();
   const a = makeC2CMsgAndCtx({ content: 'A 内容', assembledBody: body('A 内容') });
   const b = makeC2CMsgAndCtx({ content: 'B 内容', assembledBody: body('B 内容') });
-  const stop = makeC2CMsgAndCtx({ content: 'stop', assembledBody: body('stop') });
+  const stop = makeC2CMsgAndCtx({ content: '/stop', assembledBody: body('/stop') });
   const c = makeC2CMsgAndCtx({ content: 'C 内容', assembledBody: body('C 内容') });
 
   const pA = fire(scenario, a);
@@ -300,7 +300,7 @@ await test('授权成功 ⇒ 只提交中断和 C；A/B 的等待者均结束', 
   restoreDefaultAuthorizer();
 
   assert.equal(scenario.captured.length, 2, `只应提交中断与 C，实际 ${scenario.captured.length} 次派发`);
-  assert.equal(dispatchedText(scenario.captured[0]!), 'stop', '第一条必须是中断请求本身');
+  assert.equal(dispatchedText(scenario.captured[0]!), '/stop', '第一条必须是中断请求本身');
   assert.ok(
     !dispatchedText(scenario.captured[0]!).includes('A 内容'),
     '中断不得与 A/B 合并（合并会把中断稀释掉）',
@@ -313,7 +313,7 @@ await test('A/B 的内容不得出现在任何一次派发里（消息误删红�
   installAuthorizedAuthorizer();
   const a = makeC2CMsgAndCtx({ content: 'AAA 独有内容', assembledBody: body('AAA 独有内容') });
   const b = makeC2CMsgAndCtx({ content: 'BBB 独有内容', assembledBody: body('BBB 独有内容') });
-  const stop = makeC2CMsgAndCtx({ content: 'stop', assembledBody: body('stop') });
+  const stop = makeC2CMsgAndCtx({ content: '/stop', assembledBody: body('/stop') });
 
   const pA = fire(scenario, a);
   const pB = fire(scenario, b);
@@ -325,7 +325,7 @@ await test('A/B 的内容不得出现在任何一次派发里（消息误删红�
   const texts = scenario.captured.map(dispatchedText).join('\n');
   assert.ok(!texts.includes('AAA 独有内容'), 'A 不得被提交');
   assert.ok(!texts.includes('BBB 独有内容'), 'B 不得被提交');
-  assert.ok(texts.includes('stop'), '中断必须被转交');
+  assert.ok(texts.includes('/stop'), '中断必须被转交');
 });
 
 await test('/status 回归：普通命令不取消 A+B（先提交 A+B，再提交命令）', async () => {
@@ -360,7 +360,7 @@ await test('/stop（斜杠命令形态的中断）同样取消 A/B', async () =>
   assert.equal(dispatchedText(scenario.captured[0]!), '/stop');
 });
 
-await test('中文触发词「停止」同样触发取消', async () => {
+await test('裸词「停止」作为普通消息保留', async () => {
   const scenario = setupScenario({ debounceMs: W });
   installAuthorizedAuthorizer();
   const a = makeC2CMsgAndCtx({ content: 'A 内容', assembledBody: body('A 内容') });
@@ -370,8 +370,8 @@ await test('中文触发词「停止」同样触发取消', async () => {
   const pStop = fire(scenario, stop);
   await keepAlive(withTimeout(Promise.all([pA, pStop]), 3000, '入队'));
   restoreDefaultAuthorizer();
-  assert.equal(scenario.captured.length, 1, `只应提交「停止」，实际 ${scenario.captured.length}`);
-  assert.equal(dispatchedText(scenario.captured[0]!), '停止');
+  assert.equal(scenario.captured.length, 1);
+  assert.match(dispatchedText(scenario.captured[0]!), /A 内容[\s\S]*停止/);
 });
 
 // ── 2. fail-closed：未授权 / 授权异常 / 授权超时 ─────────────────────────
@@ -385,7 +385,7 @@ await test('未授权 ⇒ A、B、C 全部保留并照常提交（无伪造回�
   );
   const a = makeC2CMsgAndCtx({ content: 'A 内容', assembledBody: body('A 内容') });
   const b = makeC2CMsgAndCtx({ content: 'B 内容', assembledBody: body('B 内容') });
-  const stop = makeC2CMsgAndCtx({ content: 'stop', assembledBody: body('stop') });
+  const stop = makeC2CMsgAndCtx({ content: '/stop', assembledBody: body('/stop') });
   const c = makeC2CMsgAndCtx({ content: 'C 内容', assembledBody: body('C 内容') });
 
   const pA = fire(scenario, a);
@@ -401,7 +401,7 @@ await test('未授权 ⇒ A、B、C 全部保留并照常提交（无伪造回�
   assert.ok(texts.includes('A 内容'), '未授权时 A 必须保留');
   assert.ok(texts.includes('B 内容'), '未授权时 B 必须保留');
   assert.ok(texts.includes('C 内容'), '未授权时 C 必须保留');
-  assert.ok(texts.includes('stop'), '中断本身仍要转交（核心按自己的策略处理）');
+  assert.ok(texts.includes('/stop'), '中断本身仍要转交（核心按自己的策略处理）');
 });
 
 await test('真实 SDK 授权：allowFrom 不含发送者 ⇒ 不取消（fail-closed）', async () => {
@@ -410,7 +410,7 @@ await test('真实 SDK 授权：allowFrom 不含发送者 ⇒ 不取消（fail-c
     { cfg: { commands: { allowFrom: { qqbot: ['OTHER_SENDER'] } } } },
   );
   const a = makeC2CMsgAndCtx({ content: 'A 内容', assembledBody: body('A 内容') });
-  const stop = makeC2CMsgAndCtx({ content: 'stop', assembledBody: body('stop') });
+  const stop = makeC2CMsgAndCtx({ content: '/stop', assembledBody: body('/stop') });
   const pA = fire(scenario, a);
   await sleep(20);
   const pStop = fire(scenario, stop);
@@ -422,14 +422,14 @@ await test('真实 SDK 授权：allowFrom 不含发送者 ⇒ 不取消（fail-c
 await test('真实 SDK 授权：allowFrom 含发送者 ⇒ 取消', async () => {
   const scenario = setupScenario({ debounceMs: W }, { cfg: { commands: { allowFrom: { qqbot: ['USER_ABORT'] } } } });
   const a = makeC2CMsgAndCtx({ content: 'A 内容', assembledBody: body('A 内容') });
-  const stop = makeC2CMsgAndCtx({ content: 'stop', assembledBody: body('stop') });
+  const stop = makeC2CMsgAndCtx({ content: '/stop', assembledBody: body('/stop') });
   const pA = fire(scenario, a);
   await sleep(20);
   const pStop = fire(scenario, stop);
   await keepAlive(withTimeout(Promise.all([pA, pStop]), 3000, '入队'));
   const texts = scenario.captured.map(dispatchedText).join('\n');
   assert.ok(!texts.includes('A 内容'), '名单内的发送者 ⇒ A 应被取消');
-  assert.ok(texts.includes('stop'), '中断必须转交');
+  assert.ok(texts.includes('/stop'), '中断必须转交');
 });
 
 await test('授权抛错 ⇒ 不取消（fail-closed），消息照常提交', async () => {
@@ -438,7 +438,7 @@ await test('授权抛错 ⇒ 不取消（fail-closed），消息照常提交', a
     throw new Error('authorization exploded');
   });
   const a = makeC2CMsgAndCtx({ content: 'A 内容', assembledBody: body('A 内容') });
-  const stop = makeC2CMsgAndCtx({ content: 'stop', assembledBody: body('stop') });
+  const stop = makeC2CMsgAndCtx({ content: '/stop', assembledBody: body('/stop') });
   const pA = fire(scenario, a);
   await sleep(20);
   const pStop = fire(scenario, stop);
@@ -446,7 +446,7 @@ await test('授权抛错 ⇒ 不取消（fail-closed），消息照常提交', a
   restoreDefaultAuthorizer();
   const texts = scenario.captured.map(dispatchedText).join('\n');
   assert.ok(texts.includes('A 内容'), '授权异常时 A 必须保留');
-  assert.ok(texts.includes('stop'), '中断仍要转交');
+  assert.ok(texts.includes('/stop'), '中断仍要转交');
 });
 
 await test('授权超时（不返回）⇒ 不取消，且闸门不悬挂', async () => {
@@ -454,7 +454,7 @@ await test('授权超时（不返回）⇒ 不取消，且闸门不悬挂', asyn
   _setC2CAbortAuthorizerForTest(() => new Promise(() => {}));
   _setC2CAbortAuthTimeoutForTest(50);
   const a = makeC2CMsgAndCtx({ content: 'A 内容', assembledBody: body('A 内容') });
-  const stop = makeC2CMsgAndCtx({ content: 'stop', assembledBody: body('stop') });
+  const stop = makeC2CMsgAndCtx({ content: '/stop', assembledBody: body('/stop') });
   const pA = fire(scenario, a);
   await sleep(20);
   const pStop = fire(scenario, stop);
@@ -462,7 +462,7 @@ await test('授权超时（不返回）⇒ 不取消，且闸门不悬挂', asyn
   restoreDefaultAuthorizer();
   const texts = scenario.captured.map(dispatchedText).join('\n');
   assert.ok(texts.includes('A 内容'), '授权超时时 A 必须保留');
-  assert.ok(texts.includes('stop'), '中断仍要转交（闸门超时不得堵死队列）');
+  assert.ok(texts.includes('/stop'), '中断仍要转交（闸门超时不得堵死队列）');
 });
 
 // ── 3. 时序与边界 ───────────────────────────────────────────────────────
@@ -479,7 +479,7 @@ await test('授权延迟（结算晚于窗口到期）⇒ 仍在提交前取消 
     });
   });
   const a = makeC2CMsgAndCtx({ content: 'A 内容', assembledBody: body('A 内容') });
-  const stop = makeC2CMsgAndCtx({ content: 'stop', assembledBody: body('stop') });
+  const stop = makeC2CMsgAndCtx({ content: '/stop', assembledBody: body('/stop') });
   const pA = fire(scenario, a);
   await sleep(20);
   const pStop = fire(scenario, stop);
@@ -487,15 +487,15 @@ await test('授权延迟（结算晚于窗口到期）⇒ 仍在提交前取消 
   restoreDefaultAuthorizer();
   const texts = scenario.captured.map(dispatchedText).join('\n');
   assert.ok(!texts.includes('A 内容'), '授权在提交前结算 ⇒ A 仍应被取消');
-  assert.ok(texts.includes('stop'), '中断必须转交');
+  assert.ok(texts.includes('/stop'), '中断必须转交');
 });
 
 await test('连续中断：第二次中断仍被转交，且不重复提交任何消息', async () => {
   const scenario = setupScenario({ debounceMs: W });
   installAuthorizedAuthorizer();
   const a = makeC2CMsgAndCtx({ content: 'A 内容', assembledBody: body('A 内容') });
-  const s1 = makeC2CMsgAndCtx({ content: 'stop', assembledBody: body('stop') });
-  const s2 = makeC2CMsgAndCtx({ content: 'stop', assembledBody: body('stop') });
+  const s1 = makeC2CMsgAndCtx({ content: '/stop', assembledBody: body('/stop') });
+  const s2 = makeC2CMsgAndCtx({ content: '/stop', assembledBody: body('/stop') });
   const pA = fire(scenario, a);
   await sleep(20);
   const p1 = fire(scenario, s1);
@@ -506,12 +506,12 @@ await test('连续中断：第二次中断仍被转交，且不重复提交任�
 
   const texts = scenario.captured.map(dispatchedText);
   assert.ok(!texts.join('\n').includes('A 内容'), 'A 必须被取消');
-  assert.equal(texts.filter((t) => t === 'stop').length, 2, '两次中断各转交一次（不重复执行）');
+  assert.equal(texts.filter((t) => t === '/stop').length, 2, '两次中断各转交一次（不重复执行）');
 });
 
 await test('防抖关闭 ⇒ 中断仍被转交（交还调用方直发，不吞掉）', async () => {
   const scenario = setupScenario({ debounceMs: 0 });
-  const stop = makeC2CMsgAndCtx({ content: 'stop', assembledBody: body('stop') });
+  const stop = makeC2CMsgAndCtx({ content: '/stop', assembledBody: body('/stop') });
   // 防抖关闭 ⇒ enqueue 返回 false（调用方直发），此处只断言「未被吞掉」
   const handled = await keepAlive(withTimeout(fire(scenario, stop), 2000, '中断入队'));
   assert.equal(handled, false, '防抖关闭 ⇒ 不接管（交还调用方直发）');
@@ -525,7 +525,7 @@ await test('防抖中途关闭：pending buffer 先冲刷，中断照常转交',
   await sleep(20);
   // 防抖配置改为 0（热更新）⇒ 下一条走直发路径
   scenario.account.config.inboundDebounce = { debounceMs: 0 };
-  const stop = makeC2CMsgAndCtx({ content: 'stop', assembledBody: body('stop') });
+  const stop = makeC2CMsgAndCtx({ content: '/stop', assembledBody: body('/stop') });
   const handled = await keepAlive(withTimeout(fire(scenario, stop), 3000, '中断入队'));
   await keepAlive(withTimeout(pA, 3000, 'A 入队'));
   assert.equal(handled, false, '防抖关闭 ⇒ 交还调用方直发');
@@ -542,7 +542,7 @@ await test('跨发送者：A 的中断不取消 B 发送者的待提交消息', 
     assembledBody: body('别人的消息'),
   });
   const mine = makeC2CMsgAndCtx({ content: '我的消息', assembledBody: body('我的消息') });
-  const stop = makeC2CMsgAndCtx({ content: 'stop', assembledBody: body('stop') });
+  const stop = makeC2CMsgAndCtx({ content: '/stop', assembledBody: body('/stop') });
 
   const pOther = fire(scenario, aOther);
   const pMine = fire(scenario, mine);
@@ -571,8 +571,8 @@ await test('跨账号：账号 A 的中断不取消账号 B 的待提交消息',
   // 账号 A 的中断（另一个防抖器实例）
   const stopA = makeC2CMsgAndCtx({
     senderId: 'USER_ABORT',
-    content: 'stop',
-    assembledBody: body('stop'),
+    content: '/stop',
+    assembledBody: body('/stop'),
   });
   const pA = fire(scenarioA, stopA);
   await keepAlive(withTimeout(Promise.all([pB, pA]), 3000, '入队'));
@@ -594,7 +594,7 @@ await test('已有任务在跑时，中断不被运行中的 turn 阻塞（及�
   await sleep(W * 2);
   assert.equal(scenario.captured.length, 1, 'A 应已提交（turn 运行中）');
 
-  const stop = makeC2CMsgAndCtx({ content: 'stop', assembledBody: body('stop') });
+  const stop = makeC2CMsgAndCtx({ content: '/stop', assembledBody: body('/stop') });
   const pStop = fire(scenario, stop);
   // 中断的 turn 必须在运行中的 turn 释放前就进入框架 lane（captured 收到
   // 它）——「及时转交」指入 lane，而非 dispatch 完成（enqueue 按设计阻塞到
@@ -605,7 +605,7 @@ await test('已有任务在跑时，中断不被运行中的 turn 阻塞（及�
       2,
       `运行中的 turn 不得阻塞中断转交（实际 ${scenario.captured.length} 次派发）`,
     );
-    assert.equal(dispatchedText(scenario.captured[1]!), 'stop', '第二条派发必须是中断本身');
+    assert.equal(dispatchedText(scenario.captured[1]!), '/stop', '第二条派发必须是中断本身');
   }), 2000, '中断转交'));
   release();
   await keepAlive(withTimeout(Promise.all([pA, pStop]), 3000, 'A/中断 入队'));
@@ -629,7 +629,7 @@ await test('纯附件消息（文件/图片）可被取消（ordinary 类别）'
     content: '',
     assembledBody: body('[文件] 报告.pdf'),
   });
-  const stop = makeC2CMsgAndCtx({ content: 'stop', assembledBody: body('stop') });
+  const stop = makeC2CMsgAndCtx({ content: '/stop', assembledBody: body('/stop') });
   const pFile = fire(scenario, file);
   await sleep(20);
   const pStop = fire(scenario, stop);
@@ -637,7 +637,7 @@ await test('纯附件消息（文件/图片）可被取消（ordinary 类别）'
   restoreDefaultAuthorizer();
   const texts = scenario.captured.map(dispatchedText).join('\n');
   assert.ok(!texts.includes('报告.pdf'), '纯附件消息（中断之前到达）应被取消');
-  assert.ok(texts.includes('stop'), '中断必须转交');
+  assert.ok(texts.includes('/stop'), '中断必须转交');
 });
 
 await test('语音消息：转写含触发词不触发取消（同窗消息照常提交）', async () => {
@@ -646,7 +646,7 @@ await test('语音消息：转写含触发词不触发取消（同窗消息照�
   const voice = makeC2CMsgAndCtx({
     content: '',
     assembledBody: body('[语音]'),
-    processedAttachments: { voiceText: 'stop', imageUrls: [], transcripts: [{ text: 'stop' }], media: [] },
+    processedAttachments: { voiceText: '/stop', imageUrls: [], transcripts: [{ text: '/stop' }], media: [] },
   });
   const a = makeC2CMsgAndCtx({ content: 'A 内容', assembledBody: body('A 内容') });
   const pVoice = fire(scenario, voice);
@@ -666,7 +666,7 @@ await test('语音消息（纯附件形态）可被文本中断取消', async ()
     assembledBody: body('[语音]'),
     processedAttachments: { voiceText: '', imageUrls: [], transcripts: [], media: [] },
   });
-  const stop = makeC2CMsgAndCtx({ content: 'stop', assembledBody: body('stop') });
+  const stop = makeC2CMsgAndCtx({ content: '/stop', assembledBody: body('/stop') });
   const pVoice = fire(scenario, voice);
   await sleep(20);
   const pStop = fire(scenario, stop);
@@ -674,7 +674,7 @@ await test('语音消息（纯附件形态）可被文本中断取消', async ()
   restoreDefaultAuthorizer();
   const texts = scenario.captured.map(dispatchedText).join('\n');
   assert.ok(!texts.includes('[语音]'), '语音消息（中断之前到达）应被取消');
-  assert.ok(texts.includes('stop'), '中断必须转交');
+  assert.ok(texts.includes('/stop'), '中断必须转交');
 });
 
 // ── 4. 触发边界：哪些文本**不**产生中断 ─────────────────────────────────
@@ -698,7 +698,7 @@ await test('ask_user 单题待答期间的作答文本不触发取消（答案�
 await test('契约级：引用 / 转写 / 附件名 / 交互答案 / 历史来源均不产生中断意图', async () => {
   for (const source of ['quote', 'transcript', 'attachment-name', 'interaction-answer', 'history'] as const) {
     const d = evaluateInboundCommandIntake({
-      ctx: { message: { content: 'stop' } } as any,
+      ctx: { message: { content: '/stop' } } as any,
       msg: { mentions: [] } as any,
       source,
       scope: { chatType: 'direct', accountId: 'test-account', senderId: 'USER_ABORT' },
@@ -730,7 +730,7 @@ await test('同一条消息不得被派发两次（中断不制造重复 turn）
   const scenario = setupScenario({ debounceMs: W });
   installAuthorizedAuthorizer();
   const a = makeC2CMsgAndCtx({ content: 'A 内容', assembledBody: body('A 内容') });
-  const stop = makeC2CMsgAndCtx({ content: 'stop', assembledBody: body('stop') });
+  const stop = makeC2CMsgAndCtx({ content: '/stop', assembledBody: body('/stop') });
   const pA = fire(scenario, a);
   await sleep(20);
   const pStop = fire(scenario, stop);
@@ -738,14 +738,14 @@ await test('同一条消息不得被派发两次（中断不制造重复 turn）
   restoreDefaultAuthorizer();
   const texts = scenario.captured.map(dispatchedText);
   assert.equal(texts.filter((t) => t.includes('A 内容')).length, 0, 'A 一次也不能派发');
-  assert.equal(texts.filter((t) => t === 'stop').length, 1, '中断只派发一次');
+  assert.equal(texts.filter((t) => t === '/stop').length, 1, '中断只派发一次');
 });
 
 await test('中断之后同 key 的新消息不被堵死（队列不阻塞）', async () => {
   const scenario = setupScenario({ debounceMs: W });
   installAuthorizedAuthorizer();
   const a = makeC2CMsgAndCtx({ content: 'A 内容', assembledBody: body('A 内容') });
-  const stop = makeC2CMsgAndCtx({ content: 'stop', assembledBody: body('stop') });
+  const stop = makeC2CMsgAndCtx({ content: '/stop', assembledBody: body('/stop') });
   const pA = fire(scenario, a);
   await sleep(20);
   const pStop = fire(scenario, stop);

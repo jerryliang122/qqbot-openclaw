@@ -106,7 +106,7 @@ test('真实账号启动接线：默认同步两场景，关闭时不访问平�
   const { unregisterGateway } = await import('../src/outbound/outbound-service.js');
   const original = QQBotGateway.prototype.start;
   const accountId = 'panel-test';
-  setQQBotRuntime({ version: '2026.12.10' } as any);
+  setQQBotRuntime({ version: '2026.12.22' } as any);
   try {
     for (const disabled of [false, true]) {
       const controller = new AbortController();

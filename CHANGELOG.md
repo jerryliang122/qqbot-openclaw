@@ -4,11 +4,15 @@
 
 - 发版流程：推送 `v*` tag → GitHub Actions 自动校验版本一致性、跑全量检查、构建产物 → **自动发布 npm**（`@jerryliang122/openclaw-qqbot`，OIDC Trusted Publishing 免 token）→ 创建 GitHub Release 并附 `npm pack` 产物
 - 版本规则：语义化版本（SemVer）。Major 位变更意味着存在 Breaking Change（配置格式 / 运行要求 / 公开 API）
-- 运行要求：**OpenClaw >= 2026.12.10**（peer 依赖硬性要求，见 package.json）
+- 运行要求：**OpenClaw >= 2026.12.22**（peer 依赖硬性要求，见 package.json）
 
 ---
 
 ## [未发布]
+
+### 破坏性变更
+
+- OpenClaw 最低运行版本及开发依赖从 `2026.12.10` 升至 `2026.12.22`。安装前请先升级宿主。中断请使用 `/stop`，裸词 `stop`、`停止`、`halt` 等不再触发待处理消息取消。
 
 ---
 

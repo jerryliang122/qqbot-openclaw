@@ -150,7 +150,7 @@ export async function persistAuthConfig(
   const config: Record<string, unknown> | undefined = runtime.config as any;
 
   if (typeof config?.mutateConfigFile !== 'function') {
-    throw new Error('persistAuthConfig: runtime.config.mutateConfigFile is unavailable (requires openclaw >= 2026.12.10)');
+    throw new Error('persistAuthConfig: runtime.config.mutateConfigFile is unavailable (requires openclaw >= 2026.12.22)');
   }
   await (config.mutateConfigFile as Function)({
     mutate: () => cfg,

@@ -14,7 +14,7 @@
 
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![QQ Bot](https://img.shields.io/badge/QQ_Bot-API_v2-red)](https://bot.q.qq.com/wiki/)
-[![Platform](https://img.shields.io/badge/OpenClaw-%3E%3D2026.12.10-orange)](https://github.com/jerryliang122/qqbot-openclaw)
+[![Platform](https://img.shields.io/badge/OpenClaw-%3E%3D2026.12.22-orange)](https://github.com/jerryliang122/qqbot-openclaw)
 [![Node.js](https://img.shields.io/badge/Node.js->=18-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![Fork](https://img.shields.io/badge/fork-enhanced-9cf)](https://github.com/jerryliang122/qqbot-openclaw)
@@ -25,7 +25,7 @@
 
 > This is an **independently maintained fork** with its own versioning (v1.x, decoupled from the upstream 2.x line). Upstream: [tencent-connect/openclaw-qqbot](https://github.com/tencent-connect/openclaw-qqbot).
 >
-> **Requirements**: OpenClaw `>= 2026.12.10` · Published to npm as [`@jerryliang122/openclaw-qqbot`](https://www.npmjs.com/package/@jerryliang122/openclaw-qqbot). See [CHANGELOG](CHANGELOG.md) for differences vs the old version and the upgrade guide.
+> **Requirements**: OpenClaw `>= 2026.12.22` · Published to npm as [`@jerryliang122/openclaw-qqbot`](https://www.npmjs.com/package/@jerryliang122/openclaw-qqbot). See [CHANGELOG](CHANGELOG.md) for differences vs the old version and the upgrade guide.
 
 Scan to join the QQ group chat
 
@@ -189,7 +189,7 @@ AI can send videos directly. Supports local files and URLs.
 
 ### Step 2 — Install / Upgrade the Plugin
 
-> **Note**: The unscoped npm name `openclaw-qqbot` belongs to the original upstream project — this fork publishes as the scoped package `@jerryliang122/openclaw-qqbot`. Requires OpenClaw >= 2026.12.10.
+> **Note**: The unscoped npm name `openclaw-qqbot` belongs to the original upstream project — this fork publishes as the scoped package `@jerryliang122/openclaw-qqbot`. Requires OpenClaw >= 2026.12.22.
 
 **Option A: Install from npm (Recommended)**
 
@@ -669,7 +669,7 @@ direct-chat commands are judged by that same sender list.
 
 ---
 
-### Abort & Pending-Message Cancellation (`stop`): two different "stops"
+### Abort & Pending-Message Cancellation (`/stop`): two different "stops"
 
 Plugin-side cancellation and core-side stopping are **two different things** with different triggers:
 
@@ -680,8 +680,7 @@ Plugin-side cancellation and core-side stopping are **two different things** wit
   semantics belong to OpenClaw core (steer / abort are the framework's call). The plugin does not
   overstep and never fakes a "stopped" receipt.
 
-**Trigger & authorization**: abort phrases follow the full OpenClaw trigger list (`stop`, `esc`,
-`abort`, `停止`, …) and only the **sender's own current text** counts — abort words inside quotes,
+Use `/stop` to request cancellation. OpenClaw 2026.12.22 ignores bare words such as `stop`, `esc`, `abort` and `停止` for cancellation. Only the **sender’s own current text** counts. Commands inside quotes,
 voice transcripts, attachment names, or Q&A interaction answers never trigger cancellation.
 Cancellation authorization shares the command authorization chain: groups require a sender-level list
 (`commands.allowFrom.qqbot`, `commands.allowFrom["*"]` or `commands.ownerAllowFrom`). Without any of these lists,
@@ -691,7 +690,7 @@ The abort request itself, slash
 commands, and ask_user answers always submit independently — never dropped.
 
 **Private chat (debounce window)**: an authorized abort inside the window withdraws only the ordinary
-messages that arrived **before** it. `A, B, stop, C` ⇒ submits `[stop, C]`; `A, B, /status, C` ⇒ all
+messages that arrived **before** it. `A, B, /stop, C` ⇒ submits `[/stop, C]`; `A, B, /status, C` ⇒ all
 four submit (a command is not an abort and triggers no cancellation).
 
 **Group chat (durable ingress queue)**: slash commands and abort phrases are both **batch
