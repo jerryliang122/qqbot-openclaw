@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 async function exercise() {
-  const { startSessionBindings, resolvePrivateRoute } = await import('../src/features/session-switching.js');
+  const { startSessionBindings, resolvePrivateRoute, managePrivateSessions } = await import('../src/features/session-switching.js');
   const { getSessionEntryAsync, resolveStorePath } = await import('openclaw/plugin-sdk/session-store-runtime');
   const { resolveQQBotAccount } = await import('../src/config.js');
   const account = resolveQQBotAccount({ channels: { qqbot: { appId: '123', sessionSwitching: { enabled: true } } } }, 'default');
@@ -14,10 +14,13 @@ async function exercise() {
   const request = (messageId: string) => ({ messageId, target: 'qqbot:c2c:alice', authorized: async () => true });
   const read = (sessionKey: string) => getSessionEntryAsync({ agentId: 'main', sessionKey, storePath: resolveStorePath(undefined, { agentId: 'main' }) });
   const lookup = (id?: string) => resolvePrivateRoute(account, {}, base, 'alice', id ? request(id) : undefined);
+  const manage = (command: string, peer = 'alice', app = account.appId) =>
+    managePrivateSessions({ ...account, appId: app }, {}, base, peer, command, async () => true);
   const manager = await startSessionBindings(account.accountId);
   try {
     if (process.argv[2] === 'restore') {
       assert.equal((await lookup())?.sessionKey, process.argv[3]);
+      assert.ok((await manage('/sessions')).text.includes(process.argv[3].slice(-10)));
       return;
     }
     assert.equal(await lookup(), base);
@@ -37,6 +40,20 @@ async function exercise() {
     assert.ok(after?.sessionId && after.sessionId !== before.sessionId);
     assert.equal(await resolvePrivateRoute(account, {}, base, 'bob'), base);
     assert.equal(await resolvePrivateRoute({ ...account, config: {} }, {}, base, 'alice', request('3')), base);
+    const id = b.sessionKey.slice(-10);
+    const pick = '/switch ' + id;
+    assert.ok((await manage('/sessions')).text.includes(id));
+    assert.ok(!(await manage('/sessions', 'bob')).text.includes(id));
+    assert.match((await manage(pick, 'bob')).text, /不可用/);
+    assert.match((await manage(pick, 'alice', '456')).text, /不可用/);
+    assert.match((await manage('/switch ' + b.sessionKey)).text, /用法/);
+    assert.equal((await lookup())?.sessionKey, c.sessionKey);
+    assert.match((await manage(pick)).text, /已切换/);
+    assert.equal((await lookup())?.sessionKey, b.sessionKey);
+    assert.equal((await read(b.sessionKey))?.sessionId, before.sessionId);
+    await manage('/switch default');
+    assert.equal(await lookup(), base);
+    await manage('/switch ' + c.sessionKey.slice(-10));
     const { dispatchToOpenClaw } = await import('../src/dispatch/dispatch.js');
     const { dispatchEvent } = await import('@tencent-connect/qqbot-nodejs/protocol');
     const { buildChannelTurnContext } = await import('openclaw/plugin-sdk/channel-inbound');
@@ -54,9 +71,18 @@ async function exercise() {
         },
       },
     };
-    async function send(content: string, admitted = true) {
+    const { registerGateway, unregisterGateway } = await import('../src/outbound/outbound-service.js');
+    const { registerMsgIdWindow } = await import('../src/features/quota-manager.js');
+    const replies: any[] = [];
+    registerGateway(account.accountId, {
+      sendText: async (_target: unknown, text: string, options: any) => {
+        replies.push({ text, options });
+        return { id: 'reply' };
+      },
+    } as any);
+    async function send(content: string, admitted = true, local = false) {
       const event = dispatchEvent('C2C_MESSAGE_CREATE', {
-        id: 'delivery-' + turns.length, content, timestamp: new Date().toISOString(),
+        id: 'delivery-' + (turns.length + replies.length), content, timestamp: new Date().toISOString(),
         author: { user_openid: 'alice' },
       } as any, account.accountId);
       assert.equal(event.action, 'message');
@@ -64,11 +90,25 @@ async function exercise() {
       const message = { ...(event as any).msg, replyTarget };
       const ctx = { message, replyTarget, bot: { appId: account.appId }, state: { channelAdmission: { admitted } } };
       const count = turns.length;
+      const replyCount = replies.length;
+      registerMsgIdWindow({ accountId: account.accountId, msgId: message.messageId, scope: 'c2c', receivedAt: Date.now() });
       await dispatchToOpenClaw(ctx as any, message, account, runtime as any);
+      if (local) {
+        assert.equal(turns.length, count);
+        assert.equal(replies.length, replyCount + 1);
+        return replies.at(-1);
+      }
       assert.equal(turns.length, count + 1);
       return turns.at(-1);
     }
     assert.equal((await send('/new', false)).route.sessionKey, c.sessionKey);
+    const menu = await send('/sessions', true, true);
+    assert.ok(menu.options.keyboard.content.rows.flatMap((row: any) => row.buttons).some((btn: any) => btn.action.data === pick));
+    assert.match((await send(pick, false, true)).text, /无权/);
+    assert.equal((await lookup())?.sessionKey, c.sessionKey);
+    await send(pick, true, true);
+    assert.equal((await send('hello')).route.sessionKey, b.sessionKey);
+    unregisterGateway(account.accountId);
     const next = await send('/new default');
     const key = next.route.sessionKey;
     assert.notEqual(key, c.sessionKey);
@@ -93,6 +133,10 @@ async function exercise() {
     gate.resolve();
     await Promise.all([switching, reset, following]);
     assert.deepEqual(order, ['bob', 'new', 'reset', 'next']);
+    await lookup('page');
+    assert.match((await manage('/sessions 2')).text, /2\/2/);
+    assert.match((await manage('/sessions 3')).text, /页码/);
+    await manage('/switch ' + final.slice(-10));
     console.log(final);
   } finally {
     manager.stop();

@@ -1,4 +1,4 @@
-import { dispatchAfterReset, resolvePrivateRoute } from '../features/session-switching.js';
+import { dispatchAfterReset, managePrivateSessions, resolvePrivateRoute } from '../features/session-switching.js';
 import { resolveReplyMode } from '../reply-mode.js';
 /**
  * 消息转发 — 入站消息 → OpenClaw AI
@@ -617,6 +617,18 @@ async function dispatchPrepared(
   let authorization: ReturnType<typeof checkAuthorization> | undefined;
   const authorize = () => authorization ??= checkAuthorization();
   const switching = !isGroup && account.config.sessionSwitching?.enabled === true;
+  const command = commandDecision.commandBody;
+  if (switching && msg.kind === 'c2c' && commandDecision.trust.trusted && commandDecision.candidate &&
+      command && /^\/(?:sessions|switch)(?:\s|$)/i.test(command)) {
+    const reply = await managePrivateSessions(account, cfg, baseRoute, peerId, command,
+      async () => (await authorize()).commandAuthorization.frameworkAuthorized
+    ).catch(() => ({ text: '会话操作未确认，请发送 /sessions 查看当前会话。' }));
+    if (!getGateway(account.accountId)) throw new Error('QQBot session gateway unavailable');
+    const sent = await sendText({ ...reply, account, accountId: account.accountId,
+      to: envelope.senderId, replyToId: envelope.messageId, passiveOnly: true });
+    if (sent.error) throw new Error('QQBot session reply failed: ' + sent.error);
+    return;
+  }
   const route = switching ? await resolvePrivateRoute(account, cfg, baseRoute, peerId,
     commandDecision.trust.trusted && commandDecision.candidate && /^\/new(?:\s|$)/i.test(commandDecision.commandBody ?? '')
       ? {

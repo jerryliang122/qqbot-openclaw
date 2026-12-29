@@ -625,9 +625,10 @@ declare module 'openclaw/plugin-sdk/thread-bindings-runtime' {
 declare module 'openclaw/plugin-sdk/conversation-binding-runtime' {
   type Conversation = { channel: string; accountId: string; conversationId: string };
   export function resolveRuntimeConversationBindingRouteAsync<T>(params: { conversation: Conversation; route: T }):
-    Promise<{ bindingOwnerAvailable: boolean; bindingRecord: { targetSessionKey: string } | null; route: T }>;
+    Promise<{ bindingOwnerAvailable: boolean; bindingRecord: { bindingId: string; targetSessionKey: string } | null; route: T }>;
   export function getSessionBindingService(): {
     getCapabilities(scope: Conversation): { adapterAvailable: boolean };
+    unbind(input: { bindingId: string; scope: { channel: string; accountId: string }; reason: string }): Promise<unknown>;
     bind(input: { conversation: Conversation; targetKind: 'session'; placement: 'current'; targetSessionKey: string }): Promise<unknown>;
   };
 }

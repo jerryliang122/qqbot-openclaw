@@ -266,6 +266,10 @@ Set `channels.qqbot.sessionSwitching.enabled` to `true` and restart the account 
 
 In a private chat, an authorized `/new` or `/new <model>` switches to a separate session before OpenClaw processes the original command. Later messages follow that session. Both `/reset` and `/compact` stay in it. Switching does not cancel work already running in the old session. Use `/stop` first and wait for it to finish.
 
+Send `/sessions` to see the current session and four recent sessions per page. Tap a button or send `/switch a1b2c3d4e5` with the stable code shown in the list. Use `/sessions 2` for page two and `/switch default` to return to the original route. The host’s DM settings determine whether that route is shared.
+
+The list includes only independent sessions created with this feature for the same account, AppID, agent and QQ user. An existing binding from an older version still works. Older sessions lack verifiable ownership markers, so you cannot return to them from the list after switching away.
+
 Disabling restores the base route. Re-enabling reads the saved binding. Switching does not split existing history or immediately reclaim disk space. OpenClaw maintenance policies determine archive and cold storage eligibility.
 
 ### Multi-Account Setup (Multi-Bot)
