@@ -1097,30 +1097,26 @@ export async function enqueueC2CInboundMessage(
 ): Promise<boolean> {
   if (msg.replyTarget?.scope !== 'c2c') return false;
 
-  // ── 文本作答拦截（多题顺序发题）──
+  // ── 文本作答拦截（多题顺序发题 → 单题直提）──
   // 多题 pending 武装期间，用户的直接文本回复被消费为答案，**不转发框架**
-  // （仓库主人拍板的红线再界定：窗口内文本即作答意图）。必须在
-  // debounceMs 判定之前——防抖开/关配置行为一致。决策与状态推进同步完成
-  // （planSequentialTextCapture 不得含 await——防抖器的同步注册时序不能被
-  // 打断），出站在 thunk 里异步执行。
-  const textCapture = planSequentialTextCapture({ ctx, msg, account, log });
+  // （仓库主人拍板的红线再界定：窗口内文本即作答意图）；单题 pending（带
+  // sessionKey）则经框架官方认领通道直提。两者都必须在 debounceMs 判定之前
+  // ——防抖开/关配置行为一致。决策与状态推进**同步**完成（两个 planner 都
+  // 不得含 await——防抖器的同步注册时序不能被打断），出站在 thunk 里异步执行。
+  //
+  // ⚠️ 刻意合并成**一个** `await textCapture.capture();` 早退分支（多题优先，
+  // `??` 短路 ⇒ 单题 planner 不会在多题在场时被调用，语义与分开写等价）：
+  // `tests/c2c-arrival-order.test.ts` 的源码级守卫要求「函数起点到到达戳
+  // 捕获行之间恰好 1 个 await，且必须是文本作答拦截的早退分支」——分开写
+  // 会变成 2 个 await，把「注册前零 await」的不变量守卫打红。
+  const textCapture = planSequentialTextCapture({ ctx, msg, account, log })
+    ?? planSingleQuestionTextCapture({ ctx, msg, account, runtime, log });
   if (textCapture) {
     // 捕获成功 ⇒ 这条文本是交互答案（来源 `interaction-answer`）：判定结论
     // 随捕获一起产出（`textCapture.decision`），B 可据此排除答案里的
     // `stop` / `/xxx`——答案不是用户在下令。
     await textCapture.capture();
-    return true; // 已接管（记答案 + 续卡 / 提交 / 引导 / 回执）
-  }
-
-  // ── 文本作答直提（单题，仅 c2c）──
-  // pending 单题在场且带 sessionKey ⇒ 用户直接回复的文本经框架官方认领
-  // 通道提交（`claimPendingAgentQuestionAnswer`），不转发框架（多题拦截层
-  // 优先——上面已 return）。失败语义里非消费类结果回落原路径转发（不吞
-  // 消息）。同样必须在 debounceMs 判定之前、同步规划。
-  const singleCapture = planSingleQuestionTextCapture({ ctx, msg, account, runtime, log });
-  if (singleCapture) {
-    await singleCapture.capture();
-    return true; // 已接管（提交 / 回执 / 回落转发）
+    return true; // 已接管（多题：记答案 + 续卡 / 提交 / 引导 / 回执；单题：直提 / 回执 / 回落转发）
   }
 
   const cfg = (getAdapters(runtime).getConfig?.() ?? {}) as Record<string, unknown>;
