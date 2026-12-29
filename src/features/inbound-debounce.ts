@@ -41,8 +41,8 @@
  *   提交走框架官方认领通道（`claimPendingAgentQuestionAnswer`），插件只
  *   **搬运**用户真实作答、不代替用户作答、不合成入站消息。
  *
- * 中断取消（2026-12-21，issue #263 任务 B）：旁路的中断请求（裸词
- * stop/停止/… 或 /stop）到达时，同 key 的 pending buffer 里可能还压着
+ * 中断取消（2026-12-21，issue #263 任务 B）：旁路的中断请求（/stop）
+ * 到达时，同 key 的 pending buffer 里可能还压着
  * 「中断之前」的普通消息——SDK 旁路语义会先把它们冲刷提交，中断后到，
  * 用户明明喊了停旧消息还是跑了。本模块在入队口**同步**分类（判据只来自
  * 统一契约 `./command-intake.ts`，来源口径与 dispatch 同款：单题 ask_user

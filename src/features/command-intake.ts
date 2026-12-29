@@ -133,7 +133,7 @@ export interface CommandIntakeInput {
   scope: CommandScope;
 }
 
-/** 中断意图（裸词中断按 SDK `isAbortRequestText` 的**全量触发词**判定） */
+/** 中断意图由 SDK isAbortRequestText 判定。 */
 export interface CommandAbortIntent {
   /** 是否命中中断触发词（可信来源才可能为 true） */
   requested: boolean;
@@ -374,9 +374,7 @@ export function evaluateCommandIntake(input: CommandIntakeInput): CommandIntakeD
     : (input.text ?? '').trim();
 
   const candidate = trusted && isCommandBody(normalized);
-  // 裸词中断：SDK `isAbortRequestText` 的全量触发词（stop / esc / abort /
-  // 停止 / …）。不可信来源**不产生**中断意图（引用、历史、转写、附件名、
-  // 交互答案里的 "stop" 不是用户在下令）。
+  // 12.22 起只认 SDK 支持的 /stop 命令。引用、转写与交互答案不触发中断。
   const abortRequested = trusted && normalized.length > 0 && isAbortRequestText(normalized);
   // 到达时刻：显式传入优先；缺省取**调用时刻**（有 ctx 的入口用
   // `captureLocalArrivalMs` 缺省读本地到达戳，见 evaluateInboundCommandIntake）。

@@ -199,7 +199,12 @@ await test('交互答案里的 stop 不是中断请求（B 据此排除答案）
 });
 
 await test('中断意图：SDK 全量触发词；同步字段只表示「待授权」', () => {
-  for (const t of ['stop', 'esc', 'abort', '停止']) {
+  for (const t of ['stop', 'halt', 'esc', 'abort', '停止']) {
+    const d = evaluateCommandIntake({ text: t, source: 'current-text', scope: DIRECT_SCOPE });
+    assert.equal(d.abortIntent.requested, false, t);
+    assert.equal(d.trust.cancelEligible, false, t);
+  }
+  for (const t of ['/stop', '/STOP', '/stop!']) {
     const d = evaluateCommandIntake({ text: t, source: 'current-text', scope: DIRECT_SCOPE });
     assert.equal(d.abortIntent.requested, true, `${t} 应命中中断触发词`);
     assert.equal(d.abortIntent.sourceTrusted, true);
@@ -1014,7 +1019,7 @@ await test('来源分类：pending 单题在场 + 非命令候选 ⇒ interactio
   );
 });
 
-await test('单题答案文本为 stop ⇒ 不产生可信中断意图（误标 current-text 时会——改前行为对照）', () => {
+await test('单题答案文本为 stop ⇒ 不产生可信中断意图', () => {
   const mkDecision = (source: 'current-text' | 'interaction-answer') =>
     evaluateInboundCommandIntake({
       ctx: { message: { content: 'stop' } },
@@ -1028,9 +1033,8 @@ await test('单题答案文本为 stop ⇒ 不产生可信中断意图（误标 
   assert.equal(answer.abortIntent.requested, false, '答案里的 stop 不是用户在下令');
   assert.equal(answer.abortIntent.sourceTrusted, false);
   assert.equal(answer.trust.trusted, false);
-  // 对照（改前行为：误标 current-text）：stop 会产生可信中断意图 ⇒ 误取消
   const mislabeled = mkDecision('current-text');
-  assert.equal(mislabeled.abortIntent.requested, true, '对照：current-text 视角 stop 命中中断触发词');
+  assert.equal(mislabeled.abortIntent.requested, false, '裸词 stop 在普通消息中也不触发取消');
   assert.equal(mislabeled.abortIntent.sourceTrusted, true);
 });
 
@@ -1042,7 +1046,6 @@ await test('端到端：pending 单题在场，答案 stop ⇒ 不得声称命�
     assert.equal(captured.length, 1, '答案照常转发框架（框架认领通道）');
     const payload = captured[0]!.ctxPayload;
     // 正确分类 ⇒ 无中断意图、非命令候选 ⇒ 授权未评估 ⇒ frameworkAuthorized=false；
-    // 改前误标 current-text ⇒ stop 命中中断触发词 ⇒ SDK 默认放行 ⇒ true（误取消面）。
     assert.equal(payload.CommandAuthorized, false, '单题答案不是可信中断/命令 ⇒ 不得声称已授权');
     assert.equal(payload.CommandSource, undefined, '答案不是斜杠命令');
   } finally {

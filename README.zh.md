@@ -10,7 +10,7 @@
 **让你的 AI 助手接入 QQ — 私聊、群聊、富媒体，一个插件全搞定。**
 
 > 本仓库为**独立维护的 fork**，自 v1.0.0 起独立发版（与上游 2.x 版本线完全脱钩）。
-> 运行要求：OpenClaw `>= 2026.12.10`；npm 包名 [`@jerryliang122/openclaw-qqbot`](https://www.npmjs.com/package/@jerryliang122/openclaw-qqbot)。
+> 运行要求：OpenClaw `>= 2026.12.22`；npm 包名 [`@jerryliang122/openclaw-qqbot`](https://www.npmjs.com/package/@jerryliang122/openclaw-qqbot)。
 > 与旧版本的差异及升级指南见 [CHANGELOG](CHANGELOG.md)。上游仓库：[tencent-connect/openclaw-qqbot](https://github.com/tencent-connect/openclaw-qqbot)。
 
 ### 🚀 当前版本： `v9.7.0`
@@ -19,7 +19,7 @@
 
 [![License](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
 [![QQ Bot](https://img.shields.io/badge/QQ_Bot-API_v2-red)](https://bot.q.qq.com/wiki/)
-[![Platform](https://img.shields.io/badge/OpenClaw-%3E%3D2026.12.10-orange)](https://github.com/jerryliang122/qqbot-openclaw)
+[![Platform](https://img.shields.io/badge/OpenClaw-%3E%3D2026.12.22-orange)](https://github.com/jerryliang122/qqbot-openclaw)
 [![Node.js](https://img.shields.io/badge/Node.js->=18-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 
@@ -185,7 +185,7 @@ AI 可直接发送视频，支持本地文件和公网 URL。
 
 ### 第二步 — 安装 / 升级插件
 
-> 无 scope 的 npm 包名 `openclaw-qqbot` 属于上游原项目——本 fork 以 `@jerryliang122/openclaw-qqbot` 发布。要求 OpenClaw >= 2026.12.10。
+> 无 scope 的 npm 包名 `openclaw-qqbot` 属于上游原项目——本 fork 以 `@jerryliang122/openclaw-qqbot` 发布。要求 OpenClaw >= 2026.12.22。
 
 **方式 A：从 npm 安装（推荐）**
 
@@ -801,7 +801,7 @@ channels.qqbot.groups.<id>.mode / unmentionedInbound    （群级，最高）
 
 ---
 
-### 中断与消息取消（stop / 「停止」）：两种「停」的边界
+### 中断与消息取消（`/stop`）：两种「停」的边界
 
 插件侧取消与核心侧停止是**两件事**，各自触发条件不同：
 
@@ -810,15 +810,15 @@ channels.qqbot.groups.<id>.mode / unmentionedInbound    （群级，最高）
 - **核心停止运行任务**——turn 已提交、框架已在运行 ⇒ 停止语义归 OpenClaw 核心
   （插嘴 / abort 由框架裁决）。插件不越界、也不伪造「已停止」回执。
 
-**触发与授权**：中断词按 OpenClaw 全量触发词判定（`stop`、`停止`、`abort`、`esc` 等），只认
+**触发与授权**：请发送 `/stop`。OpenClaw 2026.12.22 不再把 `stop`、`停止`、`abort`、`esc` 等裸词识别为中断。只认
 **当前用户正文**——引用、语音转写、附件名、问答交互答案里的中断词一律不算。取消授权与命令授权
 同源：群聊需发送者级授权（`commands.allowFrom.qqbot`、`commands.allowFrom["*"]` 或 `commands.ownerAllowFrom`，均未配置时
 **无人可中断**，见上一节表格）；**未授权、授权异常或授权超时 ⇒ 一条消息都不取消**（fail-closed，照常派发）。
 私聊发送者须通过渠道准入和适用的命令名单检查，才能取消自己的待提交消息。中断请求本身、斜杠命令、
 ask_user 答案独立提交，永不误删。
 
-**私聊（防抖窗内）**：窗口内收到授权中断 ⇒ 只撤下中断之前的普通消息。`A、B、stop、C` ⇒
-提交 `[stop, C]`；`A、B、/status、C` ⇒ 四条全提交（命令不是中断，不触发取消）。
+**私聊（防抖窗内）**：窗口内收到授权中断 ⇒ 只撤下中断之前的普通消息。`A、B、/stop、C` ⇒
+提交 `[/stop, C]`；`A、B、/status、C` ⇒ 四条全提交（查询状态不属于中断，不触发取消）。
 
 **群聊（持久化入站队列）**：斜杠命令与中断词都是**批次分界**——合批扫描遇到即停止收集，
 禁止后续消息跨命令 / 中断合并进此前批次；中断作队首时单独成轮。授权通过后，取消范围严格限定为

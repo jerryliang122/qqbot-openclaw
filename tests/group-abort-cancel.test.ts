@@ -3,8 +3,7 @@
  *
  * 行为断言（不依赖静态源码匹配；主人裁定修订后的语义）：
  * 1. **命令 / 潜在中断请求都是批次分界**：组批扫描遇到旁路行（命令 / 控制命令 /
- *    keyed 答案 / 独立语音）或**潜在中断请求**（`abortPending`——非旁路的中断
- *    触发词，如 `halt`）停止收集；中断请求作为队首时单独成轮；
+ *    keyed 答案 / 独立语音）或旧版冻结的 abortPending 行时停止收集，中断单独成轮。
  * 2. **入队时同步识别、入队后异步授权**：`abortPending` 冻结进载荷（v:1 兼容）；
  *    授权在入队成功后 fire-and-forget 调度——enqueue 热路径零 await、零动态
  *    import（源码级守卫见 §9.7）；
@@ -267,7 +266,7 @@ async function enqueue(runtime: PluginRuntime, params: {
 function makeQueueRuntime(cfg: Record<string, unknown>, q: FakeQueue): PluginRuntime {
   const fakeDrain = makeFakeDrain();
   return {
-    version: '2026.12.10',
+    version: '2026.12.22',
     state: {
       openChannelIngressQueue: () => q.queue,
       openChannelIngressDrain: () => fakeDrain.drain,
@@ -278,7 +277,7 @@ function makeQueueRuntime(cfg: Record<string, unknown>, q: FakeQueue): PluginRun
 
 /** 裸 runtime（无队列能力 ⇒ 降级直发） */
 function makeBareRuntime(cfg: Record<string, unknown> = {}): PluginRuntime {
-  return { version: '2026.12.10', config: { current: () => cfg } } as unknown as PluginRuntime;
+  return { version: '2026.12.22', config: { current: () => cfg } } as unknown as PluginRuntime;
 }
 
 // ── 载荷构造（组批器直调用） ─────────────────────────────────────────
@@ -330,7 +329,7 @@ await test('同账号+同群+同发送者+早于中断+普通消息 ⇒ 在范�
 
 await test('范围外：其他发送者 / 中断之后到达 / 同毫秒 / 其他群 / 其他账号', () => {
   const scope = { accountId: ACCOUNT, groupId: GROUP, senderId: OWNER_A, receivedAtMs: 1000 };
-  for (const fields of [{ abortPending: true }, { content: '/new' }, { content: '停止' }]) {
+  for (const fields of [{ abortPending: true }, { content: '/new' }, { content: '/stop' }]) {
     assert.equal(isWithinAbortCancelScope(makePayload({ ...fields, receivedAtMs: 999 }), scope), false);
   }
   assert.equal(isWithinAbortCancelScope(makePayload({ senderId: MEMBER_B, receivedAtMs: 999 }), scope), false, '其他发送者');
@@ -357,7 +356,7 @@ await test('owner 中断：pending 的 A 被删除，乙 B 与中断后甲 C 保
   assert.equal(await enqueue(runtime, { messageId: 'mA', senderId: OWNER_A, content: '你好A', receivedAt: 1000, log }), 'handled');
   assert.equal(await enqueue(runtime, { messageId: 'mB', senderId: MEMBER_B, content: '你好B', receivedAt: 1001, log }), 'handled');
   // 中断（owner ⇒ 已授权 + 群聊取消能力注入 ⇒ eligible）；授权在入队后异步结算
-  assert.equal(await enqueue(runtime, { messageId: 'mStop', senderId: OWNER_A, content: 'stop', receivedAt: 1002, log }), 'handled');
+  assert.equal(await enqueue(runtime, { messageId: 'mStop', senderId: OWNER_A, content: '/stop', receivedAt: 1002, log }), 'handled');
   assert.equal(await enqueue(runtime, { messageId: 'mC', senderId: OWNER_A, content: '你好C', receivedAt: 1003, log }), 'handled');
   // 同步点：闸门落 ⇒ 授权已结算（入队后调度不阻塞本入口返回）
   await waitAbortGateSettled(ACCOUNT, GROUP);
@@ -382,7 +381,7 @@ await test('未授权（普通成员中断，无授权依据）⇒ A/B 全部保
   const runtime = makeQueueRuntime({}, q); // 无任何授权依据
   const { log, infos } = makeLog();
   await enqueue(runtime, { messageId: 'mA2', senderId: OWNER_A, content: '你好A', receivedAt: 1000 });
-  await enqueue(runtime, { messageId: 'mStop2', senderId: MEMBER_B, content: 'stop', receivedAt: 1001, log });
+  await enqueue(runtime, { messageId: 'mStop2', senderId: MEMBER_B, content: '/stop', receivedAt: 1001, log });
   await waitAbortGateSettled(ACCOUNT, GROUP);
   const pendingIds = (await q.queue.listPending()).map((r) => r.id);
   assert.ok(pendingIds.includes(buildIngressQueueId(ACCOUNT, 'mA2')), '未授权 ⇒ A 必须保留');
@@ -397,7 +396,7 @@ await test('fail-closed（授权配置非法）⇒ 全部保留', async () => {
   // allowFrom 写成数组 ⇒ 形态非法 ⇒ fail-closed
   const runtime = makeQueueRuntime({ commands: { allowFrom: [OWNER_A] } }, q);
   await enqueue(runtime, { messageId: 'mA3', senderId: OWNER_A, content: '你好A', receivedAt: 1000 });
-  await enqueue(runtime, { messageId: 'mStop3', senderId: OWNER_A, content: 'stop', receivedAt: 1001 });
+  await enqueue(runtime, { messageId: 'mStop3', senderId: OWNER_A, content: '/stop', receivedAt: 1001 });
   await waitAbortGateSettled(ACCOUNT, GROUP);
   const pendingIds = (await q.queue.listPending()).map((r) => r.id);
   assert.ok(pendingIds.includes(buildIngressQueueId(ACCOUNT, 'mA3')), 'fail-closed ⇒ A 必须保留');
@@ -410,26 +409,25 @@ await test('owner 名单里的别人中断 ⇒ 全部保留（非 owner 不可�
   const q = makeFakeQueue();
   const runtime = makeQueueRuntime({ commands: { ownerAllowFrom: ['someone-else'] } }, q);
   await enqueue(runtime, { messageId: 'mA4', senderId: OWNER_A, content: '你好A', receivedAt: 1000 });
-  await enqueue(runtime, { messageId: 'mStop4', senderId: MEMBER_B, content: 'stop', receivedAt: 1001 });
+  await enqueue(runtime, { messageId: 'mStop4', senderId: MEMBER_B, content: '/stop', receivedAt: 1001 });
   await waitAbortGateSettled(ACCOUNT, GROUP);
   const pendingIds = (await q.queue.listPending()).map((r) => r.id);
   assert.ok(pendingIds.includes(buildIngressQueueId(ACCOUNT, 'mA4')), '非 owner ⇒ A 必须保留');
   resetIngressStateForTest();
 });
 
-await test('非旁路的中断触发词（halt）经入队路径同样触发授权取消', async () => {
+await test('裸词 halt 不触发授权取消', async () => {
   await beforeEachTest();
   const q = makeFakeQueue();
   const runtime = makeQueueRuntime(OWNER_CFG, q);
   await enqueue(runtime, { messageId: 'mA5b', senderId: OWNER_A, content: '你好A', receivedAt: 1000 });
-  // halt：SDK isAbortRequestText 命中、但非控制命令（不旁路）⇒ 走 abortPending 边界
   assert.equal(await enqueue(runtime, { messageId: 'mHalt', senderId: OWNER_A, content: 'halt', receivedAt: 1001 }), 'handled');
   await waitAbortGateSettled(ACCOUNT, GROUP);
   const row = q.rows.get(buildIngressQueueId(ACCOUNT, 'mA5b'));
-  assert.equal(row, undefined, 'halt 的授权取消把在范围内的 pending A 删除');
+  assert.ok(row, 'halt 不应删除 pending A');
   const haltRow = q.rows.get(buildIngressQueueId(ACCOUNT, 'mHalt'));
-  assert.ok(haltRow, '中断行本身照常入队');
-  assert.equal(haltRow?.payload.abortPending, true, '入队时同步识别并冻结 abortPending');
+  assert.ok(haltRow);
+  assert.ok(!haltRow.payload.abortPending);
   resetIngressStateForTest();
 });
 
@@ -486,7 +484,7 @@ await test('中断落在收集窗口内：A 已被在途批次领取 ⇒ 台账�
   await q.queue.enqueue(buildIngressQueueId(ACCOUNT, 'mB5'), makePayload({ messageId: 'mB5', senderId: MEMBER_B, content: '你好B', receivedAtMs: 1001 }), { receivedAt: 1001, laneKey });
   const headClaim = await claimRow(q, buildIngressQueueId(ACCOUNT, 'mB5'));
   // 中断行（入队后对在途窗口可见：bypass + abortPending ⇒ 批次分界）
-  const stopPayload = makePayload({ messageId: 'mStop5', senderId: OWNER_A, content: 'stop', bypass: true, abortPending: true, receivedAtMs: 1002 });
+  const stopPayload = makePayload({ messageId: 'mStop5', senderId: OWNER_A, content: '/stop', bypass: true, abortPending: true, receivedAtMs: 1002 });
   await q.queue.enqueue(buildIngressQueueId(ACCOUNT, 'mStop5'), stopPayload, { receivedAt: 1002, laneKey });
 
   let polled = false;
@@ -541,7 +539,7 @@ await test('pending 直删失败（真实 delete false 路径）⇒ 行保留、
   const runtime = makeQueueRuntime(OWNER_CFG, q);
   await q.queue.enqueue(buildIngressQueueId(ACCOUNT, 'mDelFail'), makePayload({ messageId: 'mDelFail', senderId: OWNER_A, content: '你好', receivedAtMs: 1000 }), { receivedAt: 1000, laneKey: 'L' });
   const outcome = await runGroupAbortCancellation({
-    payload: makePayload({ messageId: 'mStopDelFail', senderId: OWNER_A, content: 'stop', receivedAtMs: 1001 }),
+    payload: makePayload({ messageId: 'mStopDelFail', senderId: OWNER_A, content: '/stop', receivedAtMs: 1001 }),
     runtime,
     accountId: ACCOUNT,
     queue: q.queue,
@@ -563,7 +561,7 @@ await test('claim 删除失败（token 不匹配 / 并发）⇒ 行保留，不�
   await q.queue.enqueue(buildIngressQueueId(ACCOUNT, 'mA6'), makePayload({ messageId: 'mA6', senderId: OWNER_A, content: 'x', receivedAtMs: 1000 }), { receivedAt: 1000, laneKey });
   const headClaim = await claimRow(q, buildIngressQueueId(ACCOUNT, 'mA6'));
   const outcome = await runGroupAbortCancellation({
-    payload: makePayload({ messageId: 'mStop6', senderId: OWNER_A, content: 'stop', receivedAtMs: 1001 }),
+    payload: makePayload({ messageId: 'mStop6', senderId: OWNER_A, content: '/stop', receivedAtMs: 1001 }),
     runtime,
     accountId: ACCOUNT,
     queue: q.queue,
@@ -612,7 +610,7 @@ await test('非旁路的潜在中断请求（abortPending, 非 bypass）同样�
   const laneKey = `qqbot:${ACCOUNT}:group:${GROUP}`;
   await q.queue.enqueue(buildIngressQueueId(ACCOUNT, 'mHead8'), makePayload({ messageId: 'mHead8', senderId: OWNER_A, content: '你好Head', receivedAtMs: 1000 }), { receivedAt: 1000, laneKey });
   await q.queue.enqueue(buildIngressQueueId(ACCOUNT, 'mB8'), makePayload({ messageId: 'mB8', senderId: MEMBER_B, content: '你好B', receivedAtMs: 1001 }), { receivedAt: 1001, laneKey });
-  // halt：中断触发词但非控制命令 ⇒ abortPending=true、bypass 未置位
+  // 模拟旧版本已冻结的非旁路中断行
   await q.queue.enqueue(buildIngressQueueId(ACCOUNT, 'mHalt8'), makePayload({ messageId: 'mHalt8', senderId: OWNER_A, content: 'halt', abortPending: true, receivedAtMs: 1002 }), { receivedAt: 1002, laneKey });
   await q.queue.enqueue(buildIngressQueueId(ACCOUNT, 'mD8'), makePayload({ messageId: 'mD8', senderId: OWNER_A, content: '你好D', receivedAtMs: 1003 }), { receivedAt: 1003, laneKey });
   const headClaim = await claimRow(q, buildIngressQueueId(ACCOUNT, 'mHead8'));
@@ -705,7 +703,7 @@ await test('主行已领取且被授权中断取消 ⇒ 保留主行交 drain �
   const headClaim = await claimRow(q, buildIngressQueueId(ACCOUNT, 'mHead10'));
   // 授权中断：主行是甲的、早于中断、已领取 ⇒ 只能登记台账（不持他批 token）
   const outcome = await runGroupAbortCancellation({
-    payload: makePayload({ messageId: 'mStop10', senderId: OWNER_A, content: 'stop', receivedAtMs: 1002 }),
+    payload: makePayload({ messageId: 'mStop10', senderId: OWNER_A, content: '/stop', receivedAtMs: 1002 }),
     runtime,
     accountId: ACCOUNT,
     queue: q.queue,
@@ -740,7 +738,7 @@ await test('pending 行在取消前被并发领取（delete 返回 false）⇒ �
   // 并发：另一 worker 先领走
   await q.queue.claim(buildIngressQueueId(ACCOUNT, 'mG'), { ownerId: 'other-worker' });
   const outcome = await runGroupAbortCancellation({
-    payload: makePayload({ messageId: 'mStopG', senderId: OWNER_A, content: 'stop', receivedAtMs: 1001 }),
+    payload: makePayload({ messageId: 'mStopG', senderId: OWNER_A, content: '/stop', receivedAtMs: 1001 }),
     runtime,
     accountId: ACCOUNT,
     queue: q.queue,
@@ -760,7 +758,7 @@ await test('重复事件（同 messageId 重复入队）⇒ 取消幂等，不�
   await q.queue.enqueue(id, makePayload({ messageId: 'mH', senderId: OWNER_A, content: '你好H', receivedAtMs: 1000 }), { receivedAt: 1000, laneKey: 'L' });
   const dup = await q.queue.enqueue(id, makePayload({ messageId: 'mH', senderId: OWNER_A, content: '你好H', receivedAtMs: 1000 }), { receivedAt: 1000, laneKey: 'L' });
   assert.equal((dup as { duplicate?: boolean }).duplicate, true, '重复入队被判 duplicate（core 语义）');
-  const stopPayload = makePayload({ messageId: 'mStopH', senderId: OWNER_A, content: 'stop', receivedAtMs: 1001 });
+  const stopPayload = makePayload({ messageId: 'mStopH', senderId: OWNER_A, content: '/stop', receivedAtMs: 1001 });
   const first = await runGroupAbortCancellation({ payload: stopPayload, runtime, accountId: ACCOUNT, queue: q.queue });
   assert.deepEqual(first.cancelledRowIds, [id]);
   assert.equal(first.cancelled, true, 'pending 直删成功 ⇒ 真实已结算 ⇒ cancelled=true');
@@ -796,7 +794,7 @@ await test('已准入的新中断请求可取消缺准入快照的旧普通消�
   delete (legacy as Record<string, unknown>).abortPending;
   await q.queue.enqueue(buildIngressQueueId(ACCOUNT, 'mOld'), legacy, { receivedAt: 1000, laneKey: 'L' });
   const outcome = await runGroupAbortCancellation({
-    payload: makePayload({ messageId: 'mStopOld', senderId: OWNER_A, content: 'stop', receivedAtMs: 1001 }),
+    payload: makePayload({ messageId: 'mStopOld', senderId: OWNER_A, content: '/stop', receivedAtMs: 1001 }),
     runtime,
     accountId: ACCOUNT,
     queue: q.queue,
@@ -815,7 +813,7 @@ await test('新载荷冻结准入快照与 abortPending；旧行缺失按 admiss
   assert.deepEqual(row?.payload.channelAdmission, { admitted: true, reason: 'allowlist-match' }, '入队时冻结准入快照');
   assert.equal(row?.payload.abortPending, undefined, '普通消息不冻结 abortPending（载荷精简）');
   const outcome = await runGroupAbortCancellation({
-    payload: { ...makePayload({ messageId: 'mStopAdm', senderId: OWNER_A, content: 'stop', receivedAtMs: 1001, channelAdmission: undefined }) },
+    payload: { ...makePayload({ messageId: 'mStopAdm', senderId: OWNER_A, content: '/stop', receivedAtMs: 1001, channelAdmission: undefined }) },
     runtime,
     accountId: ACCOUNT,
     queue: q.queue,
@@ -835,7 +833,7 @@ await test('裸 runtime：中断入队返回 not_applicable（直发），不抛
   await beforeEachTest();
   const { log, warns } = makeLog();
   const runtime = makeBareRuntime(OWNER_CFG);
-  const outcome = await enqueue(runtime, { messageId: 'mDegrade', senderId: OWNER_A, content: 'stop', receivedAt: 1000, log });
+  const outcome = await enqueue(runtime, { messageId: 'mDegrade', senderId: OWNER_A, content: '/stop', receivedAt: 1000, log });
   assert.equal(outcome, 'not_applicable', '持久化不可用 ⇒ 直发降级');
   assert.deepEqual(warns.filter((m) => /中断取消处理失败/.test(m)), [], '无队列可取消不是错误路径，不得 WARN');
   resetIngressStateForTest();
@@ -862,7 +860,7 @@ await test('9.1 授权延迟：闸门暂缓派发（不提前提交），结算�
   const headClaim = await claimRow(q, buildIngressQueueId(ACCOUNT, 'mJ'));
   // 授权延迟 80ms（远小于超时 2000ms）的中断调度（模拟授权慢）
   const sched = scheduleGroupAbortCancellation({
-    payload: makePayload({ messageId: 'mStopJ', senderId: OWNER_A, content: 'stop', abortPending: true, receivedAtMs: 1002 }),
+    payload: makePayload({ messageId: 'mStopJ', senderId: OWNER_A, content: '/stop', abortPending: true, receivedAtMs: 1002 }),
     runtime,
     accountId: ACCOUNT,
     queue: q.queue,
@@ -897,7 +895,7 @@ await test('9.2 授权超时 ⇒ fail-closed：不取消任何消息、闸门释
   const runtime = makeQueueRuntime(OWNER_CFG, q);
   await q.queue.enqueue(buildIngressQueueId(ACCOUNT, 'mK2'), makePayload({ messageId: 'mK2', senderId: OWNER_A, content: '你好K', receivedAtMs: 1000 }), { receivedAt: 1000, laneKey: 'L' });
   const sched = scheduleGroupAbortCancellation({
-    payload: makePayload({ messageId: 'mStopK2', senderId: OWNER_A, content: 'stop', abortPending: true, receivedAtMs: 1001 }),
+    payload: makePayload({ messageId: 'mStopK2', senderId: OWNER_A, content: '/stop', abortPending: true, receivedAtMs: 1001 }),
     runtime,
     accountId: ACCOUNT,
     queue: q.queue,
@@ -923,7 +921,7 @@ await test('9.3 迟到授权结果（超时后以完全符合条件的事实结�
   const deletesBefore = q.deleteCalls.length;
   // 授权 120ms 后以真实（owner ⇒ eligible）事实结算，但超时 50ms ⇒ 结果必须被丢弃
   const sched = scheduleGroupAbortCancellation({
-    payload: makePayload({ messageId: 'mStopK', senderId: OWNER_A, content: 'stop', abortPending: true, receivedAtMs: 1001 }),
+    payload: makePayload({ messageId: 'mStopK', senderId: OWNER_A, content: '/stop', abortPending: true, receivedAtMs: 1001 }),
     runtime,
     accountId: ACCOUNT,
     queue: q.queue,
@@ -946,7 +944,7 @@ await test('9.4 授权失败（resolver 抛错）⇒ fail-closed：不取消、�
   const runtime = makeQueueRuntime(OWNER_CFG, q);
   await q.queue.enqueue(buildIngressQueueId(ACCOUNT, 'mL'), makePayload({ messageId: 'mL', senderId: OWNER_A, content: '你好L', receivedAtMs: 1000 }), { receivedAt: 1000, laneKey: 'L' });
   const sched = scheduleGroupAbortCancellation({
-    payload: makePayload({ messageId: 'mStopL', senderId: OWNER_A, content: 'stop', abortPending: true, receivedAtMs: 1001 }),
+    payload: makePayload({ messageId: 'mStopL', senderId: OWNER_A, content: '/stop', abortPending: true, receivedAtMs: 1001 }),
     runtime,
     accountId: ACCOUNT,
     queue: q.queue,
@@ -970,14 +968,14 @@ await test('9.5 并发到达：同群两个中断 ⇒ 闸门计数，各按自�
   await q.queue.enqueue(buildIngressQueueId(ACCOUNT, 'mN2'), makePayload({ messageId: 'mN2', senderId: OWNER_A, content: '你好2', receivedAtMs: 1005 }), { receivedAt: 1005, laneKey: 'L' });
   // 并发两个中断：stop1（cutoff 1010，授权 60ms）、stop2（cutoff 1015，授权 140ms）
   const sched1 = scheduleGroupAbortCancellation({
-    payload: makePayload({ messageId: 'mStopN1', senderId: OWNER_A, content: 'stop', abortPending: true, receivedAtMs: 1010 }),
+    payload: makePayload({ messageId: 'mStopN1', senderId: OWNER_A, content: '/stop', abortPending: true, receivedAtMs: 1010 }),
     runtime,
     accountId: ACCOUNT,
     queue: q.queue,
     resolveAuthorization: realAuthWithDelay(60),
   });
   const sched2 = scheduleGroupAbortCancellation({
-    payload: makePayload({ messageId: 'mStopN2', senderId: OWNER_A, content: 'stop', abortPending: true, receivedAtMs: 1015 }),
+    payload: makePayload({ messageId: 'mStopN2', senderId: OWNER_A, content: '/stop', abortPending: true, receivedAtMs: 1015 }),
     runtime,
     accountId: ACCOUNT,
     queue: q.queue,
@@ -1009,7 +1007,7 @@ await test('9.6 闸门按 账号+群 维度：他群的派发不被阻塞', asyn
   const otherClaim = await claimRow(q, buildIngressQueueId(ACCOUNT, 'mO'));
   // 本群的授权闸（授权 150ms）
   const sched = scheduleGroupAbortCancellation({
-    payload: makePayload({ messageId: 'mStopGate', senderId: OWNER_A, content: 'stop', abortPending: true, receivedAtMs: 1002 }),
+    payload: makePayload({ messageId: 'mStopGate', senderId: OWNER_A, content: '/stop', abortPending: true, receivedAtMs: 1002 }),
     runtime,
     accountId: ACCOUNT,
     queue: q.queue,
@@ -1118,7 +1116,7 @@ await test('9.8 授权后队列读抛错（非瞬态）⇒ 调度器封口：voi
     // 生产形态：调用方 void（fire-and-forget，见 ingress-queue.ts enqueueGroupInbound）
     // ——调度器若封口不严，rejection 会逃逸成 unhandledRejection（宿主默认退出进程）。
     void scheduleGroupAbortCancellation({
-      payload: makePayload({ messageId: 'mStopErr', senderId: OWNER_A, content: 'stop', abortPending: true, receivedAtMs: 1001 }),
+      payload: makePayload({ messageId: 'mStopErr', senderId: OWNER_A, content: '/stop', abortPending: true, receivedAtMs: 1001 }),
       runtime,
       accountId: ACCOUNT,
       queue: poisonQueue,
@@ -1150,7 +1148,7 @@ await test('9.9 授权器同步抛错 ⇒ 调度器封口：不 reject、reason=
     // resolveAuthorization **同步抛错**（连 Promise 都没拿到）⇒ 闸门也必须在
     // 所有路径释放（评审必修 1：含授权器同步抛错的情形）。
     const outcome = await scheduleGroupAbortCancellation({
-      payload: makePayload({ messageId: 'mStopSync', senderId: OWNER_A, content: 'stop', abortPending: true, receivedAtMs: 1001 }),
+      payload: makePayload({ messageId: 'mStopSync', senderId: OWNER_A, content: '/stop', abortPending: true, receivedAtMs: 1001 }),
       runtime,
       accountId: ACCOUNT,
       queue: q.queue,
@@ -1186,7 +1184,7 @@ await test('9.10 组批前闸：慢授权在途时并发启动的派发必须等
   const headClaim = await claimRow(q, buildIngressQueueId(ACCOUNT, 'mHead10b'));
   // 慢授权（120ms）在途 ⇒ 闸举起；同时并发启动派发
   const sched = scheduleGroupAbortCancellation({
-    payload: makePayload({ messageId: 'mStop10b', senderId: OWNER_A, content: 'stop', abortPending: true, receivedAtMs: 1002 }),
+    payload: makePayload({ messageId: 'mStop10b', senderId: OWNER_A, content: '/stop', abortPending: true, receivedAtMs: 1002 }),
     runtime,
     accountId: ACCOUNT,
     queue: q.queue,
@@ -1215,7 +1213,7 @@ await test('9.11 派发前闸：中断在收集窗口内到达（经真实调度
   const runtime = makeQueueRuntime({ ...OWNER_CFG, messages: { inbound: { byChannel: { qqbot: 150 } } } }, q);
   const laneKey = `qqbot:${ACCOUNT}:group:${GROUP}`;
   const xId = buildIngressQueueId(ACCOUNT, 'mX11');
-  const stopPayload = makePayload({ messageId: 'mStop11', senderId: OWNER_A, content: 'stop', abortPending: true, receivedAtMs: 1002 });
+  const stopPayload = makePayload({ messageId: 'mStop11', senderId: OWNER_A, content: '/stop', abortPending: true, receivedAtMs: 1002 });
   await q.queue.enqueue(buildIngressQueueId(ACCOUNT, 'mHead11'), makePayload({ messageId: 'mHead11', senderId: MEMBER_B, content: '你好Head', receivedAtMs: 999 }), { receivedAt: 999, laneKey });
   await q.queue.enqueue(xId, makePayload({ messageId: 'mX11', senderId: OWNER_A, content: '你好X', receivedAtMs: 1000 }), { receivedAt: 1000, laneKey });
   await q.queue.enqueue(buildIngressQueueId(ACCOUNT, 'mStop11'), stopPayload, { receivedAt: 1002, laneKey });
@@ -1270,7 +1268,7 @@ await test('9.12 授权后队列读悬挂 ⇒ 有界超时折算 cancel-error：
     listClaims: async () => new Promise<never>(() => {}),
   } as unknown as ChannelIngressQueue<QQBotIngressPayload>;
   const sched = scheduleGroupAbortCancellation({
-    payload: makePayload({ messageId: 'mStopHang12', senderId: OWNER_A, content: 'stop', abortPending: true, receivedAtMs: 1001 }),
+    payload: makePayload({ messageId: 'mStopHang12', senderId: OWNER_A, content: '/stop', abortPending: true, receivedAtMs: 1001 }),
     runtime,
     accountId: ACCOUNT,
     queue: hangingQueue,

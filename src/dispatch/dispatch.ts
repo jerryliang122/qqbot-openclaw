@@ -496,7 +496,7 @@ async function dispatchPrepared(
   dlog?.debug(`received sender=${envelope.senderId} scope=${envelope.chatScope} msgId=${envelope.messageId}`);
 
   if (!adapters.inboundRun || !adapters.dispatchInbound) {
-    dlog?.error(`runtime adapter inboundRun/inbound.dispatch not available (openclaw=${adapters.version}, requires >=2026.12.10)`);
+    dlog?.error(`runtime adapter inboundRun/inbound.dispatch not available (openclaw=${adapters.version}, requires >=2026.12.22)`);
     return;
   }
 
@@ -530,7 +530,7 @@ async function dispatchPrepared(
   // ── 命令判定（统一契约，issue #263 任务 A）──
   // 同步判定只做一次（body 装配时产出），dispatch 直接消费：
   // - `candidate` + 规范化 `commandBody`（命令候选）；
-  // - `abortIntent`（SDK `isAbortRequestText` 全量触发词的裸词中断意图）；
+  // - `abortIntent`（SDK `isAbortRequestText` 判定的中断意图）；
   // - `scope` / `order`（取消范围与到达序）。
   // 来源按 resolveCommandIntakeSource 分类（单题答案 ⇒ interaction-answer）：
   // 对 body 装配已产出的结论同样生效（装配阶段来源恒为 current-text）。

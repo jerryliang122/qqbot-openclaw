@@ -495,13 +495,13 @@ await test('单条消息 → 原样直发（无分节头，body 不变）', asyn
 await test('控制命令（stop）旁路防抖，立即 dispatch', async () => {
   const scenario = setupScenario({ debounceMs: W });
   const stop = makeC2CMsgAndCtx({
-    content: 'stop',
-    assembledBody: { webBody: 'stop', agentBody: 'stop', rawBody: 'stop' },
+    content: '/stop',
+    assembledBody: { webBody: '/stop', agentBody: '/stop', rawBody: '/stop' },
   });
   assert.equal(await keepAlive(fire(scenario, stop)), true);
   // 旁路路径在 enqueue 内同步完成 dispatch，无需等窗口
   assert.equal(scenario.captured.length, 1, `expected immediate dispatch, got ${scenario.captured.length}`);
-  assert.equal(scenario.captured[0]!.ingest.textForCommands, 'stop');
+  assert.equal(scenario.captured[0]!.ingest.textForCommands, '/stop');
 });
 
 await test('斜杠命令旁路：不被合并，原样直发（pending buffer 先冲刷，保序）', async () => {
@@ -809,8 +809,8 @@ await test('turn 运行中到达的控制命令（stop）同样立即 dispatch',
   assert.equal(scenario.captured.length, 1);
 
   const stopWord = makeC2CMsgAndCtx({
-    content: 'stop',
-    assembledBody: { webBody: 'stop', agentBody: 'stop', rawBody: 'stop' },
+    content: '/stop',
+    assembledBody: { webBody: '/stop', agentBody: '/stop', rawBody: '/stop' },
   });
   const ps = fire(scenario, stopWord);
   await keepAlive(sleep(80));
@@ -819,7 +819,7 @@ await test('turn 运行中到达的控制命令（stop）同样立即 dispatch',
     2,
     'control word must dispatch while previous turn is still running',
   );
-  assert.equal(scenario.captured[1]!.ingest.textForCommands, 'stop');
+  assert.equal(scenario.captured[1]!.ingest.textForCommands, '/stop');
 
   releaseTurn();
   await keepAlive(Promise.all([pf, ps]));

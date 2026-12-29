@@ -136,8 +136,8 @@ await test('清洗后以 / 开头（「@bot /cmd」形态）⇒ 旁路（命令�
   assert.equal(bypass({ rawContent: '@bot /cmd', sanitizedContent: '/cmd' }), true);
 });
 
-await test('控制命令（stop）⇒ 旁路', () => {
-  assert.equal(bypass({ rawContent: 'stop' }), true);
+await test('控制命令（/stop）⇒ 旁路', () => {
+  assert.equal(bypass({ rawContent: '/stop' }), true);
 });
 
 await test('多问题 ask_user keyed 答案期间 ⇒ 旁路（合并会改写答案、认领失败）', () => {

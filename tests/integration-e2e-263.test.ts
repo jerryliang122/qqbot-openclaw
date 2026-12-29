@@ -158,7 +158,7 @@ function makeObservingRuntime(wire: RuntimeWire, extra: {
     return { queuedFinal: true, counts: { final: 1 } };
   };
   return {
-    version: '2026.12.10',
+    version: '2026.12.22',
     ...(extra.state ? { state: extra.state } : {}),
     channel: {
       inbound: {
@@ -656,7 +656,7 @@ await test('私聊 A、B、中断、C（配置授权）⇒ 框架恰收到 [中�
   const s = setupC2C({ debounceMs: W, cfg: { commands: { allowFrom: { qqbot: ['e2e-user'] } } } });
   const a = makeC2CMessage({ content: 'AAA 独有内容' });
   const b = makeC2CMessage({ content: 'BBB 独有内容' });
-  const stop = makeC2CMessage({ content: 'stop' });
+  const stop = makeC2CMessage({ content: '/stop' });
   const c = makeC2CMessage({ content: 'C 内容' });
 
   const pA = fireC2C(s, a);
@@ -669,7 +669,7 @@ await test('私聊 A、B、中断、C（配置授权）⇒ 框架恰收到 [中�
   await keepAlive(withTimeout(Promise.all([pA, pB, pStop, pC]), 5000, '私聊中断入队'));
 
   assert.equal(s.captured.length, 2, `应提交恰 2 次（中断、C），实际 ${s.captured.length}：${JSON.stringify(s.captured.map((x) => x.textForCommands))}`);
-  assert.equal(s.captured[0]!.textForCommands, 'stop', '第一条是中断请求本身（旁路直转）');
+  assert.equal(s.captured[0]!.textForCommands, '/stop', '第一条是中断请求本身（旁路直转）');
   assert.equal(s.captured[1]!.textForCommands, 'C 内容', '中断之后的 C 保留并提交');
   const all = s.captured.map((c) => `${c.textForCommands}\n${c.textForAgent}`).join('\n');
   assert.ok(!all.includes('AAA 独有内容'), 'A 被取消 ⇒ 不得出现在任何框架提交');
@@ -683,7 +683,7 @@ await test('私聊未授权（名单不含发送者）⇒ 一条都不取消，�
   const s = setupC2C({ debounceMs: W, cfg: { commands: { allowFrom: { qqbot: ['someone-else'] } } } });
   const a = makeC2CMessage({ content: 'AAA 未授权内容' });
   const b = makeC2CMessage({ content: 'BBB 未授权内容' });
-  const stop = makeC2CMessage({ content: 'stop' });
+  const stop = makeC2CMessage({ content: '/stop' });
   const c = makeC2CMessage({ content: 'C 未授权内容' });
 
   const pA = fireC2C(s, a);
@@ -698,7 +698,7 @@ await test('私聊未授权（名单不含发送者）⇒ 一条都不取消，�
   // A+B 同窗口 ⇒ 合并为一次冲刷提交（一条派发含两条正文）；中断与 C 各一次
   assert.equal(s.captured.length, 3, `未授权 ⇒ 3 次派发（A+B 合并、stop、C），实际 ${s.captured.length}：${JSON.stringify(texts)}`);
   const joined = texts.join('\n');
-  for (const t of ['AAA 未授权内容', 'BBB 未授权内容', 'stop', 'C 未授权内容']) {
+  for (const t of ['AAA 未授权内容', 'BBB 未授权内容', '/stop', 'C 未授权内容']) {
     assert.ok(joined.includes(t), `「${t}」必须被提交（fail-closed 不取消）`);
   }
 });
@@ -710,7 +710,7 @@ await test('群聊 甲A、乙B、甲中断、甲C（owner 授权）⇒ 只有甲
   const runtime = makeGroupRuntime(OWNER_CFG, captured, q);
   const mA = (await enqueueGroup({ runtime }, { senderId: JIA, content: '甲A独有内容' })).messageId;
   const mB = (await enqueueGroup({ runtime }, { senderId: YI, content: '乙B独有内容' })).messageId;
-  const mStop = (await enqueueGroup({ runtime }, { senderId: JIA, content: 'stop' })).messageId;
+  const mStop = (await enqueueGroup({ runtime }, { senderId: JIA, content: '/stop' })).messageId;
   const mC = (await enqueueGroup({ runtime }, { senderId: JIA, content: '甲C内容' })).messageId;
 
   // 入队后授权（真实调度）：等闸落定 ⇒ 甲A（同发送者、早于中断、未领取）被直删；
@@ -728,7 +728,7 @@ await test('群聊 甲A、乙B、甲中断、甲C（owner 授权）⇒ 只有甲
   await drainAllPending(q, runtime);
   assert.equal(captured.length, 3, `框架应恰收到 3 次提交，实际 ${captured.length}：${JSON.stringify(captured.map((c) => c.textForCommands))}`);
   assert.equal(captured[0]!.textForCommands, '乙B独有内容', '乙B 不在甲的取消范围 ⇒ 照常提交');
-  assert.equal(captured[1]!.textForCommands, 'stop', '第二轮提交中断请求');
+  assert.equal(captured[1]!.textForCommands, '/stop', '第二轮提交中断请求');
   assert.equal(captured[2]!.textForCommands, '甲C内容', '第三轮提交甲C');
   const all = captured.map((c) => `${c.textForCommands}\n${c.textForAgent}`).join('\n');
   assert.ok(!all.includes('甲A独有内容'), '被取消的甲A不得提交（无「先执行后取消」）');
@@ -742,7 +742,7 @@ await test('群聊未授权（owner 名单不含甲）⇒ 0 删除、四行全�
   for (const [sender, content] of [
     [JIA, '甲A未授权内容'],
     [YI, '乙B未授权内容'],
-    [JIA, 'stop'],
+    [JIA, '/stop'],
     [JIA, '甲C未授权内容'],
   ] as const) {
     await enqueueGroup({ runtime }, { senderId: sender, content });
@@ -755,7 +755,7 @@ await test('群聊未授权（owner 名单不含甲）⇒ 0 删除、四行全�
   const texts = captured.map((c) => c.textForCommands);
   assert.equal(captured.length, 3, `3 轮派发（甲A+乙B 合并、stop 分界、甲C），实际 ${captured.length}：${JSON.stringify(texts)}`);
   const joined = captured.map((c) => `${c.textForCommands}\n${c.textForAgent}`).join('\n');
-  for (const t of ['甲A未授权内容', '乙B未授权内容', 'stop', '甲C未授权内容']) {
+  for (const t of ['甲A未授权内容', '乙B未授权内容', '/stop', '甲C未授权内容']) {
     assert.ok(joined.includes(t), `「${t}」必须被提交（fail-closed）`);
   }
 });
@@ -767,7 +767,7 @@ await test('群聊授权配置非法（allowFrom 非对象）⇒ fail-closed：0
   const runtime = makeGroupRuntime({ commands: { allowFrom: 'not-an-object' } }, captured, q);
   for (const [sender, content] of [
     [JIA, '甲A非法配置内容'],
-    [JIA, 'stop'],
+    [JIA, '/stop'],
     [JIA, '甲C非法配置内容'],
   ] as const) {
     await enqueueGroup({ runtime }, { senderId: sender, content });
