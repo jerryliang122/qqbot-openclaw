@@ -386,7 +386,7 @@
           "sessionSwitching": {
             "type": "object",
             "additionalProperties": false,
-            "description": "私聊 /new 切换到独立会话（默认关闭）",
+            "description": "私聊独立会话管理（/new、/sessions、/switch，默认关闭）",
             "properties": {
               "enabled": {
                 "type": "boolean"
@@ -872,7 +872,7 @@
                 "sessionSwitching": {
                   "type": "object",
                   "additionalProperties": false,
-                  "description": "私聊 /new 切换到独立会话（默认关闭）",
+                  "description": "私聊独立会话管理（/new、/sessions、/switch，默认关闭）",
                   "properties": {
                     "enabled": {
                       "type": "boolean"
@@ -1081,7 +1081,7 @@
         },
         "sessionSwitching": {
           "label": "私聊独立会话",
-          "help": "开启后 /new 切换到独立会话，/reset 原地重置。"
+          "help": "私聊 /new 新建、/sessions 查看、/switch 切换、/reset 原地重置。"
         },
         "inboundDebounce": {
           "label": "私聊入站防抖",
