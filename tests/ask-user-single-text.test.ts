@@ -58,8 +58,6 @@ const {
   getPendingSingleQuestionState,
   markSingleQuestionResolved,
   isPendingAskUserSessionOwner,
-  _setSingleQuestionRegisteredAtForTest,
-  SINGLE_QUESTION_CLAIM_WINDOW_MS,
 } = await import('../src/features/question-helpers.ts');
 const { setMultiQuestionSubmitterForTest, setClaimTimeoutForTest } = await import('../src/features/question-submit.ts');
 const { enqueueC2CInboundMessage, resetC2CInboundDebouncersForTest, flushAllC2CInboundDebouncers } = await import('../src/features/inbound-debounce.ts');
@@ -628,39 +626,6 @@ await fresh('同 sessionKey 登记**多题** pending ⇒ 旧单题退役、不�
   } finally {
     uninstallFakeSubmitter();
     retirePendingMultiQuestion(multiQid);
-  }
-});
-
-group('7b. 评审 1b：直提资格窗口（框架默认问题超时 900s）');
-
-await fresh('窗口内照旧直提', async () => {
-  armPending({ sessionKey: 'qqbot:test:USER_SINGLE' });
-  installFakeSubmitter();
-  try {
-    const { forwarded } = await fireEnqueue({ content: '窗口内答案', messageId: 'M_R3' });
-    assert.equal(submitCalls.length, 1, '窗口内必须直提');
-    assert.equal(forwarded, false, '不转发框架');
-  } finally {
-    uninstallFakeSubmitter();
-  }
-});
-
-await fresh('超窗（>900s）⇒ 不接管、照旧转发', async () => {
-  const qid = armPending({ sessionKey: 'qqbot:test:USER_SINGLE' });
-  assert.equal(
-    _setSingleQuestionRegisteredAtForTest(qid, Date.now() - SINGLE_QUESTION_CLAIM_WINDOW_MS - 1000),
-    true,
-    '前置：登记时刻拨到窗口之前',
-  );
-  installFakeSubmitter();
-  try {
-    const { forwarded } = await keepAlive(fireEnqueue({ content: '超窗的答案', messageId: 'M_R4' }));
-    assert.equal(submitCalls.length, 0, '超窗不得直提');
-    assert.equal(forwarded, true, '照旧转发（消息不丢）');
-    // pending 由 dispatch 起点既有逻辑清（新语义：超窗后插件不再管它）
-  } finally {
-    uninstallFakeSubmitter();
-    markSingleQuestionResolved(qid);
   }
 });
 

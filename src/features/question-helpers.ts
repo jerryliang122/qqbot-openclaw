@@ -1153,31 +1153,12 @@ interface PendingSingleQuestion {
   sessionKey?: string;
   /** 正在提交答案（防并发重复提交；语义对齐多题的 `resolving`） */
   submitting: boolean;
-  /** 登记时刻（直提资格窗口 900s 的起点，见 registerPendingSingleQuestion） */
-  registeredAtMs: number;
   expiresAtMs: number;
   cleanupTimer: ReturnType<typeof setTimeout>;
 }
 
 /** gateway 默认问题超时 15min，这里留 10min 余量兜住投递延迟 */
 const DEFAULT_SINGLE_QUESTION_TTL_MS = 25 * 60 * 1000;
-
-/**
- * 单题直提**资格窗口**（毫秒）：从登记时刻起，框架默认问题超时
- * `normalizeQuestionTimeoutSeconds(e) = clamp(e ?? 900)` 的 **900s** 内才
- * 允许插件直提（PR #285 评审 1b）。超窗 ⇒ 框架侧该题大概率已超时，同
- * session（私聊默认 `dmScope = main`，多用户共用 sessionKey）可能已换成
- * 别人的新题——陈旧直提会答到别人的题上，只走原路径转发。
- */
-export const SINGLE_QUESTION_CLAIM_WINDOW_MS = 900 * 1000;
-
-/** 测试用：改写单题 pending 的登记时刻（直提资格窗口用例） */
-export function _setSingleQuestionRegisteredAtForTest(questionId: string, registeredAtMs: number): boolean {
-  const entry = pendingSingleQuestions.get(questionId);
-  if (!entry) return false;
-  entry.registeredAtMs = registeredAtMs;
-  return true;
-}
 
 // 待答状态桥（issue #147 B2）：与上方多问题 store 同款 sharedState 共享——
 // 双模块实例下登记与查询落在不同副本 ⇒ 用户作答丢失（原因详见上方注释）。
@@ -1193,11 +1174,12 @@ const pendingSingleByConversation = sharedState<Map<string, string>>('pendingSin
  * sessionKey -> questionId，single 与 multi **共用**的会话级归属索引。
  *
  * ── 为什么必须有（PR #285 评审 1a）──────────────────────────────────
- * 私聊路由默认 `dmScope = main` ⇒ 不同私聊用户**共用一个 sessionKey**。
- * A 的 Q1 在框架侧超时（默认 900s）后、插件 pending（25min TTL）仍有效时，
- * B 在同一 session 发起 Q2 ⇒ A 迟到的文本若仍按自己的陈旧 pending 直提
- * （`claimPendingAgentQuestionAnswer({ sessionKey, text })`），框架按
- * sessionKey 查表命中的是 **B 的 Q2** ⇒ A 的文本答了 B 的题。
+ * 框架不变量：一个 sessionKey 同时只挂**一道**挂起的 ask_user 题
+ * （`registerPendingAgentQuestion` 对同 session 已有挂起记录直接抛
+ * `session already has a pending agent input request`）。插件 pending 的
+ * TTL（25min）比框架侧单题生命周期长，若不同步退役，陈旧 pending 会指向
+ * 一道框架侧已不存在的题（直提按 sessionKey 查表命中本 session 的**新**题
+ * ⇒ 旧答案答到新题上）。
  *
  * 规则：一个 sessionKey 同时只挂**一个** pending（single 或 multi）；
  * 新登记把旧的退役（single 移除 / multi 置 terminal），捕获前再校验一次。
@@ -1269,7 +1251,9 @@ export function registerPendingSingleQuestion(
   }
 
   // 同 session 已挂着另一道题（single 或 multi）⇒ 先退役（评审 1a）：
-  // 一个 sessionKey 同时只挂一个 pending，防止陈旧直提答到别人的新题上。
+  // 对齐框架不变量「一个 sessionKey 同时只挂一道题」——框架
+  // `registerPendingAgentQuestion` 同 session 已有挂起记录会抛；插件侧
+  // 不退役的话，陈旧 pending 会指向框架侧已不存在的题。
   if (sessionKey) retirePendingAskUserForSession(sessionKey, questionId);
 
   const entry: PendingSingleQuestion = {
@@ -1277,10 +1261,6 @@ export function registerPendingSingleQuestion(
     scope,
     targetId,
     submitting: false,
-    // 直提资格窗口的起点（评审 1b）：框架默认问题超时 900s
-    // （`normalizeQuestionTimeoutSeconds` 的 clamp 默认值），超窗后框架侧
-    // 大概率已换题，不再允许直提。
-    registeredAtMs: Date.now(),
     ...(anchorMsgId ? { anchorMsgId } : {}),
     ...(sessionKey ? { sessionKey } : {}),
     expiresAtMs: Date.now() + ttlMs,
@@ -1328,13 +1308,12 @@ export function findPendingSingleQuestionByConversation(
  */
 export function getPendingSingleQuestionState(
   questionId: string,
-): { sessionKey?: string; submitting: boolean; registeredAtMs: number } | null {
+): { sessionKey?: string; submitting: boolean } | null {
   const entry = pendingSingleQuestions.get(questionId);
   if (!entry || entry.expiresAtMs <= Date.now()) return null;
   return {
     ...(entry.sessionKey ? { sessionKey: entry.sessionKey } : {}),
     submitting: entry.submitting,
-    registeredAtMs: entry.registeredAtMs,
   };
 }
 
