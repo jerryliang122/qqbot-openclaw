@@ -17,13 +17,19 @@ permissions:
   contents: read
 
 jobs:
-  check:
-    name: Typecheck · Lint · Build · Test
+  tests:
+    name: Tests (shard ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -43,9 +49,11 @@ jobs:
           fi
 
       - name: Typecheck
+        if: matrix.shard == 0
         run: npm run typecheck
 
       - name: Runtime access lint
+        if: matrix.shard == 0
         run: npm run lint:runtime
 
       - name: Build
@@ -54,23 +62,51 @@ jobs:
       - name: Test
         env:
           NODE_V8_COVERAGE: ${{ runner.temp }}/v8-coverage
-        run: |
-          status=0
-          for f in tests/*.test.ts; do
-            echo "::group::$f"
-            if ! npx tsx "$f"; then
-              echo "::error file=$f::test failed"
-              status=1
-            fi
-            echo "::endgroup::"
-          done
-          exit $status
+        run: node .github/test-shard.mjs ${{ matrix.shard }} ${{ strategy.job-total }}
+
+      - name: Upload shard coverage
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: v8-coverage-${{ matrix.shard }}
+          path: ${{ runner.temp }}/v8-coverage/*.json
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  # Preserve the required status check even when a matrix job fails.
+  check:
+    name: Typecheck · Lint · Build · Test
+    needs: tests
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Require every shard to pass
+        if: needs.tests.result != 'success'
+        run: exit 1
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: v8-coverage-*
+          path: ${{ runner.temp }}/v8-coverage
+          merge-multiple: true
 
       - name: Coverage report
-        if: always()
         env:
           NODE_V8_COVERAGE: ${{ runner.temp }}/v8-coverage
+        shell: bash
         run: |
+          compgen -G "$NODE_V8_COVERAGE/*.json" > /dev/null
           echo "### 📊 Test coverage (src/** + index.ts)" >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           npx -y c8@10 report \
