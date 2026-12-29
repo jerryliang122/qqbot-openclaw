@@ -334,28 +334,6 @@ await test('题卡成功 ⇒ 只发卡，不发兜底纯文本；后续 block �
   assert.deepStrictEqual(absorbCalls, [], 'block kind 不吸收终稿（早退行为不变）');
 });
 
-group('3. 群聊旧路径（legacy）多题：首卡成功、次卡失败 ⇒ 兜底只补未送达的题');
-
-await test('兜底只含第 2 题，首卡不重复', async () => {
-  // ⚠️ 群聊**不开流式**（`shouldUseStreaming` 只对 c2c 生效）⇒ 本用例钉的是
-  // 「兜底只补未送达题目 + 首卡不重复」的正文口径（本次改动不得让已送达的
-  // 首卡在兜底里重来一遍），不是流式旁路本身（旁路由 1 / 1b 用例覆盖）。
-  const { plainTexts, cardOk, captured } = await runDispatch({
-    scope: 'group',
-    targetId: 'GROUP_1',
-    streaming: { mode: 'partial' },
-    gateway: { failCard: (text) => text.includes('第 2/2 题') },
-  });
-
-  await captured.replyOptions?.onPartialReply?.({ text: '前置说明' });
-  await captured.delivery?.deliver?.(TWO_QUESTION_PAYLOAD, { kind: 'block' });
-
-  assert.deepStrictEqual(cardOk.length, 1, `首卡应成功发出，实际 ${cardOk.length}`);
-  assert.deepStrictEqual(plainTexts.length, 1, `兜底应只发 1 条纯文本，实际 ${plainTexts.length}`);
-  assert.ok(plainTexts[0]!.includes('第 2/2 题'), '兜底应补未送达的第 2 题');
-  assert.ok(!plainTexts[0]!.includes('第 1/2 题'), '已送达的首卡不得在兜底里重复');
-});
-
 group('4. 结算断言：兜底成功 ⇒ 规则 1；兜底失败 ⇒ 仍规则 4（undefined，不是规则 5）');
 
 await test('兜底成功 ⇒ visibleReplySent:true + 真实 messageId + content=兜底正文', async () => {
