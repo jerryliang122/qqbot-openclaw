@@ -262,9 +262,16 @@ export function createReplyDelivery(options: ReplyDeliveryOptions) {
 
     // 题卡失败时必须让 block 正文穿过流式早退，保留原有去重和结算路径。
     // ask_user 题卡路径**仅 c2c**：群聊若异常收到 askUser payload，按普通
-    // payload 走原投递路径（不建 pending、不渲染题卡）。
+    // payload 走原投递路径（不建 pending、不渲染题卡），并打一条 warn 让
+    // 「群聊没有 ask_user 工具」这个外部假设被打破时可观测。
     const candidate = payload as Parameters<typeof isAskUserPayload>[0];
-    if (text && !isGroup && (isAskUserPayload(candidate) || isNonSingleAskUserPayload(candidate))) {
+    const isAskUser = isAskUserPayload(candidate) || isNonSingleAskUserPayload(candidate);
+    if (text && isGroup && isAskUser) {
+      dlog?.warn(
+        `[question] askUser payload in group ignored (ask_user is c2c-only) account=${account.accountId}`,
+      );
+    }
+    if (text && !isGroup && isAskUser) {
       const outcome = await deliverAskUser({
         ask: candidate.channelData.askUser, text, account, peerId,
         to: qualifiedTarget, anchorMsgId: replyToId, sessionKey,

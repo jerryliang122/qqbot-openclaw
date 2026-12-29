@@ -40,17 +40,20 @@
  * - 一个 sessionKey 同时只挂**一个** pending（对齐框架不变量，框架
  *   `registerPendingAgentQuestion` 同 session 已有挂起记录会抛）：同
  *   session 登记新题先退役旧题，捕获前再校验归属
- *   （`isPendingAskUserSessionOwner`）。
+ *   （`isPendingAskUserSessionOwner`）；
+ * - **一个 c2c 会话（conversation）同时只挂一单 pending**：conversation 索引
+ *   唯一，single/multi 互顶（含同会话跨 session 切换——有意取舍，见
+ *   `retireConversationHolder`）。
  */
 
 import { sharedState } from '../utils/shared-state.js';
-import type { QuestionDef } from './question-card.js';
+import type { MultiQuestionDef } from './question-payload.js';
 
 /** 一次多问题整单的答案（题号 -> 按钮选项序号或自由文本） */
 export type MultiQuestionAnswer = { optionIndex: number } | { text: string };
 
 /** 多题 pending 的题目结构（= 渲染层的 QuestionDef，别名保留既有调用方口径） */
-export type MultiQuestionDef = QuestionDef;
+export type { MultiQuestionDef };
 
 interface PendingAskCommon {
   /** 登记账号（claimed-answer 登记表的会话键需要；openid 是 per-account 的） */
@@ -222,9 +225,14 @@ function detachExisting(questionId: string, sessionKey?: string): void {
 
 /**
  * 退役同一会话里挂着的**上一单**（不同 questionId；single/multi 互顶）。
- * 统一 conversation 索引 ⇒ 一个会话同一时刻只有一单 pending；框架不变量
- * 也是「一个 session 同时只挂一道题」。multi：置 terminal（旧卡片点选按
- * terminal 静默忽略）；single：整条移除。
+ * 统一 conversation 索引 ⇒ 一个 QQ c2c 会话同一时刻只有一单 pending。
+ *
+ * ⚠️ 这是**会话（conversation）级**退役，不是仅同 sessionKey：即使同一
+ * c2c 会话中途切了 OpenClaw session（`/sessions` / thread binding），新题
+ * 登记也会把旧单退役——避免同一 QQ 会话里两单 pending 争抢入站文本。
+ * 这是有意取舍（框架只保证 per-session 一题；旧单只能等框架超时 / 按钮
+ * 单题仍可经框架 `resolveOption` 回答）。multi：置 terminal（旧卡片点选
+ * 按 terminal 静默忽略）；single：整条移除。
  */
 function retireConversationHolder(accountId: string, targetId: string, keepQuestionId: string): void {
   const previousId = pendingAskByConversation.get(conversationKey(accountId, targetId));

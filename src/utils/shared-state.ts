@@ -36,7 +36,7 @@
  * - key 命名：新 key 用 `<module>.<name>` 小驼峰（如
  *   `'webhookDispatchTracker.nextDispatchId'`）；既有扁平 key（`'gateways'` /
  *   `'runtime'` / `'historyStore'` / `'ingressEffectGuards'` /
- *   `'pendingMultiQuestions'` 等）保留不改。实际 Symbol key 为
+ *   `'pendingAskQuestions'` 等）保留不改。实际 Symbol key 为
  *   `openclaw-qqbot.<key>`，**改 key 等于换一份新状态**——全部 key 由
  *   tests/shared-module-state.test.ts 的 REQUIRED_SHARED_KEYS 锁定
  *   （改 key / 新增未登记都必红）。

@@ -79,8 +79,8 @@ interface TextCaptureParams {
   ctx: MiddlewareContext;
   msg: QQBotInboundMessage;
   account: ResolvedQQBotAccount;
-  /** 仅单题直提的回落转发需要 */
-  runtime?: PluginRuntime;
+  /** 单题直提的回落转发需要（必填——调用方必须传真实 runtime） */
+  runtime: PluginRuntime;
   log?: PluginLogger;
 }
 
@@ -334,7 +334,7 @@ function planSingleQuestionTextCaptureThunk(params: {
   ctx: MiddlewareContext;
   msg: QQBotInboundMessage;
   account: ResolvedQQBotAccount;
-  runtime?: PluginRuntime;
+  runtime: PluginRuntime;
   log?: PluginLogger;
 }): (() => Promise<void>) | null {
   const { ctx, msg, account, runtime, log } = params;
@@ -362,7 +362,8 @@ function planSingleQuestionTextCaptureThunk(params: {
     }).candidate
   ) return null;
 
-  // 多题 pending 在场 ⇒ 多题拦截层已经接管（或旁路），单题捕获不介入。
+  // 防御性互斥：统一 conversation 索引下一会话只有一单 pending；若同会话
+  // 实际挂的是多题（多题拦截层已优先处理），单题捕获不介入。
   if (
     findMultiQuestionEntryByConversation(account.accountId, 'c2c', msg.replyTarget.targetId)
   ) return null;
@@ -424,7 +425,7 @@ function planSingleQuestionTextCaptureThunk(params: {
         openId: msg.senderId,
         target: to,
       },
-      () => dispatchToOpenClaw(ctx, msg, account, runtime as PluginRuntime, log),
+      () => dispatchToOpenClaw(ctx, msg, account, runtime, log),
     );
 
   return async () => {
