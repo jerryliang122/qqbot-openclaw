@@ -13,6 +13,7 @@
 ### 变更
 
 - **`ask_user` 重构为 c2c only：群聊 legacy ask_user 路径整体移除**。群聊没有 `ask_user` 工具（框架按会话面授予工具），不为群聊维护 ask_user 路径。移除的机制：群聊多题「一次发全部题卡」的发卡分支、多题「确认卡」（`✅ 提交` / `✏️ 改一改` 指令按钮代发 keyed 文本）、`recordMultiQuestionTap` 等群聊点选缓冲路径、群入站的「multi pending 在场 ⇒ 合批旁路」分支、多题 pending 的 `legacy`/`sequential` 形态字段（只保留 c2c sequential）。群聊异常收到 askUser payload 时按普通 payload 走原投递路径（不建 pending、不渲染题卡）；群聊其他功能（入站队列、合批、派发、取消、命令）不受影响。
+- **群聊工具策略显式 `deny: ['ask_user']`**：`agentPrompt.questionInputMode: 'buttons'` 是**频道级**声明（core 的 `resolveConversationQuestionInputMode` 不区分群聊/私聊），单靠它无法保证群聊没有 `ask_user`。现在 `resolveGroupToolPolicyConfig` 对**所有**群聊工具策略（`restricted` / `full` / 显式 `groups.<id>.tools`）都补 `deny: ['ask_user']`（deny 优先于 allow；`full` 仅 deny ask_user、不收紧其它工具），群聊真正拿不到 `ask_user` 工具。
 
 ### 重构
 

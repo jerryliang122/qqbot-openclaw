@@ -72,6 +72,11 @@ export const qqbotAgentPromptAdapter = {
    *
    * `as const` 不可省：让推断类型是字面量 `"buttons"` 而不是 `string`，
    * 这样钉版抬到声明了该字段的 openclaw 时类型仍成立。
+   *
+   * ⚠️ 该声明是**频道级**（core 的 `resolveConversationQuestionInputMode`
+   * 不区分群聊 / 私聊）⇒ 「群聊没有 ask_user」不靠这里，而由
+   * `config.ts` 的 `resolveGroupToolPolicyConfig` 对所有群聊工具策略显式
+   * `deny: ['ask_user']` 兜底（restricted / full / 显式 groups.tools 三路径）。
    */
   questionInputMode: 'buttons' as const,
 
