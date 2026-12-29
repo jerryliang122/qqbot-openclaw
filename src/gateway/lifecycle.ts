@@ -77,7 +77,9 @@ export async function startAccountWithCredentialRecovery(ctx: StartAccountContex
   registerGateway(account.accountId, gw);
   const syncPanels = account.config.commandPanel === false
     ? undefined
-    : createCommandPanelSync(gw.bot.api, cfg, log, abortSignal);
+    : createCommandPanelSync(gw.bot.api, cfg, log, {
+        signal: abortSignal, sessionSwitching: account.config.sessionSwitching?.enabled === true,
+      });
 
   ctx.setStatus({
     ...ctx.getStatus(),
