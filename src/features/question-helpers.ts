@@ -1129,6 +1129,16 @@ interface PendingSingleQuestion {
   targetId: string;
   /** 本轮 inbound 的 msg_id（显式锚点，非池化选取） */
   anchorMsgId?: string;
+  /**
+   * 框架挂起 ask_user 记录的 sessionKey——`claimPendingAgentQuestionAnswer`
+   * 的查表键（与多题 pending 的 `sessionKey` 同语义）。
+   *
+   * 缺省 ⇒ 插件直提不可用（框架按 session 查表）⇒ 单题文本作答走原路径
+   * （防抖旁路 + 转发框架），不接管。
+   */
+  sessionKey?: string;
+  /** 正在提交答案（防并发重复提交；语义对齐多题的 `resolving`） */
+  submitting: boolean;
   expiresAtMs: number;
   cleanupTimer: ReturnType<typeof setTimeout>;
 }
@@ -1152,6 +1162,9 @@ const pendingSingleByConversation = sharedState<Map<string, string>>('pendingSin
  *
  * @param anchorMsgId 本轮 inbound 的 msg_id（显式锚点）——仅作留痕，
  *   单题卡本身在 dispatch 里直接用当轮锚点发送。
+ * @param sessionKey 框架挂起 ask_user 记录的 sessionKey——单题文本作答
+ *   插件直提（`claimPendingAgentQuestionAnswer`）的查表键；缺省 ⇒
+ *   文本作答不接管（走原路径）。
  */
 export function registerPendingSingleQuestion(
   accountId: string,
@@ -1160,6 +1173,7 @@ export function registerPendingSingleQuestion(
   targetId: string,
   ttlMs: number = DEFAULT_SINGLE_QUESTION_TTL_MS,
   anchorMsgId?: string,
+  sessionKey?: string,
 ): void {
   const existing = pendingSingleQuestions.get(questionId);
   if (existing) clearTimeout(existing.cleanupTimer);
@@ -1168,7 +1182,9 @@ export function registerPendingSingleQuestion(
     accountId,
     scope,
     targetId,
+    submitting: false,
     ...(anchorMsgId ? { anchorMsgId } : {}),
+    ...(sessionKey ? { sessionKey } : {}),
     expiresAtMs: Date.now() + ttlMs,
     cleanupTimer: setTimeout(() => {
       if (pendingSingleQuestions.get(questionId) === entry) {
@@ -1187,19 +1203,60 @@ export function registerPendingSingleQuestion(
 
 /**
  * 按会话查找进行中的单问题（已过期 / 已清理不算）；会话键含账号维度。
+ *
+ * 登记时带过 sessionKey ⇒ 返回值带同名字段（未登记时形状与旧版逐字相同）。
  */
 export function findPendingSingleQuestionByConversation(
   accountId: string,
   scope: 'c2c' | 'group',
   targetId: string,
-): { questionId: string } | undefined {
+): { questionId: string; sessionKey?: string } | undefined {
   const questionId = pendingSingleByConversation.get(conversationKey(accountId, scope, targetId));
   if (!questionId) return undefined;
   const entry = pendingSingleQuestions.get(questionId);
   if (!entry || entry.expiresAtMs <= Date.now()) {
     return undefined;
   }
-  return { questionId };
+  return { questionId, ...(entry.sessionKey ? { sessionKey: entry.sessionKey } : {}) };
+}
+
+/**
+ * 读取单问题 pending 的提交态快照（直提拦截层用）。
+ * 不存在 / 已过期 ⇒ null（调用方走原路径）。
+ */
+export function getPendingSingleQuestionState(
+  questionId: string,
+): { sessionKey?: string; submitting: boolean } | null {
+  const entry = pendingSingleQuestions.get(questionId);
+  if (!entry || entry.expiresAtMs <= Date.now()) return null;
+  return {
+    ...(entry.sessionKey ? { sessionKey: entry.sessionKey } : {}),
+    submitting: entry.submitting,
+  };
+}
+
+/**
+ * 置「正在提交」锁（防并发重复提交；语义对齐多题的
+ * `markMultiQuestionSubmitting`）：不存在 / 已过期 / 已在提交中 ⇒ false。
+ */
+export function markSingleQuestionSubmitting(questionId: string): boolean {
+  const entry = pendingSingleQuestions.get(questionId);
+  if (!entry || entry.submitting || entry.expiresAtMs <= Date.now()) {
+    return false;
+  }
+  entry.submitting = true;
+  return true;
+}
+
+/**
+ * 释放「正在提交」锁（提交失败后调用；pending 保持武装 ⇒ 用户可重答）。
+ * 语义对齐多题的 `markMultiQuestionResolveFailed`。
+ */
+export function markSingleQuestionSubmitFailed(questionId: string): void {
+  const entry = pendingSingleQuestions.get(questionId);
+  if (entry) {
+    entry.submitting = false;
+  }
 }
 
 /**

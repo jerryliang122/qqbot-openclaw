@@ -40,6 +40,9 @@
  *   **不转发框架**（窗口内文本即作答意图，仓库主人拍板的红线再界定）。
  *   提交走框架官方认领通道（`claimPendingAgentQuestionAnswer`），插件只
  *   **搬运**用户真实作答、不代替用户作答、不合成入站消息。
+ * - 单题文本直提（`planSingleQuestionTextCapture`）：单题 pending 带
+ *   sessionKey 时，直接回复的文本经框架官方认领通道提交（原样搬运）；
+ *   非消费类结果回落原路径转发（不吞消息）。
  *
  * 中断取消（2026-12-21，issue #263 任务 B）：旁路的中断请求（/stop）
  * 到达时，同 key 的 pending buffer 里可能还压着
@@ -131,7 +134,7 @@ import {
 } from 'openclaw/plugin-sdk/channel-inbound';
 import type { ResolvedQQBotAccount } from '../types.js';
 import type { PluginLogger } from '../utils/plugin-logger.js';
-import { shortId } from '../utils/redaction.js';
+import { shortId, sessionKeyDigest } from '../utils/redaction.js';
 import { sharedState } from '../utils/shared-state.js';
 import { captureLocalArrivalMs, localArrivalMs } from './arrival-stamp.js';
 import {
@@ -155,8 +158,9 @@ import { assembleBody } from '../dispatch/body-assembler.js';
 import { getAdapters } from '../adapter/resolve.js';
 import { runWithRequestContext } from '../request-context.js';
 import { dispatchToOpenClaw, type DispatchToOpenClawOptions } from '../dispatch/index.js';
-import { findMultiQuestionEntryByConversation, findPendingMultiQuestionByConversation, findPendingSingleQuestionByConversation, getPendingMultiQuestionState, buildSequentialFullAnswerDraft, containsKeyedAnswerLine, matchFullKeyedAnswer, applyFullKeyedAnswer, recordSequentialTextAnswer } from './question-helpers.js';
+import { findMultiQuestionEntryByConversation, findPendingMultiQuestionByConversation, findPendingSingleQuestionByConversation, getPendingMultiQuestionState, getPendingSingleQuestionState, markSingleQuestionResolved, markSingleQuestionSubmitFailed, markSingleQuestionSubmitting, buildSequentialFullAnswerDraft, containsKeyedAnswerLine, matchFullKeyedAnswer, applyFullKeyedAnswer, recordSequentialTextAnswer } from './question-helpers.js';
 import { sendSequentialQuestionCard, submitSequentialAnswers } from './question-flow.js';
+import { submitQuestionAnswerText } from './question-submit.js';
 import { sendText } from '../outbound/outbound-service.js';
 
 /** 默认防抖窗口：3 秒（QQ 客户端连发"文件 + 说明"的典型间隔内） */
@@ -835,6 +839,206 @@ function planSequentialTextCaptureThunk(params: {
 }
 
 /**
+ * 单问题 ask_user 的**文本作答直提**拦截（仅 c2c）。
+ *
+ * ── 为什么 ─────────────────────────────────────────────────────────
+ * 单题卡正文明确引导「直接回复」作答，但插件此前只把这条文本原样转发框架，
+ * 「答案认领」完全依赖框架入站认领——而框架认领链路有多个会**静默失败**
+ * 的闸门（requester principal / tool-authority 指纹、messageInjectionDisposition、
+ * 无挂起记录等）。一旦不满足，答案被排队到挂起的 ask_user run 之后 ⇒
+ * ask 一直挂到超时（默认 15min），用户收不到任何反馈。
+ *
+ * 改成与多题同款的**插件直提**：`claimPendingAgentQuestionAnswer({ sessionKey, text })`
+ * ——确定性、已验证可用（多题 sequential 形态在用）。插件只**搬运**用户
+ * 真实文本（**原样**，不压平不改写——单题框架侧整条文本即答案），不合成
+ * 入站消息、不代替用户作答。
+ *
+ * ── 结果 → 动作（语义表）─────────────────────────────────────────
+ * - `submitted` ⇒ `markSingleQuestionResolved`，**不发任何回执**（助手会
+ *   自己续跑说话）；
+ * - `invalid` ⇒ 回执「答案没被接受」+ **保持 pending 武装**（可重答、按钮
+ *   仍可用），**不转发框架**；
+ * - 提交进行中（in-flight 锁）⇒ **消费掉** + 回执「请稍候」，**绝不转发
+ *   框架**（转发了会排进挂起 run 的 followup 队列，重新制造死锁）；
+ * - `already-resolved` / `error` / `unsupported` / 认领超时 ⇒ **不吞消息**：
+ *   回落原路径转发框架（`dispatchToOpenClaw`，`runWithRequestContext` 包裹），
+ *   `log.warn` 留痕；回落时**不清 pending**（dispatch 起点既有逻辑清）。
+ *
+ * **同步规划、异步执行**：决策 + 状态推进（含 in-flight 锁——必须在任何
+ * await 之前取）完全同步；出站 / 提交 / 回落封装成 thunk。形态对齐
+ * `planSequentialTextCapture`（防抖器同步注册时序不能被打断）。
+ *
+ * 接管条件（全部满足）：文本非空；无附件；非命令候选（斜杠命令是逃生
+ * 通道）；pending 单题在场**且带 sessionKey**；无多题 pending。
+ */
+function planSingleQuestionTextCapture(params: {
+  ctx: MiddlewareContext;
+  msg: QQBotInboundMessage;
+  account: ResolvedQQBotAccount;
+  runtime: PluginRuntime;
+  log?: PluginLogger;
+}): { capture: () => Promise<void>; decision: CommandIntakeDecision } | null {
+  const { ctx, msg, account, runtime, log } = params;
+  const scope: CommandScope = {
+    chatType: 'direct',
+    accountId: account.accountId,
+    senderId: String((ctx.message as { senderId?: unknown } | undefined)?.senderId ?? ''),
+  };
+  // 捕获成功 ⇒ 这条文本是**交互答案**，来源 `interaction-answer`
+  //（与多题拦截层同款口径：答案里的 "stop" / "/xxx" 不是用户在下令）。
+  const decision = evaluateInboundCommandIntake({
+    ctx,
+    msg,
+    scope,
+    source: 'interaction-answer',
+  });
+  const capture = planSingleQuestionTextCaptureThunk(params);
+  return capture ? { capture, decision } : null;
+}
+
+/**
+ * 单题文本直提计划（内部实现，返回实际动作 thunk）。
+ */
+function planSingleQuestionTextCaptureThunk(params: {
+  ctx: MiddlewareContext;
+  msg: QQBotInboundMessage;
+  account: ResolvedQQBotAccount;
+  runtime: PluginRuntime;
+  log?: PluginLogger;
+}): (() => Promise<void>) | null {
+  const { ctx, msg, account, runtime, log } = params;
+  const text = String(msg.content ?? '').trim();
+  if (!text) return null;
+
+  // 带附件的消息不捕获（既有语义）：附件价值高于「把它当答案」，
+  // 整条消息照旧放行（防抖旁路 → 转发框架）。
+  const attachments = (msg as { attachments?: unknown[] }).attachments;
+  if (Array.isArray(attachments) && attachments.length > 0) return null;
+
+  // 斜杠命令 = 逃生通道，照旧放行（判定走统一契约）。
+  if (
+    evaluateInboundCommandIntake({
+      ctx,
+      msg,
+      source: 'current-text',
+      scope: {
+        chatType: 'direct',
+        accountId: account.accountId,
+        senderId: String((ctx.message as { senderId?: unknown } | undefined)?.senderId ?? ''),
+      },
+    }).candidate
+  ) return null;
+
+  // 多题 pending 在场 ⇒ 多题拦截层已经接管（或旁路），单题捕获不介入。
+  if (
+    findMultiQuestionEntryByConversation(account.accountId, 'c2c', msg.replyTarget.targetId)
+  ) return null;
+
+  const pending = findPendingSingleQuestionByConversation(account.accountId, 'c2c', msg.replyTarget.targetId);
+  // 无 pending / 无 sessionKey ⇒ 不接管（直提查表键缺失，走原路径）。
+  if (!pending || !pending.sessionKey) return null;
+
+  const dlog = log?.child('inbound-debounce');
+  const to = `qqbot:c2c:${msg.replyTarget.targetId}`;
+  const replyToId = String(msg.messageId ?? '');
+  const bestEffortText = async (body: string): Promise<void> => {
+    try {
+      await sendText({ to, text: body, account, ...(replyToId ? { replyToId } : {}) });
+    } catch {
+      // 尽力而为的通知：失败不阻断消费语义
+    }
+  };
+  const keyRef = sessionKeyDigest(pending.sessionKey);
+
+  // ── 提交进行中（in-flight 锁已被人持有）──
+  // 消费掉 + 回执「请稍候」，绝不转发框架（挂起记录仍在 ⇒ 转发会排队进
+  // 挂起 run 的 followup 队列）。窗口可达 20s（认领超时）。
+  const state = getPendingSingleQuestionState(pending.questionId);
+  if (!state) return null; // 竞态：pending 刚失效 → 走原路径
+  if (state.submitting) {
+    return async () => {
+      await bestEffortText('正在提交答案，请稍候——提交完成后可以再发一次。');
+      dlog?.info(
+        `[question] single text answer consumed while submitting id=${pending.questionId} msgId=${msg.messageId}`,
+      );
+    };
+  }
+
+  // in-flight 锁必须在 **await 之前**取（本函数同步段内，安全）。
+  if (!markSingleQuestionSubmitting(pending.questionId)) {
+    return null; // 竞态兜底：锁被并发取走 / 刚过期 → 走原路径
+  }
+
+  // 提交文本 = 用户真实输入**原样**（不压平、不改写——单题框架侧整条
+  // 文本即答案；多题才压平）。
+  //
+  // 回落转发（不吞消息）：pending 交给 dispatch 起点既有逻辑清。
+  const fallbackDispatch = () =>
+    runWithRequestContext(
+      {
+        accountId: account.accountId,
+        appId: account.appId,
+        messageId: msg.messageId,
+        openId: msg.senderId,
+        target: to,
+      },
+      () => dispatchToOpenClaw(ctx, msg, account, runtime, log),
+    );
+
+  return async () => {
+    let result;
+    try {
+      dlog?.info(
+        `[question] single text answer submitting id=${pending.questionId}`
+          + ` session=${keyRef} chars=${text.length} msgId=${msg.messageId}`,
+      );
+      result = await submitQuestionAnswerText({
+        sessionKey: pending.sessionKey,
+        text,
+        log,
+      });
+    } catch (err) {
+      // 提交窗口内的**意外抛错**（提交器自身已捕获认领异常，理论上不
+      // reject）：**必须**先释放锁再回落转发——否则锁会挂到 TTL（该会话
+      // 后续文本一直被「正在提交」吞掉）且这条消息也被吞。
+      markSingleQuestionSubmitFailed(pending.questionId);
+      await fallbackDispatch();
+      dlog?.warn(
+        `[question] single text answer unexpected failure id=${pending.questionId}`
+          + ` session=${keyRef}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      return;
+    }
+
+    if (result.status === 'submitted') {
+      // 助手续跑后会自己回话 ⇒ 不发任何回执
+      markSingleQuestionResolved(pending.questionId);
+      return;
+    }
+
+    // ⚠️ 以下分支一律「先副作用、后日志」：logger 抛错不得吞掉用户消息。
+    if (result.status === 'invalid') {
+      // 框架拒收 ⇒ 释放锁、pending 保持武装（可重答、按钮仍可用）；
+      // 不转发框架（答案语义已被否决，转发只会制造重问循环）。
+      markSingleQuestionSubmitFailed(pending.questionId);
+      await bestEffortText('答案没被接受，请按题目要求重新作答');
+      dlog?.warn(
+        `[question] single text answer rejected id=${pending.questionId} session=${keyRef}: ${result.reason}`,
+      );
+      return;
+    }
+
+    // already-resolved / error / unsupported / 认领超时 ⇒ **不吞消息**。
+    markSingleQuestionSubmitFailed(pending.questionId);
+    await fallbackDispatch();
+    dlog?.warn(
+      `[question] single text answer fallback to dispatch id=${pending.questionId}`
+        + ` session=${keyRef} status=${result.status}`,
+    );
+  };
+}
+
+/**
  * c2c 入站消息入防抖队列。
  *
  * 返回 true = 已接管（进缓冲区，或旁路的立即 dispatch 已在内部完成）；
@@ -865,6 +1069,17 @@ export async function enqueueC2CInboundMessage(
     // `stop` / `/xxx`——答案不是用户在下令。
     await textCapture.capture();
     return true; // 已接管（记答案 + 续卡 / 提交 / 引导 / 回执）
+  }
+
+  // ── 文本作答直提（单题，仅 c2c）──
+  // pending 单题在场且带 sessionKey ⇒ 用户直接回复的文本经框架官方认领
+  // 通道提交（`claimPendingAgentQuestionAnswer`），不转发框架（多题拦截层
+  // 优先——上面已 return）。失败语义里非消费类结果回落原路径转发（不吞
+  // 消息）。同样必须在 debounceMs 判定之前、同步规划。
+  const singleCapture = planSingleQuestionTextCapture({ ctx, msg, account, runtime, log });
+  if (singleCapture) {
+    await singleCapture.capture();
+    return true; // 已接管（提交 / 回执 / 回落转发）
   }
 
   const cfg = (getAdapters(runtime).getConfig?.() ?? {}) as Record<string, unknown>;

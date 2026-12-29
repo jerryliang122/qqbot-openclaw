@@ -1,0 +1,549 @@
+/**
+ * 单题 ask_user 文本作答直提（仅 c2c）回归测试
+ *
+ * 背景：单题卡引导用户「直接回复」作答，改造前插件只把这条文本原样转发
+ * 框架，「答案认领」完全依赖框架入站认领——多个静默失败闸门 ⇒ ask 挂到
+ * 超时、用户无反馈。现在与多题同款插件直提
+ * （`claimPendingAgentQuestionAnswer({ sessionKey, text })`）。
+ *
+ * 本文件锁定：
+ * - pending 登记：带 / 不带 sessionKey（不带 ⇒ 不接管，走原路径转发）；
+ * - 纯文本 + pending 单题 ⇒ 提交器被调用一次、文本**原样**、pending 清、不 dispatch；
+ * - 斜杠命令 / 带附件 ⇒ 不接管（照旧转发）；
+ * - 多题 pending 在场 ⇒ 单题捕获不介入（多题拦截层优先）；
+ * - `invalid` ⇒ 回执 + pending 保持武装 + 不转发；
+ * - `already-resolved` / `error` / `unsupported` ⇒ 回落转发（消息不丢）；
+ * - 提交进行中再发文本 ⇒ 消费 + 回执、不转发；
+ * - 答案来源仍是 `interaction-answer`（`resolveCommandIntakeSource` 行为不变）。
+ *
+ * 运行方式: npx tsx tests/ask-user-single-text.test.ts
+ */
+import assert from 'node:assert/strict';
+
+let passed = 0;
+let failed = 0;
+const failedTests: string[] = [];
+
+function group(title: string) {
+  console.log(`\n=== ${title} ===`);
+}
+
+async function test(name: string, fn: () => Promise<void> | void) {
+  try {
+    await fn();
+    console.log(`  ✓ ${name}`);
+    passed++;
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    console.error(`  ✗ ${name}\n    ${msg}`);
+    failed++;
+    failedTests.push(name);
+  }
+}
+
+// ── 真实模块 ──
+
+const { dispatchToOpenClaw } = await import('../src/dispatch/dispatch.ts');
+const { resolveCommandIntakeSource } = await import('../src/dispatch/dispatch.ts');
+const { registerGateway, unregisterGateway } = await import('../src/outbound/outbound-service.ts');
+const { _resetAdaptersCache } = await import('../src/adapter/resolve.ts');
+const { clearQuotaCache, registerMsgIdWindow } = await import('../src/features/quota-manager.ts');
+const {
+  registerPendingSingleQuestion,
+  registerPendingMultiQuestion,
+  retirePendingMultiQuestion,
+  findPendingSingleQuestionByConversation,
+  markSingleQuestionSubmitting,
+  markSingleQuestionSubmitFailed,
+  getPendingSingleQuestionState,
+  markSingleQuestionResolved,
+} = await import('../src/features/question-helpers.ts');
+const { setMultiQuestionSubmitterForTest } = await import('../src/features/question-submit.ts');
+const { enqueueC2CInboundMessage, resetC2CInboundDebouncersForTest } = await import('../src/features/inbound-debounce.ts');
+
+const ACCOUNT_ID = 'test-account';
+const SENDER = 'USER_SINGLE';
+
+const fakeLog = {
+  info: () => {},
+  warn: () => {},
+  error: () => {},
+  debug: () => {},
+  child: () => fakeLog,
+} as any;
+
+// ── 假提交器 ──
+
+interface SubmitCall { sessionKey?: string; text: string }
+let submitCalls: SubmitCall[] = [];
+let submitImpl: (params: { sessionKey?: string; text: string }) => Promise<boolean> = async () => true;
+
+function installFakeSubmitter(impl?: typeof submitImpl): void {
+  submitCalls = [];
+  submitImpl = impl ?? (async () => true);
+  setMultiQuestionSubmitterForTest(async (params) => {
+    submitCalls.push({ sessionKey: params.sessionKey, text: params.text });
+    return submitImpl(params);
+  });
+}
+
+function uninstallFakeSubmitter(): void {
+  setMultiQuestionSubmitterForTest(null);
+  submitCalls = [];
+}
+
+// ── 测试基础设施 ──
+
+function makeFakeRuntime(counters?: { inboundRuns: number }) {
+  const dispatchTurn = async () => ({ queuedFinal: true, counts: { final: 0 } });
+  return {
+    version: 'test',
+    channel: {
+      inbound: {
+        dispatch: dispatchTurn,
+        run: async (params: any) => {
+          if (counters) counters.inboundRuns++;
+          const adapter = params.adapter;
+          const originalResolveTurn = adapter.resolveTurn;
+          adapter.resolveTurn = (...args: any[]) => {
+            const plan = originalResolveTurn(...args);
+            if (plan && typeof plan.then === 'function') {
+              return plan.then((resolved: any) => {
+                resolved.runDispatch = () => dispatchTurn(resolved);
+                return resolved;
+              });
+            }
+            plan.runDispatch = () => dispatchTurn(plan);
+            return plan;
+          };
+          await params.adapter.resolveTurn({}, 'provider_message_sending', {}).runDispatch?.();
+          return { dispatched: true };
+        },
+        buildContext: (params: any) => ({ ...params, __built: true }),
+      },
+      routing: {
+        resolveAgentRoute: (params: any) => ({
+          sessionKey: `qqbot:test:${params.peer.id}`,
+          accountId: params.accountId,
+          agentId: 'default',
+        }),
+      },
+      session: {
+        resolveStorePath: () => '',
+        recordInboundSession: async () => {},
+      },
+    },
+    config: { current: {} },
+  } as any;
+}
+
+function makeMsgAndCtx(opts: { content: string; messageId: string; attachments?: unknown[] }) {
+  const msg = {
+    kind: 'c2c',
+    messageId: opts.messageId,
+    content: opts.content,
+    senderId: SENDER,
+    senderName: 'Tester',
+    attachments: opts.attachments ?? [],
+    replyTarget: { scope: 'c2c', targetId: SENDER },
+    timestamp: Date.now(),
+  } as any;
+  const ctx = {
+    state: {},
+    message: { content: opts.content },
+    signal: new AbortController().signal,
+  } as any;
+  return { msg, ctx };
+}
+
+function makeAccount(): any {
+  return {
+    accountId: ACCOUNT_ID,
+    appId: 'x',
+    config: { deliverDebounce: { enabled: false }, streaming: false },
+  };
+}
+
+interface RecordedSend { target: any; text: string; opts: any }
+
+function installFakeGateway() {
+  const sent: RecordedSend[] = [];
+  const gw: any = {
+    sendText: async (target: any, text: string, sendOpts: any) => {
+      sent.push({ target, text, opts: sendOpts });
+      return { id: `out-${sent.length}` };
+    },
+    sendMedia: async () => ({ id: 'media-out' }),
+  };
+  registerGateway(ACCOUNT_ID, gw);
+  return { sent, gw };
+}
+
+/** 派发一条 c2c 普通消息（直发路径，不经防抖），返回派发是否发生 */
+async function dispatchPlain(opts: { content: string; messageId: string; attachments?: unknown[] }) {
+  _resetAdaptersCache();
+  const { msg, ctx } = makeMsgAndCtx(opts);
+  const counters = { inboundRuns: 0 };
+  const runtime = makeFakeRuntime(counters);
+  await dispatchToOpenClaw(ctx, msg, makeAccount(), runtime);
+  return counters.inboundRuns;
+}
+
+/** 经入队口派发（真实接管路径），返回 { handled, forwarded, sent } */
+async function fireEnqueue(opts: {
+  content: string;
+  messageId: string;
+  attachments?: unknown[];
+}) {
+  _resetAdaptersCache();
+  const { msg, ctx } = makeMsgAndCtx(opts);
+  const counters = { inboundRuns: 0 };
+  const runtime = makeFakeRuntime(counters);
+  const { sent, gw } = installFakeGateway();
+  const account = makeAccount();
+  try {
+    const handled = await enqueueC2CInboundMessage(ctx, msg, account, runtime, fakeLog);
+    return { handled, forwarded: counters.inboundRuns > 0, sent };
+  } finally {
+    unregisterGateway(ACCOUNT_ID, gw);
+  }
+}
+
+function makeQuestionId(seed: string): string {
+  return `ask_${seed.padEnd(32, '0').slice(0, 32).replace(/[^a-f0-9]/g, '0')}`;
+}
+
+function armPending(opts: { sessionKey?: string; qid?: string } = {}) {
+  const qid = opts.qid ?? makeQuestionId(Math.random().toString(16).slice(2));
+  registerPendingSingleQuestion(ACCOUNT_ID, qid, 'c2c', SENDER, 30_000, 'M_ANCHOR', opts.sessionKey);
+  return qid;
+}
+
+function armMultiPending() {
+  const qid = `ask_${'d'.repeat(32)}`;
+  registerPendingMultiQuestion(
+    ACCOUNT_ID, qid, 'c2c', SENDER,
+    [
+      { header: '甲', question: 'q1', options: ['a1', 'a2'] },
+      { header: '乙', question: 'q2', options: ['b1', 'b2'] },
+    ],
+    30_000,
+    undefined,
+    'sequential',
+  );
+  return qid;
+}
+
+async function fresh(name: string, fn: () => Promise<void> | void) {
+  clearQuotaCache();
+  resetC2CInboundDebouncersForTest();
+  await test(name, fn);
+}
+
+// ── 1. 登记与形状 ──
+
+group('1. pending 登记：sessionKey 形状');
+
+await fresh('登记不带 sessionKey ⇒ find 返回形状与旧版逐字相同', () => {
+  const qid = makeQuestionId('aa');
+  registerPendingSingleQuestion(ACCOUNT_ID, qid, 'c2c', 'peer-shape', 30_000);
+  assert.deepEqual(findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', 'peer-shape'), { questionId: qid });
+  markSingleQuestionResolved(qid);
+});
+
+await fresh('登记带 sessionKey ⇒ find 返回带 sessionKey', () => {
+  const qid = armPending({ sessionKey: 'qqbot:test:k1' });
+  assert.deepEqual(findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', SENDER), {
+    questionId: qid,
+    sessionKey: 'qqbot:test:k1',
+  });
+  markSingleQuestionResolved(qid);
+});
+
+await fresh('提交锁：armed ⇒ true；已持有 ⇒ false；释放后可再取', () => {
+  const qid = armPending({ sessionKey: 'qqbot:test:k2' });
+  assert.equal(markSingleQuestionSubmitting(qid), true);
+  assert.equal(getPendingSingleQuestionState(qid)!.submitting, true);
+  assert.equal(markSingleQuestionSubmitting(qid), false);
+  markSingleQuestionSubmitFailed(qid);
+  assert.equal(getPendingSingleQuestionState(qid)!.submitting, false);
+  assert.equal(markSingleQuestionSubmitting(qid), true, '释放后可重取');
+  markSingleQuestionSubmitFailed(qid);
+  markSingleQuestionResolved(qid);
+});
+
+await fresh('提交锁：已过期 / 不存在 ⇒ false', () => {
+  const qid = `ask_${'e'.repeat(32)}`;
+  registerPendingSingleQuestion(ACCOUNT_ID, qid, 'c2c', 'peer-exp', 0);
+  assert.equal(markSingleQuestionSubmitting(qid), false, '已过期 ⇒ 取锁失败');
+  assert.equal(markSingleQuestionSubmitting(`ask_${'f'.repeat(32)}`), false, '不存在 ⇒ 取锁失败');
+});
+
+// ── 2. 直提成功路径 ──
+
+group('2. 纯文本直提（成功）');
+
+await fresh('纯文本 + pending 带 sessionKey ⇒ 提交一次、文本原样、pending 清、不转发', async () => {
+  armPending({ sessionKey: 'qqbot:test:USER_SINGLE' });
+  installFakeSubmitter();
+  try {
+    const answer = '第 二 个 选 项\n中间换行也原样保留';
+    const { handled, forwarded } = await fireEnqueue({ content: answer, messageId: 'M_S1' });
+    assert.equal(handled, true, '必须接管');
+    assert.equal(forwarded, false, '不得转发框架');
+    assert.equal(submitCalls.length, 1, '提交器调用一次');
+    assert.equal(submitCalls[0]!.text, answer, '提交文本 = 用户输入原样（含换行）');
+    assert.equal(submitCalls[0]!.sessionKey, 'qqbot:test:USER_SINGLE', '带框架 sessionKey');
+    assert.equal(findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', SENDER), undefined, 'submitted ⇒ pending 清');
+  } finally {
+    uninstallFakeSubmitter();
+  }
+});
+
+await fresh('无 sessionKey ⇒ 不接管，照旧转发框架', async () => {
+  armPending({});
+  installFakeSubmitter();
+  try {
+    const { handled, forwarded } = await fireEnqueue({ content: '我的答案', messageId: 'M_S2' });
+    assert.equal(submitCalls.length, 0, '无 sessionKey 不得直提');
+    assert.equal(forwarded, true, '走原路径转发（防抖旁路 → dispatch）');
+    void handled;
+  } finally {
+    uninstallFakeSubmitter();
+  }
+});
+
+// ── 3. 逃生通道 / 不介入 ──
+
+group('3. 逃生通道与多题优先');
+
+await fresh('斜杠命令 ⇒ 不接管，照旧 dispatch', async () => {
+  armPending({ sessionKey: 'qqbot:test:USER_SINGLE' });
+  installFakeSubmitter();
+  try {
+    const { handled, forwarded } = await fireEnqueue({ content: '/status', messageId: 'M_S3' });
+    assert.equal(submitCalls.length, 0, '命令不得当答案提交');
+    assert.equal(forwarded, true, '斜杠命令是逃生通道，照旧转发');
+    void handled;
+  } finally {
+    uninstallFakeSubmitter();
+  }
+});
+
+await fresh('带附件 ⇒ 不接管，照旧转发框架', async () => {
+  armPending({ sessionKey: 'qqbot:test:USER_SINGLE' });
+  installFakeSubmitter();
+  try {
+    const { handled, forwarded } = await fireEnqueue({
+      content: '看这张图',
+      messageId: 'M_S4',
+      attachments: [{ contentType: 'image', url: 'https://example.test/x.png' }],
+    });
+    assert.equal(submitCalls.length, 0, '带附件不得当答案提交');
+    assert.equal(forwarded, true, '附件消息照旧放行');
+    void handled;
+  } finally {
+    uninstallFakeSubmitter();
+  }
+});
+
+await fresh('多题 pending 在场 ⇒ 单题捕获不介入（多题拦截层优先）', async () => {
+  armMultiPending();
+  armPending({ sessionKey: 'qqbot:test:USER_SINGLE' });
+  installFakeSubmitter();
+  try {
+    const { handled, forwarded } = await fireEnqueue({ content: '第一题的答案', messageId: 'M_S5' });
+    assert.equal(handled, true, '多题拦截层接管（记为当前题答案）');
+    assert.equal(forwarded, false, '不得转发框架');
+    assert.equal(submitCalls.length, 0, '未答齐不得提交（多题流程活着）');
+    assert.ok(
+      findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', SENDER),
+      '单题 pending 未被单题捕获层动过',
+    );
+  } finally {
+    retirePendingMultiQuestion(`ask_${'d'.repeat(32)}`);
+    uninstallFakeSubmitter();
+  }
+});
+
+// ── 4. 失败语义 ──
+
+group('4. 提交结果语义表');
+
+await fresh('invalid ⇒ 回执 + pending 保持武装 + 不转发', async () => {
+  armPending({ sessionKey: 'qqbot:test:USER_SINGLE' });
+  installFakeSubmitter(async () => {
+    const err: any = new Error('invalid answer');
+    err.code = 'INVALID_REQUEST';
+    err.details = { reason: 'QUESTION_INVALID_ANSWER' };
+    throw err;
+  });
+  try {
+    const { forwarded, sent } = await fireEnqueue({ content: '坏答案', messageId: 'M_S6' });
+    assert.equal(forwarded, false, 'invalid 不转发框架');
+    const receipt = sent.find((s) => String(s.text).includes('答案没被接受'));
+    assert.ok(receipt, '必须回执「答案没被接受」');
+    assert.ok(
+      findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', SENDER),
+      'pending 保持武装（可重答、按钮仍可用）',
+    );
+    assert.equal(getPendingSingleQuestionState(submitCalls[0] ? findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', SENDER)!.questionId : '')?.submitting ?? false, false, '锁已释放');
+  } finally {
+    uninstallFakeSubmitter();
+  }
+});
+
+await fresh('already-resolved ⇒ 回落转发（消息不丢）+ warn 留痕', async () => {
+  armPending({ sessionKey: 'qqbot:test:USER_SINGLE' });
+  installFakeSubmitter(async () => false);
+  try {
+    const { forwarded } = await fireEnqueue({ content: '迟到的答案', messageId: 'M_S7' });
+    assert.equal(submitCalls.length, 1, '确实先尝试过直提');
+    assert.equal(forwarded, true, '回落原路径转发框架（不吞消息）');
+  } finally {
+    uninstallFakeSubmitter();
+  }
+});
+
+await fresh('error ⇒ 回落转发（消息不丢）', async () => {
+  armPending({ sessionKey: 'qqbot:test:USER_SINGLE' });
+  installFakeSubmitter(async () => { throw new Error('transport down'); });
+  try {
+    const { forwarded } = await fireEnqueue({ content: '网络挂了也要留话', messageId: 'M_S8' });
+    assert.equal(forwarded, true, '回落转发，消息不得被吞');
+  } finally {
+    uninstallFakeSubmitter();
+  }
+});
+
+await fresh('提交进行中再发文本 ⇒ 消费 + 回执、不转发', async () => {
+  armPending({ sessionKey: 'qqbot:test:USER_SINGLE' });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  installFakeSubmitter(async () => {
+    await gate;
+    return true;
+  });
+  try {
+    // 第一条：拿锁进入提交窗口（不 await——锁在同步决策段已置上）
+    const first = fireEnqueue({ content: '第一个答案', messageId: 'M_S9A' });
+    // 等微任务排空，保证第一条约真的已拿锁
+    await new Promise((r) => setTimeout(r, 20));
+    const second = await fireEnqueue({ content: '怎么没反应？', messageId: 'M_S9B' });
+    assert.equal(second.handled, true, '窗口内文本仍被接管');
+    assert.equal(second.forwarded, false, '窗口内文本绝不转发框架');
+    const receipt = second.sent.find((s) => String(s.text).includes('正在提交答案'));
+    assert.ok(receipt, '必须回执「正在提交答案，请稍候」');
+    assert.equal(submitCalls.length, 1, '窗口内文本不得触发第二次提交');
+    release();
+    const firstResult = await first;
+    assert.equal(firstResult.forwarded, false);
+    assert.equal(
+      findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', SENDER),
+      undefined,
+      '第一单 submitted ⇒ pending 清',
+    );
+  } finally {
+    release();
+    uninstallFakeSubmitter();
+  }
+});
+
+await fresh('提交窗口内意外抛错 ⇒ 锁必须释放 + 消息不吞（回落转发）', async () => {
+  const qid = armPending({ sessionKey: 'qqbot:test:USER_SINGLE' });
+  installFakeSubmitter();
+  // thunk 的第一条日志抛错（一次性）⇒ 模拟提交窗口内的意外异常；runtime 缺
+  // inbound.run ⇒ dispatch 早退（不清 pending），便于断言锁已释放。
+  let armed = true;
+  const explodingLog = {
+    info: () => {
+      if (!armed) return;
+      armed = false;
+      throw new Error('logger exploded');
+    },
+    warn: () => {},
+    error: () => {},
+    debug: () => {},
+    child: () => explodingLog,
+  } as any;
+  _resetAdaptersCache();
+  const { msg, ctx } = makeMsgAndCtx({ content: '意外也要留话', messageId: 'M_S10' });
+  const runtime = makeFakeRuntime();
+  delete (runtime as any).channel.inbound.run;
+  try {
+    await enqueueC2CInboundMessage(ctx, msg, makeAccount(), runtime, explodingLog);
+    assert.equal(submitCalls.length, 0, '抛错发生在提交之前');
+    assert.ok(
+      findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', SENDER),
+      'pending 未被清（dispatch 早退）',
+    );
+    assert.equal(
+      getPendingSingleQuestionState(qid)!.submitting,
+      false,
+      '锁必须释放——否则该会话后续文本会被「正在提交」吞到 TTL',
+    );
+    // 后续文本仍能正常直提 ⇒ 证明没有被上一条留下的锁卡住
+    const second = await fireEnqueue({ content: '重答一次', messageId: 'M_S11' });
+    assert.equal(second.forwarded, false, '后续答案仍走直提');
+    assert.equal(submitCalls.length, 1, '锁已释放 ⇒ 第二次提交照常发生');
+  } finally {
+    uninstallFakeSubmitter();
+    markSingleQuestionResolved(qid);
+  }
+});
+
+// ── 5. 来源口径 ──
+
+group('5. 答案来源口径（resolveCommandIntakeSource 行为不变）');
+
+await fresh('pending 单题在场 + 非命令 ⇒ 来源 interaction-answer', () => {
+  const qid = makeQuestionId('ab');
+  registerPendingSingleQuestion(ACCOUNT_ID, qid, 'c2c', 'peer-src', 30_000);
+  assert.equal(
+    resolveCommandIntakeSource({ chatScope: 'c2c', hasPendingSingleQuestion: true, isCommandCandidate: false }),
+    'interaction-answer',
+  );
+    assert.equal(
+      resolveCommandIntakeSource({ chatScope: 'c2c', hasPendingSingleQuestion: true, isCommandCandidate: true }),
+      'current-text',
+      '命令候选不升格为答案来源（答题期间 /new 照常可用）',
+    );
+  markSingleQuestionResolved(qid);
+});
+
+await fresh('无 pending 单题 ⇒ 来源 current-text（行为不变）', () => {
+  assert.equal(
+    resolveCommandIntakeSource({ chatScope: 'c2c', hasPendingSingleQuestion: false, isCommandCandidate: false }),
+    'current-text',
+  );
+});
+
+// ── 6. 红线守卫 ──
+
+group('6. 红线守卫');
+
+await test('直提只走官方认领通道，不合成入站消息', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('../src/features/inbound-debounce.ts', import.meta.url), 'utf-8');
+  // 单题直提段不得构造入站事件（只允许既有 enqueue 入口本身）
+  const singleSection = src.slice(
+    src.indexOf('function planSingleQuestionTextCapture'),
+    src.indexOf('export async function enqueueC2CInboundMessage'),
+  );
+  assert.ok(!/enqueueC2CInboundMessage\s*\(/.test(singleSection), '单题直提不得合成入站消息');
+  const submitSrc = readFileSync(new URL('../src/features/question-submit.ts', import.meta.url), 'utf-8');
+  assert.ok(submitSrc.includes('claimPendingAgentQuestionAnswer'), '提交必须走框架官方认领通道');
+  assert.ok(
+    submitSrc.includes('export const submitQuestionAnswerText = submitMultiQuestionAnswer'),
+    '单题直提复用多题提交器（同一官方通道）',
+  );
+});
+
+// ── 汇总 ──
+
+console.log(`\n${passed} passed, ${failed} failed`);
+if (failed > 0) {
+  console.error('failed:', failedTests);
+  process.exit(1);
+}
+void dispatchPlain;

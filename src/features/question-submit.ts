@@ -26,6 +26,14 @@ import type { PluginLogger } from '../utils/plugin-logger.js';
 import { createHash } from 'node:crypto';
 
 /**
+ * 单题文本作答的**别名导出**：与多题整单提交走同一条官方认领通道
+ * （`claimPendingAgentQuestionAnswer({ sessionKey, text })`）——单题场景
+ * 框架侧整条文本即答案，插件只**搬运**用户真实输入，不合成、不改写。
+ * 语义 / 超时 / 错误归类与 `submitMultiQuestionAnswer` 完全一致。
+ */
+export const submitQuestionAnswerText = submitMultiQuestionAnswer;
+
+/**
  * 认领调用的超时（毫秒）。
  *
  * 框架的 `question.resolve` RPC 自带 10s 宽限（`QUESTION_RPC_GRACE_MS`），
