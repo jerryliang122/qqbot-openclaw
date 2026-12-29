@@ -1157,8 +1157,23 @@ interface PendingSingleQuestion {
   cleanupTimer: ReturnType<typeof setTimeout>;
 }
 
-/** gateway 默认问题超时 15min，这里留 10min 余量兜住投递延迟 */
-const DEFAULT_SINGLE_QUESTION_TTL_MS = 25 * 60 * 1000;
+/**
+ * 单题 pending 兜底 TTL：框架允许的最长 ask_user 超时（3600s）+ 10min 余量
+ * 兜住投递延迟。
+ *
+ * 为什么按**框架上限**兜底：单题投递 payload（`channelData.askUser`）只有
+ * `questionId` / `optionValues`，**拿不到 `timeoutSeconds` / 到期时间**，且
+ * `questionGatewayRuntime` 无状态查询接口 ⇒ 无法按框架实际到期时间设置
+ * pending 有效期。ask_user 超时可由模型指定（`clamp(30, 3600, …)`，默认
+ * 900s），若按默认 900s 算 TTL，`timeoutSeconds = 3600` 的长超时题会在框架
+ * 侧仍等答案时被插件提前清掉 pending ⇒ 用户后续回复重新走普通入站路径、
+ * 没有任何反馈地卡在 ask。按上限兜底保证插件 pending **恒不短于**框架侧
+ * 题目生命周期（框架超时后挂起记录已移除，直提拿到 `false` ⇒ 归类
+ * `already-resolved` ⇒ 释放锁 + 回落原路径转发，不吞消息）。
+ */
+const MAX_ASK_USER_TIMEOUT_SECONDS = 3600;
+const DEFAULT_SINGLE_QUESTION_TTL_MS =
+  (MAX_ASK_USER_TIMEOUT_SECONDS + 10 * 60) * 1000;
 
 // 待答状态桥（issue #147 B2）：与上方多问题 store 同款 sharedState 共享——
 // 双模块实例下登记与查询落在不同副本 ⇒ 用户作答丢失（原因详见上方注释）。
@@ -1177,9 +1192,11 @@ const pendingSingleByConversation = sharedState<Map<string, string>>('pendingSin
  * 框架不变量：一个 sessionKey 同时只挂**一道**挂起的 ask_user 题
  * （`registerPendingAgentQuestion` 对同 session 已有挂起记录直接抛
  * `session already has a pending agent input request`）。插件 pending 的
- * TTL（25min）比框架侧单题生命周期长，若不同步退役，陈旧 pending 会指向
- * 一道框架侧已不存在的题（直提按 sessionKey 查表命中本 session 的**新**题
- * ⇒ 旧答案答到新题上）。
+ * TTL 按框架上限兜底（见上方常量注释），可能比框架侧实际题目生命周期长；
+ * 同 session 登记**新题**时若不同步退役，陈旧 pending 仍会按 sessionKey
+ * 直提 ⇒ 框架查表命中的是**新题**（旧答案答到新题上）。
+ * 另一侧：框架侧题目到期、同 session 无新题时，直提拿到 `false` ⇒ 归类
+ * `already-resolved` ⇒ 释放锁 + 回落转发（不吞消息）。
  *
  * 规则：一个 sessionKey 同时只挂**一个** pending（single 或 multi）；
  * 新登记把旧的退役（single 移除 / multi 置 terminal），捕获前再校验一次。
@@ -1253,7 +1270,7 @@ export function registerPendingSingleQuestion(
   // 同 session 已挂着另一道题（single 或 multi）⇒ 先退役（评审 1a）：
   // 对齐框架不变量「一个 sessionKey 同时只挂一道题」——框架
   // `registerPendingAgentQuestion` 同 session 已有挂起记录会抛；插件侧
-  // 不退役的话，陈旧 pending 会指向框架侧已不存在的题。
+  // 不退役的话，陈旧 pending 仍会按 sessionKey 直提、答到这道新题上。
   if (sessionKey) retirePendingAskUserForSession(sessionKey, questionId);
 
   const entry: PendingSingleQuestion = {

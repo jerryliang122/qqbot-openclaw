@@ -15,11 +15,12 @@
 - **单题 `ask_user` 的纯文本作答改为插件直提（仅私聊）**。此前用户不点按钮、直接回复文本时，插件只做防抖旁路并原样转发框架，答案认领完全依赖框架入站认领——该链路有多个会**静默失败**的闸门（requester principal / tool-authority 指纹不匹配、`messageInjectionDisposition`、无挂起记录等），一旦不满足，答案被排队到挂起的 `ask_user` run 之后 ⇒ 问题一直挂到超时（默认 15min）且用户收不到任何反馈。现在与多题同款走框架官方认领通道 `claimPendingAgentQuestionAnswer({ sessionKey, text })`（`question-submit.ts` 的别名 `submitQuestionAnswerText`）：插件只**搬运**用户真实输入（**原样**，不压平、不改写），不合成入站消息、不代替用户作答。
   - **接管条件**：私聊、文本非空、无附件、非斜杠命令（斜杠仍是逃生通道）、该会话有 pending 单题且登记了 `sessionKey`（`deliverAskUser` 现把当轮 `route.sessionKey` 一并登记）；多题 pending 在场时多题拦截层优先。**群聊不登记、不接管，行为不变。**
   - **结果语义**：`submitted` ⇒ 清 pending、不回执（助手自己续跑）；`invalid` ⇒ 回执「答案没被接受，请按题目要求重新作答」+ pending 保持武装、不转发；提交进行中 ⇒ 消费 + 回执「正在提交答案，请稍候」、**绝不转发**（转发会排进挂起 run 的 followup 队列，重新制造死锁）；**认领超时（结果未知）⇒ 不转发**（`withTimeout` 只结束本地等待，底层 claim 仍可能成功，回落转发会让同一答案被处理两次）+ 回执「答案提交超时，未确认是否送达——请稍后重试一次」+ 保持 pending 武装；`already-resolved` / `error` / `unsupported` / 意外异常 ⇒ 释放锁并回落原路径转发，**不吞消息**。
-  - **会话归属**（PR #285 评审）：框架不变量「一个 sessionKey 同时只挂一道题」（`registerPendingAgentQuestion` 同 session 已有挂起记录会抛），而插件 pending 的 TTL（25min）比框架侧单题生命周期长 ⇒ 新增 session 级归属索引 `pendingAskUserBySession`（single / multi 共用）——任何 ask_user 在某 session 登记时先**退役**同 session 下的其它 pending，捕获前再校验索引仍指向自己。评审阶段曾加 900s 直提资格窗口，因 ask_user 超时可由模型指定（30–3600s）、窗口会把长超时题打回「卡在 ask」，已撤除。
+  - **会话归属**（PR #285 评审）：框架不变量「一个 sessionKey 同时只挂一道题」（`registerPendingAgentQuestion` 同 session 已有挂起记录会抛），而单题 pending 的 TTL 按框架上限兜底、仍可能比框架侧题目生命周期长 ⇒ 新增 session 级归属索引 `pendingAskUserBySession`（single / multi 共用）——任何 ask_user 在某 session 登记时先**退役**同 session 下的其它 pending，捕获前再校验索引仍指向自己。评审阶段曾加 900s 直提资格窗口，因 ask_user 超时可由模型指定（30–3600s）、窗口会把长超时题打回「卡在 ask」，已撤除。
+  - **pending TTL 按框架上限兜底**（PR #286 评审）：投递接口拿不到 `timeoutSeconds`（`channelData.askUser` 只有 `questionId` / `optionValues`，`questionGatewayRuntime` 亦无状态查询），单题 pending TTL 无法按框架实际到期时间设置，故按**框架允许的最长 ask_user 超时 3600s + 10min 余量（70min）**兜底，恒不短于框架侧题目生命周期——否则 `timeoutSeconds = 3600` 的题会在框架仍等答案时被插件提前清掉 pending，用户回复重新走普通入站路径、无反馈地卡在 ask。框架侧题目到期（挂起记录已移除）后，插件直提拿到 `false` ⇒ 归类 `already-resolved` ⇒ 释放锁并**回落原路径转发（不吞消息）**；插件侧 TTL 到期后不再接管、照旧转发。
   - **锁与日志顺序**：in-flight 锁在同步段、任何 await 之前取，且**先于归属判定**（in-flight 期间一律消费不转发）；提交窗口内的意外抛错也必须释放锁（否则该会话后续文本会被「正在提交」吞到 TTL）；提交器日志全部走 `safeLog`（**claim 返回 true ⇒ 必然 `submitted`**，logger 抛错不得改变提交结果、不得引发重复转发）；各分支一律「先副作用、后日志」。
   - **提交文本原样**：判空用 `trim()`，提交值用**原文**（含首尾空白，不 trim / 不压平 / 不改写）。
   - **已知后果**：直提不经入站路径 ⇒ 用户那条答案不作为 user turn 落进会话历史（模型仍通过 `ask_user` 的 tool result 拿到答案），与多题同款。
-  - 守卫：`tests/ask-user-single-text.test.ts`（22 例：登记形状 / 提交锁 / 直提成功 / 无 sessionKey、斜杠、附件、多题在场不接管 / `invalid`、回落、提交中、意外抛错语义 / 同 session 新题顶掉旧单题（同用户与多题两种）/ 认领超时不重复处理 / 成功日志抛错仍 `submitted` / 首尾空白逐字保留 / 答案来源口径 / 红线守卫）。
+  - 守卫：`tests/ask-user-single-text.test.ts`（25 例：登记形状 / 提交锁 / 直提成功 / 无 sessionKey、斜杠、附件、多题在场不接管 / `invalid`、回落、提交中、意外抛错语义 / 同 session 新题顶掉旧单题（同用户与多题两种）/ 认领超时不重复处理 / 成功日志抛错仍 `submitted` / 首尾空白逐字保留 / 答案来源口径 / 默认 TTL 覆盖框架上限（35min 直提、3600s+5min 直提、70min 后不接管照旧转发）/ 红线守卫）。
 
 ---
 

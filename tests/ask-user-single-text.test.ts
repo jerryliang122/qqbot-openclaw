@@ -726,6 +726,98 @@ function retirePendingSingleFor(targetId: string): void {
   if (pending) markSingleQuestionResolved(pending.questionId);
 }
 
+// ── 8. PR #286 评审修复：单题 pending TTL 覆盖框架最长超时 ──
+
+group('8. 默认 TTL 覆盖框架上限（3600s + 10min 余量 = 70min）');
+
+/**
+ * 时钟推进手法：登记（真实 Date.now 算 expiresAtMs）之后覆盖 Date.now，
+ * finally 恢复原实现。cleanup 定时器是真实 setTimeout（70min，unref），
+ * 测试里不会触发；推进量远大于防抖窗口（秒级），不影响到达戳逻辑。
+ */
+async function withClockShift<T>(shiftMs: number, fn: () => Promise<T> | T): Promise<T> {
+  const realNow = Date.now;
+  const base = realNow();
+  Date.now = () => base + shiftMs;
+  try {
+    return await fn();
+  } finally {
+    Date.now = realNow;
+  }
+}
+
+await fresh('60 分钟有效的题在第 35 分钟收到答案 ⇒ 直提一次、不转发（TTL 恒不短于框架生命周期）', async () => {
+  // 默认 TTL（不显式传 ttlMs），模拟模型指定 timeoutSeconds = 3600 的题
+  const qid = registerPendingSingleQuestion(ACCOUNT_ID, makeQuestionId('cc'), 'c2c', SENDER, undefined, 'M_ANCHOR', 'qqbot:test:USER_SINGLE');
+  installFakeSubmitter();
+  try {
+    const { forwarded } = await withClockShift(35 * 60 * 1000, async () =>
+      fireEnqueue({ content: '迟到但仍在题内的答案', messageId: 'M_T1' }),
+    );
+    assert.equal(submitCalls.length, 1, '直提一次');
+    assert.equal(forwarded, false, '不转发框架');
+    assert.equal(
+      findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', SENDER),
+      undefined,
+      'submitted ⇒ pending 清',
+    );
+  } finally {
+    uninstallFakeSubmitter();
+    markSingleQuestionResolved(qid);
+  }
+});
+
+await fresh('默认 TTL 下推进到 3600s + 5min ⇒ 仍直提、不转发（TTL 覆盖框架上限）', async () => {
+  const qid = registerPendingSingleQuestion(ACCOUNT_ID, makeQuestionId('cd'), 'c2c', SENDER, undefined, 'M_ANCHOR', 'qqbot:test:USER_SINGLE');
+  installFakeSubmitter();
+  try {
+    const { forwarded } = await withClockShift((3600 + 5 * 60) * 1000, async () =>
+      fireEnqueue({ content: '一小时后仍在题内的答案', messageId: 'M_T2' }),
+    );
+    assert.equal(submitCalls.length, 1, 'TTL 未到期 ⇒ 仍直提');
+    assert.equal(forwarded, false, '不转发框架');
+    assert.equal(
+      findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', SENDER),
+      undefined,
+      'submitted ⇒ pending 清',
+    );
+  } finally {
+    uninstallFakeSubmitter();
+    markSingleQuestionResolved(qid);
+  }
+});
+
+await fresh('推进到默认 TTL（70min）之后 ⇒ 不接管、照旧转发（消息不丢）', async () => {
+  const qid = registerPendingSingleQuestion(ACCOUNT_ID, makeQuestionId('ce'), 'c2c', SENDER, undefined, 'M_ANCHOR', 'qqbot:test:USER_SINGLE');
+  installFakeSubmitter();
+  try {
+    // 照旧转发 ⇒ 走防抖缓冲：flush timer 是 unref 的（同既有约定），用
+    // 「入队不等待 + 显式 flushAll + ref 心跳」手法（同测试 7c），不走
+    // await fireEnqueue（会因 timer unref 永不结算）。时钟推进须覆盖
+    // 入队同步拦截段的过期判定，故包住整个流程。
+    await withClockShift((70 * 60 + 60) * 1000, async () => {
+      const pendingFire = fireEnqueue({ content: 'TTL 过期后的普通消息', messageId: 'M_T3' });
+      await sleep(20);
+      const heartbeat = setInterval(() => {}, 50);
+      try {
+        await flushAllC2CInboundDebouncers();
+      } finally {
+        clearInterval(heartbeat);
+      }
+      const result = await pendingFire;
+      assert.equal(submitCalls.length, 0, '插件侧 TTL 到期 ⇒ 不再直提');
+      assert.equal(result.forwarded, true, '照旧转发框架（消息不丢）');
+    });
+  } finally {
+    uninstallFakeSubmitter();
+    markSingleQuestionResolved(qid);
+  }
+});
+
+// 「框架侧题目已到期（提交器返回 false）⇒ 不吞消息、照旧转发」由既有
+// 「already-resolved ⇒ 回落转发（消息不丢）+ warn 留痕」用例覆盖（提交器
+// 返回 false = readClaimableQuestion 查不到挂起记录的同款语义），不重复。
+
 // ── 汇总 ──
 
 console.log(`\n${passed} passed, ${failed} failed`);
