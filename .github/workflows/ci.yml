@@ -17,13 +17,19 @@ permissions:
   contents: read
 
 jobs:
-  check:
-    name: Typecheck · Lint · Build · Test
+  tests:
+    name: Tests (shard ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v4
         with:
@@ -43,9 +49,11 @@ jobs:
           fi
 
       - name: Typecheck
+        if: matrix.shard == 0
         run: npm run typecheck
 
       - name: Runtime access lint
+        if: matrix.shard == 0
         run: npm run lint:runtime
 
       - name: Build
@@ -54,23 +62,51 @@ jobs:
       - name: Test
         env:
           NODE_V8_COVERAGE: ${{ runner.temp }}/v8-coverage
-        run: |
-          status=0
-          for f in tests/*.test.ts; do
-            echo "::group::$f"
-            if ! npx tsx "$f"; then
-              echo "::error file=$f::test failed"
-              status=1
-            fi
-            echo "::endgroup::"
-          done
-          exit $status
+        run: node .github/test-shard.mjs ${{ matrix.shard }} ${{ strategy.job-total }}
+
+      - name: Upload shard coverage
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: v8-coverage-${{ matrix.shard }}
+          path: ${{ runner.temp }}/v8-coverage/*.json
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  # Preserve the required status check even when a matrix job fails.
+  check:
+    name: Typecheck · Lint · Build · Test
+    needs: tests
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Require every shard to pass
+        if: needs.tests.result != 'success'
+        run: exit 1
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: v8-coverage-*
+          path: ${{ runner.temp }}/v8-coverage
+          merge-multiple: true
 
       - name: Coverage report
-        if: always()
         env:
           NODE_V8_COVERAGE: ${{ runner.temp }}/v8-coverage
+        shell: bash
         run: |
+          compgen -G "$NODE_V8_COVERAGE/*.json" > /dev/null
           echo "### 📊 Test coverage (src/** + index.ts)" >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"
           npx -y c8@10 report \
@@ -147,16 +183,29 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Test
-        # 冒烟目标经 $GITHUB_ENV 的 OPENCLAW_SMOKE_VERSION 传给测试：「installed ≡ 钉版」
-        # 的地板守卫（tests/fallback-route-key.test.ts）在目标 ≠ 钉版（定向验证新版）时
-        # 以冒烟目标为期望值，等强度断言、不跳过；目标 = 钉版时该变量不改变断言结果。
-        # 钉版 job 的 Test 步骤不设此变量、行为不变。
+      - name: Test installed SDK compatibility
+        shell: bash
         run: |
+          # 同版覆盖安装只复验 SDK 边界。指定其他版本时，主检查未覆盖该版本，仍跑全量。
+          pin="$(node -p "require('./package.json').devDependencies.openclaw")"
+          if [[ "$OPENCLAW_SMOKE_VERSION" == "$pin" ]]; then
+            files=(
+              tests/sdk-surface.test.ts
+              tests/fallback-route-key.test.ts
+              tests/runtime-adapter.test.ts
+              tests/sdk-deprecated-approval-api.test.ts
+              tests/session-switching.test.ts
+              tests/integration-e2e-263.test.ts
+              tests/outbound-adapter.test.ts
+            )
+          else
+            files=(tests/*.test.ts)
+          fi
+          echo "Smoke: ${#files[@]} test files for OpenClaw $OPENCLAW_SMOKE_VERSION" >> "$GITHUB_STEP_SUMMARY"
           status=0
-          for f in tests/*.test.ts; do
+          for f in "${files[@]}"; do
             echo "::group::$f"
-            if ! npx tsx "$f"; then
+            if ! node_modules/.bin/tsx "$f"; then
               echo "::error file=$f::test failed"
               status=1
             fi
