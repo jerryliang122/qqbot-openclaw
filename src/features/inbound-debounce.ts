@@ -158,7 +158,7 @@ import { assembleBody } from '../dispatch/body-assembler.js';
 import { getAdapters } from '../adapter/resolve.js';
 import { runWithRequestContext } from '../request-context.js';
 import { dispatchToOpenClaw, type DispatchToOpenClawOptions } from '../dispatch/index.js';
-import { findMultiQuestionEntryByConversation, findPendingMultiQuestionByConversation, findPendingSingleQuestionByConversation, getPendingMultiQuestionState, getPendingSingleQuestionState, isPendingAskUserSessionOwner, markSingleQuestionResolved, markSingleQuestionSubmitFailed, markSingleQuestionSubmitting, buildSequentialFullAnswerDraft, containsKeyedAnswerLine, matchFullKeyedAnswer, applyFullKeyedAnswer, recordSequentialTextAnswer, SINGLE_QUESTION_CLAIM_WINDOW_MS } from './question-helpers.js';
+import { findMultiQuestionEntryByConversation, findPendingMultiQuestionByConversation, findPendingSingleQuestionByConversation, getPendingMultiQuestionState, getPendingSingleQuestionState, isPendingAskUserSessionOwner, markSingleQuestionResolved, markSingleQuestionSubmitFailed, markSingleQuestionSubmitting, buildSequentialFullAnswerDraft, containsKeyedAnswerLine, matchFullKeyedAnswer, applyFullKeyedAnswer, recordSequentialTextAnswer } from './question-helpers.js';
 import { sendSequentialQuestionCard, submitSequentialAnswers } from './question-flow.js';
 import { submitQuestionAnswerText } from './question-submit.js';
 import { sendText } from '../outbound/outbound-service.js';
@@ -958,7 +958,7 @@ function planSingleQuestionTextCaptureThunk(params: {
   const keyRef = sessionKeyDigest(pending.sessionKey);
 
   // ── 提交进行中（in-flight 锁已被人持有）──
-  // **必须先于归属 / 窗口判定**：in-flight 期间一律消费掉 + 回执「请稍候」，
+  // **必须先于归属判定**：in-flight 期间一律消费掉 + 回执「请稍候」，
   // 绝不转发框架（挂起记录仍在 ⇒ 转发会排队进挂起 run 的 followup 队列）。
   // 窗口可达 20s（认领超时）。
   if (state.submitting) {
@@ -971,21 +971,10 @@ function planSingleQuestionTextCaptureThunk(params: {
   }
 
   // ── 会话归属校验（评审 1a）──
-  // 私聊默认 `dmScope = main`：不同用户共用 sessionKey。同 session 已登记
-  // 新题（别人的 Q2）时，本条陈旧 pending 必须让位——索引不指向自己 ⇒
-  // 不接管（直提会按 sessionKey 查表命中别人的题）。
+  // 对齐框架不变量「一个 sessionKey 同时只挂一道题」：同 session 已登记
+  // 新题时，本条陈旧 pending 必须让位——索引不指向自己 ⇒ 不接管
+  // （直提会按 sessionKey 查表命中别人的题）。
   if (!isPendingAskUserSessionOwner(pending.sessionKey, pending.questionId)) return null;
-
-  // ── 直提资格窗口（评审 1b）──
-  // 框架默认问题超时 900s（`normalizeQuestionTimeoutSeconds` 的 clamp 默认值）；
-  // 超窗后框架侧该题大概率已结束、同 session 可能已换成别人的新题 ⇒
-  // 不接管，走原路径转发（框架自己的入站认领闸门自行裁决）。
-  if (Date.now() - state.registeredAtMs > SINGLE_QUESTION_CLAIM_WINDOW_MS) {
-    dlog?.debug(
-      `[question] single text answer skipped: claim window elapsed id=${pending.questionId} msgId=${msg.messageId}`,
-    );
-    return null;
-  }
 
   // in-flight 锁必须在 **await 之前**取（本函数同步段内，安全）。
   if (!markSingleQuestionSubmitting(pending.questionId)) {

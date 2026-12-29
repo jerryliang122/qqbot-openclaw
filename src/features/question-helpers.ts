@@ -1153,31 +1153,27 @@ interface PendingSingleQuestion {
   sessionKey?: string;
   /** 正在提交答案（防并发重复提交；语义对齐多题的 `resolving`） */
   submitting: boolean;
-  /** 登记时刻（直提资格窗口 900s 的起点，见 registerPendingSingleQuestion） */
-  registeredAtMs: number;
   expiresAtMs: number;
   cleanupTimer: ReturnType<typeof setTimeout>;
 }
 
-/** gateway 默认问题超时 15min，这里留 10min 余量兜住投递延迟 */
-const DEFAULT_SINGLE_QUESTION_TTL_MS = 25 * 60 * 1000;
-
 /**
- * 单题直提**资格窗口**（毫秒）：从登记时刻起，框架默认问题超时
- * `normalizeQuestionTimeoutSeconds(e) = clamp(e ?? 900)` 的 **900s** 内才
- * 允许插件直提（PR #285 评审 1b）。超窗 ⇒ 框架侧该题大概率已超时，同
- * session（私聊默认 `dmScope = main`，多用户共用 sessionKey）可能已换成
- * 别人的新题——陈旧直提会答到别人的题上，只走原路径转发。
+ * 单题 pending 兜底 TTL：框架允许的最长 ask_user 超时（3600s）+ 10min 余量
+ * 兜住投递延迟。
+ *
+ * 为什么按**框架上限**兜底：单题投递 payload（`channelData.askUser`）只有
+ * `questionId` / `optionValues`，**拿不到 `timeoutSeconds` / 到期时间**，且
+ * `questionGatewayRuntime` 无状态查询接口 ⇒ 无法按框架实际到期时间设置
+ * pending 有效期。ask_user 超时可由模型指定（`clamp(30, 3600, …)`，默认
+ * 900s），若按默认 900s 算 TTL，`timeoutSeconds = 3600` 的长超时题会在框架
+ * 侧仍等答案时被插件提前清掉 pending ⇒ 用户后续回复重新走普通入站路径、
+ * 没有任何反馈地卡在 ask。按上限兜底保证插件 pending **恒不短于**框架侧
+ * 题目生命周期（框架超时后挂起记录已移除，直提拿到 `false` ⇒ 归类
+ * `already-resolved` ⇒ 释放锁 + 回落原路径转发，不吞消息）。
  */
-export const SINGLE_QUESTION_CLAIM_WINDOW_MS = 900 * 1000;
-
-/** 测试用：改写单题 pending 的登记时刻（直提资格窗口用例） */
-export function _setSingleQuestionRegisteredAtForTest(questionId: string, registeredAtMs: number): boolean {
-  const entry = pendingSingleQuestions.get(questionId);
-  if (!entry) return false;
-  entry.registeredAtMs = registeredAtMs;
-  return true;
-}
+const MAX_ASK_USER_TIMEOUT_SECONDS = 3600;
+const DEFAULT_SINGLE_QUESTION_TTL_MS =
+  (MAX_ASK_USER_TIMEOUT_SECONDS + 10 * 60) * 1000;
 
 // 待答状态桥（issue #147 B2）：与上方多问题 store 同款 sharedState 共享——
 // 双模块实例下登记与查询落在不同副本 ⇒ 用户作答丢失（原因详见上方注释）。
@@ -1193,11 +1189,14 @@ const pendingSingleByConversation = sharedState<Map<string, string>>('pendingSin
  * sessionKey -> questionId，single 与 multi **共用**的会话级归属索引。
  *
  * ── 为什么必须有（PR #285 评审 1a）──────────────────────────────────
- * 私聊路由默认 `dmScope = main` ⇒ 不同私聊用户**共用一个 sessionKey**。
- * A 的 Q1 在框架侧超时（默认 900s）后、插件 pending（25min TTL）仍有效时，
- * B 在同一 session 发起 Q2 ⇒ A 迟到的文本若仍按自己的陈旧 pending 直提
- * （`claimPendingAgentQuestionAnswer({ sessionKey, text })`），框架按
- * sessionKey 查表命中的是 **B 的 Q2** ⇒ A 的文本答了 B 的题。
+ * 框架不变量：一个 sessionKey 同时只挂**一道**挂起的 ask_user 题
+ * （`registerPendingAgentQuestion` 对同 session 已有挂起记录直接抛
+ * `session already has a pending agent input request`）。插件 pending 的
+ * TTL 按框架上限兜底（见上方常量注释），可能比框架侧实际题目生命周期长；
+ * 同 session 登记**新题**时若不同步退役，陈旧 pending 仍会按 sessionKey
+ * 直提 ⇒ 框架查表命中的是**新题**（旧答案答到新题上）。
+ * 另一侧：框架侧题目到期、同 session 无新题时，直提拿到 `false` ⇒ 归类
+ * `already-resolved` ⇒ 释放锁 + 回落转发（不吞消息）。
  *
  * 规则：一个 sessionKey 同时只挂**一个** pending（single 或 multi）；
  * 新登记把旧的退役（single 移除 / multi 置 terminal），捕获前再校验一次。
@@ -1269,7 +1268,9 @@ export function registerPendingSingleQuestion(
   }
 
   // 同 session 已挂着另一道题（single 或 multi）⇒ 先退役（评审 1a）：
-  // 一个 sessionKey 同时只挂一个 pending，防止陈旧直提答到别人的新题上。
+  // 对齐框架不变量「一个 sessionKey 同时只挂一道题」——框架
+  // `registerPendingAgentQuestion` 同 session 已有挂起记录会抛；插件侧
+  // 不退役的话，陈旧 pending 仍会按 sessionKey 直提、答到这道新题上。
   if (sessionKey) retirePendingAskUserForSession(sessionKey, questionId);
 
   const entry: PendingSingleQuestion = {
@@ -1277,10 +1278,6 @@ export function registerPendingSingleQuestion(
     scope,
     targetId,
     submitting: false,
-    // 直提资格窗口的起点（评审 1b）：框架默认问题超时 900s
-    // （`normalizeQuestionTimeoutSeconds` 的 clamp 默认值），超窗后框架侧
-    // 大概率已换题，不再允许直提。
-    registeredAtMs: Date.now(),
     ...(anchorMsgId ? { anchorMsgId } : {}),
     ...(sessionKey ? { sessionKey } : {}),
     expiresAtMs: Date.now() + ttlMs,
@@ -1328,13 +1325,12 @@ export function findPendingSingleQuestionByConversation(
  */
 export function getPendingSingleQuestionState(
   questionId: string,
-): { sessionKey?: string; submitting: boolean; registeredAtMs: number } | null {
+): { sessionKey?: string; submitting: boolean } | null {
   const entry = pendingSingleQuestions.get(questionId);
   if (!entry || entry.expiresAtMs <= Date.now()) return null;
   return {
     ...(entry.sessionKey ? { sessionKey: entry.sessionKey } : {}),
     submitting: entry.submitting,
-    registeredAtMs: entry.registeredAtMs,
   };
 }
 
