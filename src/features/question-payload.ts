@@ -11,7 +11,9 @@
  * - `buildQuestionKeyboard`：单问题**解析失败时的回退键盘**（= 改造前
  *   形态：框架原文 + 旧键盘）；
  * - `getQuestionGatewayRuntime`：question gateway runtime
- *   （openclaw/plugin-sdk/question-gateway-runtime）。
+ *   （openclaw/plugin-sdk/question-gateway-runtime）；
+ * - `registerQuestionTerminalDelivery`：向框架登记 question delivery 的
+ *   `finalize` 回调（answered / expired / cancelled 终态通知，代替猜超时）。
  */
 
 import type { InlineKeyboard, KeyboardButton } from '../types.js';
@@ -52,6 +54,21 @@ export interface ParsedMultiQuestionAction {
  */
 export type MultiQuestionDef = QuestionDef;
 
+export interface QuestionChannelDeliveryRegistration {
+  questionId: string;
+  /** 同一 question 下的投递唯一键（用于去重与终态只通知一次） */
+  deliveryId: string;
+  /**
+   * 框架终态回调：`Answered` / `Answered: ...`、`Expired`、`Cancelled`
+   * 或 `Unavailable: request a new question.`（状态文本由框架生成）。
+   */
+  finalize: (statusLine: string) => void | Promise<void>;
+}
+
+export type QuestionChannelDeliveryRegistrar = (
+  params: QuestionChannelDeliveryRegistration,
+) => void;
+
 export interface QuestionGatewayRuntime {
   resolveOption: (params: {
     cfg: unknown;
@@ -61,9 +78,19 @@ export interface QuestionGatewayRuntime {
     gatewayUrl?: string;
     clientDisplayName?: string;
   }) => Promise<{ status: string }>;
+  registerChannelDelivery: QuestionChannelDeliveryRegistrar;
 }
 
 let questionRuntimePromise: Promise<QuestionGatewayRuntime> | undefined; // shared-state:exempt(lazy-cache)
+
+let injectedDeliveryRegistrar: QuestionChannelDeliveryRegistrar | null = null; // shared-state:exempt(test-hook)
+
+/** 测试用：注入终态回调登记替身（传 null 恢复真实框架实现） */
+export function setQuestionDeliveryRegistrarForTest(
+  fn: QuestionChannelDeliveryRegistrar | null,
+): void {
+  injectedDeliveryRegistrar = fn;
+}
 
 /**
  * question gateway runtime（openclaw/plugin-sdk/question-gateway-runtime，
@@ -73,6 +100,30 @@ export function getQuestionGatewayRuntime(): Promise<QuestionGatewayRuntime> {
   questionRuntimePromise ??= import('openclaw/plugin-sdk/question-gateway-runtime')
     .then((mod) => mod.questionGatewayRuntime as QuestionGatewayRuntime);
   return questionRuntimePromise;
+}
+
+/**
+ * 向框架登记 question delivery 终态回调。框架在 question.request 时登记
+ * 记录，answered / expired / cancelled 时调用 `finalize(statusLine)`；
+ * `registerChannelDelivery` 在 delivery 已终态时会立即回调。
+ *
+ * 任何失败都吞成 `false`（调用方保留 TTL 兜底，绝不让登记失败影响题卡投递）。
+ */
+export async function registerQuestionTerminalDelivery(
+  params: QuestionChannelDeliveryRegistration,
+): Promise<boolean> {
+  try {
+    if (injectedDeliveryRegistrar) {
+      injectedDeliveryRegistrar(params);
+      return true;
+    }
+    const runtime = await getQuestionGatewayRuntime();
+    if (typeof runtime.registerChannelDelivery !== 'function') return false;
+    runtime.registerChannelDelivery(params);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 // ============ Payload Detection ============

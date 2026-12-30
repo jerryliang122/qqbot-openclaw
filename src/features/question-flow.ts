@@ -46,10 +46,12 @@ import {
 import {
   buildQuestionKeyboard,
   parseMultiQuestionPrompt,
+  registerQuestionTerminalDelivery,
 } from './question-payload.js';
 import {
   registerPendingMultiQuestion,
   registerPendingSingleQuestion,
+  markPendingAskUserTerminal,
   markSingleQuestionResolved,
   retirePendingMultiQuestion,
   getPendingMultiQuestionState,
@@ -313,6 +315,73 @@ interface AskUserDelivery {
 type AskUserOutcome = { kind: 'handled' | 'plain' } | { kind: 'fallback'; text: string };
 
 /**
+ * 框架终态文本分类（只用于日志，**不记录原始 statusLine**：Answered 行可能
+ * 带用户答案选项，避免敏感内容进日志）。
+ */
+function classifyQuestionTerminalStatus(statusLine: string): string {
+  const line = String(statusLine ?? '').trim();
+  if (line === 'Expired') return 'expired';
+  if (line === 'Cancelled') return 'cancelled';
+  if (line.startsWith('Answered')) return 'answered';
+  if (line.startsWith('Unavailable')) return 'unavailable';
+  return 'other';
+}
+
+/** 超时未作答时发给用户的提醒（仅框架 Expired 且未完成作答时发送） */
+const QUESTION_EXPIRED_NOTICE_TEXT = '询问已过期。模型已继续执行推荐选项。';
+
+/**
+ * 登记框架终态回调：question answered / expired / cancelled 时立刻清 / 终结
+ * 插件 pending，不再依赖固定 TTL 猜超时。登记失败仅告警，70min TTL 仍兜底。
+ *
+ * 若终态是 Expired 且该 pending 尚未被作答清理（cleared=true）：说明用户
+ * 没提交答案、模型按超时继续，发一条提醒告知「询问已过期。模型已继续执行
+ * 推荐选项。」；若用户已作答（pending 已清）或 Cancelled（/stop 等）不发。
+ */
+async function registerAskUserTerminalHook(params: {
+  questionId: string;
+  account: ResolvedQQBotAccount;
+  to: string;
+  anchorMsgId?: string;
+  log?: PluginLogger;
+}): Promise<void> {
+  const { questionId, account, to, anchorMsgId, log } = params;
+  const ok = await registerQuestionTerminalDelivery({
+    questionId,
+    // deliveryId 不带 openid（框架 finalize 失败日志会输出 deliveryId）
+    deliveryId: `qqbot:${account.accountId}:question:${questionId}`,
+    finalize: async (statusLine) => {
+      const status = classifyQuestionTerminalStatus(statusLine);
+      const cleared = markPendingAskUserTerminal(questionId);
+      log?.info?.(`[question] framework terminal id=${questionId} status=${status} cleared=${cleared}`);
+      if (status !== 'expired' || !cleared) return;
+      try {
+        const result = await sendQuestionMessage({
+          account,
+          accountId: account.accountId,
+          to,
+          text: QUESTION_EXPIRED_NOTICE_TEXT,
+          ...(anchorMsgId ? { anchorMsgId } : {}),
+          log,
+        });
+        if (result.error) {
+          log?.warn?.(`[question] expired notice send failed id=${questionId}: ${result.error}`);
+        }
+      } catch (err) {
+        log?.warn?.(
+          `[question] expired notice send threw id=${questionId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    },
+  });
+  if (!ok) {
+    log?.warn?.(
+      `[question] terminal hook registration failed id=${questionId}; TTL fallback remains`,
+    );
+  }
+}
+
+/**
  * 首轮卡片由此处发送，文本兜底仍交给 dispatch 的普通投递管线。
  *
  * **仅 c2c**：调用方（reply-delivery）只在私聊投递里进入本函数；群聊
@@ -376,6 +445,8 @@ export async function deliverAskUser(ctx: AskUserDelivery): Promise<AskUserOutco
       if (!state) throw new Error('multi-question pending missing');
       record(await sendSequentialQuestionCard({ state, index: 0, account, to, log }));
     }
+    // 首卡已送达 ⇒ 挂框架终态回调（answered / expired / cancelled 精确清理 pending）
+    await registerAskUserTerminalHook({ questionId, account, to, anchorMsgId, log });
     stream?.markDeliveredExternally();
     log?.debug(`[question] sent ask_user questionId=${questionId} questions=${questions?.length ?? 1} scope=c2c`);
     return { kind: 'handled' };

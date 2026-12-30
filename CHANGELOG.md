@@ -18,12 +18,13 @@
 ### 重构
 
 - **single + multi 的 ask_user pending 生命周期统一**：原先单题与多题各自维护一套 pending store（4 个 Map、各自 TTL / 提交锁 / 清理逻辑），现收敛为 `src/features/question-pending.ts` 的一个统一 store——一个 `PendingAsk` 判别联合（`kind: 'single' | 'multi'`）+ 三张共享索引（`pendingAskQuestions` / `pendingAskByConversation` / `pendingAskBySession`），所有退出路径（resolve / retire / TTL 清理 / cleanup timer）统一走内部 `dropPending`（清 entry、清两条索引、clearTimeout）。
-  - **TTL 统一为 70min**（框架 `ask_user` timeoutSeconds 可由模型指定、clamp 上限 3600s，投递 payload 拿不到 `timeoutSeconds`/`expiresAtMs`，只能按上限 + 10min 投递余量兜底）——多题 TTL 此前是 25min，`timeoutSeconds > 15min` 的多题会在框架侧仍等答案时被插件提前清掉 pending（同类 bug，随本次统一修复）。
+  - **接入框架终态回调**：题卡投递成功后向 `questionGatewayRuntime.registerChannelDelivery` 登记 `finalize` 回调，框架在 `answered` / `expired` / `cancelled` 时主动通知，插件立刻清 / 终结 pending——默认 15min、模型指定最长 60min 的题都由框架精确触发，不再靠猜 `timeoutSeconds`。若终态为 `Expired` 且 pending 尚未被作答清理（用户未提交答案），通过原题卡被动锚点发一条提醒「询问已过期。模型已继续执行推荐选项。」（锚点不可用降级主动）；`Answered` 或 `Cancelled` 不误发。登记失败只告警，保留 TTL 兜底；日志只记状态分类（不落可能含答案选项的原始 `statusLine`）。
+  - **TTL 统一为 70min（降级为兜底）**：框架 `ask_user` timeoutSeconds 可由模型指定、clamp 上限 3600s，投递 payload 拿不到 `timeoutSeconds`/`expiresAtMs`；若终态回调注册失败（跨进程 / 运行时缺失）仍按上限 + 10min 投递余量兜底，保证 pending 不早于框架题目生命周期——多题 TTL 此前是 25min，`timeoutSeconds > 15min` 的多题会被提前清掉 pending（同类 bug，随本次统一修复）。
   - **提交锁统一**：single/multi 都用同一对 `mark*QuestionSubmitting` / `mark*ResolveFailed`（此前多题叫 `resolving`、单题叫 `submitting`，语义相同、命名分叉）。
   - **索引清理收口**：`markMultiQuestionResolved` / `retirePendingMultiQuestion` 现在同样清掉 conversation 与 session 两条索引（此前 `markMultiQuestionResolved` 漏清 session 索引）；多题终态后条目保留到 TTL ⇒ 旧卡片点选按 terminal 静默忽略（而不是 unknown）。统一 conversation 索引 ⇒ **一个 QQ c2c 会话同一时刻只有一单 pending，single/multi 互顶**（后登记的退役先登记的；含同一会话切换 OpenClaw session 的情况——这是会话级有意取舍，旧单只能等框架超时 / 按钮路径仍可回答，避免两单 pending 争抢入站文本）。
   - **sharedState key 统一改名**：旧 5 个 key（`pendingMultiQuestions` / `pendingByConversation` / `pendingSingleQuestions` / `pendingSingleByConversation` / `pendingAskUserBySession`）收敛为 `pendingAskQuestions` / `pendingAskByConversation` / `pendingAskBySession`；同进程混跑新旧两个插件版本的升级窗口内两组 key 不互通（旧进程 pending 新版本查不到），升级后重启即可。
   - **模块拆分**：`question-helpers.ts` 删除，职责拆到 `question-payload.ts`（payload 判定 / 按钮回调解析 / gateway runtime / 单题回退键盘）、`question-pending.ts`（统一 pending store）、`question-sequential.ts`（多题顺序状态机与 keyed 文本纯函数）、`question-inbound.ts`（c2c 入队口的文本作答拦截 planner，多题优先 `??` 单题；`inbound-debounce.ts` 保持「单一 `await textCapture.capture()` 早退分支」——`tests/c2c-arrival-order.test.ts` 的源码级守卫不变）。
-  - 守卫同步：`tests/question-pending-shared.test.ts`（新 3 key + 双实例 + 索引清理回归）、`tests/shared-module-state.test.ts`（key 清单）、`tests/ask-user-multi-sequential.test.ts`（新增「多题默认 TTL 覆盖框架上限：25min / 65min 仍可用、70min 后过期」回归）；所有红线断言（不代替用户作答、不合成入站、提交只走官方认领通道、归属校验、日志脱敏、唯一 await 守卫）逐条保留、未弱化。
+  - 守卫同步：`tests/question-pending-shared.test.ts`（新 3 key + 双实例 + 索引清理回归）、`tests/shared-module-state.test.ts`（key 清单）、`tests/ask-user-passive-anchor.test.ts`（框架终态 `Expired` / `Cancelled` / `Answered` 回调清理、Expired 未作答提醒与已作答不提醒、登记失败 TTL 兜底、发送失败不误登记）、`tests/ask-user-multi-sequential.test.ts`（新增「多题默认 TTL 覆盖框架上限：25min / 65min 仍可用、70min 后过期」回归）；所有红线断言（不代替用户作答、不合成入站、提交只走官方认领通道、归属校验、日志脱敏、唯一 await 守卫）逐条保留、未弱化。
 
 ### 修复
 

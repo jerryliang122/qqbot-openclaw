@@ -14,18 +14,19 @@
  * 路径：本模块的 conversation 键固定 `${accountId}:c2c:${targetId}`，
  * 各入口的 `scope` 参数类型收窄为 `'c2c'`。
  *
- * ── TTL ──────────────────────────────────────────────────────────
- * 单题与多题共用 `ASK_USER_PENDING_TTL_MS`（70min）：ask_user 的
- * `timeoutSeconds` 可由模型指定、clamp 上限 3600s
- * （框架 `MAX_ASK_USER_TIMEOUT_SECONDS`），而投递 payload
- * （`channelData.askUser`）只有 `questionId` / `optionValues`，
- * **拿不到 `timeoutSeconds` / 到期时间**，且 `questionGatewayRuntime`
- * 无状态查询接口 ⇒ 只能按上限 + 10min 投递余量兜底。若按更短的默认
- * 超时算 TTL，`timeoutSeconds = 3600` 的长超时题会在框架侧仍等答案时
- * 被插件提前清掉 pending ⇒ 用户后续回复重新走普通入站路径、没有任何
- * 反馈地卡在 ask。按上限兜底保证插件 pending **恒不短于**框架侧题目
- * 生命周期（框架超时后挂起记录已移除，直提拿到 `false` ⇒ 归类
- * `already-resolved` ⇒ 释放锁 + 回落原路径转发，不吞消息）。
+ * ── TTL + 框架终态回调 ──────────────────────────────────────────
+ * 主路径：题卡投递成功后向框架 `questionGatewayRuntime.registerChannelDelivery`
+ * 注册 `finalize` 回调；框架在 `answered` / `expired` / `cancelled` 时主动
+ * 通知（默认 15min、模型最长 60min 都由框架精确触发），插件收到终态即清 /
+ * 终结 pending——不需要猜 `timeoutSeconds`。
+ *
+ * 兜底：`ASK_USER_PENDING_TTL_MS`（70min）。ask_user 的 `timeoutSeconds`
+ * 可由模型指定、clamp 上限 3600s（框架 `MAX_ASK_USER_TIMEOUT_SECONDS`），
+ * 而投递 payload（`channelData.askUser`）只有 `questionId` / `optionValues`，
+ * **拿不到 `timeoutSeconds` / 到期时间**；若注册终态回调失败（跨进程 /
+ * 运行时缺失），仍按上限 + 10min 投递余量兜底，保证插件 pending 不早于
+ * 框架侧题目生命周期（框架超时后挂起记录已移除，直提拿到 `false` ⇒
+ * 归类 `already-resolved` ⇒ 释放锁 + 回落原路径转发，不吞消息）。
  *
  * ── 共享状态（issue #147 B2）────────────────────────────────────
  * pending 是进程级状态：插件在一个进程里可能被加载两次（jiti / 二次
@@ -93,11 +94,11 @@ export type PendingAsk = PendingAskCommon & (
 );
 
 /**
- * ask_user pending 统一 TTL：框架 `ask_user` timeoutSeconds 可由模型指定、
- * clamp 上限 3600s（`MAX_ASK_USER_TIMEOUT_SECONDS`），投递 payload 拿不到
- * `timeoutSeconds` / `expiresAtMs`，只能按上限 + 10min 投递余量兜底（见
- * 模块头「TTL」段）。single / multi 共用；多题此前是 25min，按同款 bug
- * 修复为 70min。
+ * ask_user pending 兜底 TTL（主路径由框架终态回调即时清理）：框架 `ask_user`
+ * timeoutSeconds 可由模型指定、clamp 上限 3600s（`MAX_ASK_USER_TIMEOUT_SECONDS`），
+ * 投递 payload 拿不到 `timeoutSeconds` / `expiresAtMs`，回调注册失败时只能按
+ * 上限 + 10min 投递余量兜底（见模块头「TTL + 框架终态回调」段）。single /
+ * multi 共用；多题此前是 25min，按同款 bug 修复为 70min。
  */
 export const ASK_USER_PENDING_TTL_MS = (3600 + 10 * 60) * 1000;
 
@@ -569,6 +570,26 @@ export function markSingleQuestionSubmitFailed(questionId: string): void {
 export function markSingleQuestionResolved(questionId: string): void {
   const entry = pendingAskQuestions.get(questionId);
   if (entry?.kind === 'single') dropPending(questionId);
+}
+
+/**
+ * 框架终态回调统一入口（answered / expired / cancelled）：按 pending 种类
+ * 走对应清理——single 直接移除；multi 置 terminal + 清两条索引（保留条目
+ * 到 TTL，让仍点旧卡的 interaction 按 terminal 静默忽略而不是 unknown）。
+ * 幂等：条目已清理返回 false。
+ */
+export function markPendingAskUserTerminal(questionId: string): boolean {
+  const entry = pendingAskQuestions.get(questionId);
+  if (!entry) return false;
+  if (entry.kind === 'multi') {
+    // 已 terminal（已提交 / 已退役 / 已收过终态回调）⇒ 返回 false：
+    // 终态条目保留到 TTL 供旧卡片静默忽略，不能反复当作「刚过期」发提醒。
+    if (entry.terminal) return false;
+    markMultiQuestionResolved(questionId);
+  } else {
+    dropPending(questionId);
+  }
+  return true;
 }
 
 // ============ 供 question-sequential.ts 的状态机访问（同层模块）============
