@@ -10,7 +10,7 @@
  *   实例注册表为空，主动发送全部报 `Bot "<accountId>" not running`；
  * - `src/features/ingress-batcher.ts` 的幂等守卫（issue #147 B2）——守卫分裂，
  *   同一批群消息被判「未派发过」⇒ 重复派发；
- * - `src/features/question-helpers.ts` 的 ask_user 待答 pending（issue #147 B2）
+ * - `src/features/question-pending.ts` 的 ask_user 待答 pending（issue #147 B2）
  *   ——按钮回调 / 文字答案进了另一实例 ⇒ 用户作答丢失。
  *
  * **修法**：把状态挂到 `globalThis[Symbol.for('openclaw-qqbot.<key>')]`——
@@ -36,7 +36,7 @@
  * - key 命名：新 key 用 `<module>.<name>` 小驼峰（如
  *   `'webhookDispatchTracker.nextDispatchId'`）；既有扁平 key（`'gateways'` /
  *   `'runtime'` / `'historyStore'` / `'ingressEffectGuards'` /
- *   `'pendingMultiQuestions'` 等）保留不改。实际 Symbol key 为
+ *   `'pendingAskQuestions'` 等）保留不改。实际 Symbol key 为
  *   `openclaw-qqbot.<key>`，**改 key 等于换一份新状态**——全部 key 由
  *   tests/shared-module-state.test.ts 的 REQUIRED_SHARED_KEYS 锁定
  *   （改 key / 新增未登记都必红）。

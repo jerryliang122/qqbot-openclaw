@@ -41,7 +41,6 @@ import {
   buildIngressParticipants,
   isBypassGroupItem,
 } from '../src/features/group-inbound-shared.js';
-import { registerPendingMultiQuestion, retirePendingMultiQuestion } from '../src/features/question-helpers.js';
 import { resolveGroupConfigFromAccount } from '../src/config.js';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -138,28 +137,6 @@ await test('清洗后以 / 开头（「@bot /cmd」形态）⇒ 旁路（命令�
 
 await test('控制命令（/stop）⇒ 旁路', () => {
   assert.equal(bypass({ rawContent: '/stop' }), true);
-});
-
-await test('多问题 ask_user keyed 答案期间 ⇒ 旁路（合并会改写答案、认领失败）', () => {
-  const ACCOUNT_ID = 'acc-shared-test';
-  registerPendingMultiQuestion(
-    ACCOUNT_ID,
-    'qid-shared-test',
-    'group',
-    'GROUP_X',
-    [
-      { header: '甲', question: 'q1', options: ['a1', 'a2'] },
-      { header: '乙', question: 'q2', options: ['b1', 'b2'] },
-    ],
-    60_000,
-  );
-  try {
-    assert.equal(bypass({ rawContent: '1: a2\n2: b1' }), true, 'pending 武装期间 keyed 答案文本必须旁路');
-    assert.equal(bypass({ rawContent: '普通消息' }), true, '同会话任何文本在 pending 武装期间都旁路（分类只认形态之外还有会话级放行）');
-  } finally {
-    retirePendingMultiQuestion('qid-shared-test');
-  }
-  assert.equal(bypass({ rawContent: '普通消息' }), false, '退役后普通文本不再旁路');
 });
 
 await test('stt / fallback 来源语音 ⇒ 旁路（真实音频语义，独立成轮）', () => {
@@ -313,7 +290,6 @@ await test('新模块源码（剥注释后）不含任何禁用引用形态', ()
     /^import\s+\{\s*shouldDebounceTextInbound\s+\}\s*from\s*'openclaw\/plugin-sdk\/channel-inbound';$/,
     /^import\s+type\s+\{[^}]*\}\s*from\s*'\.\.\/middleware\/attachment\.js';$/,
     /^import\s+\{\s*evaluateInboundCommandIntake\s+\}\s*from\s*'\.\/command-intake\.js';$/,
-    /^import\s+\{\s*findPendingMultiQuestionByConversation\s+\}\s*from\s*'\.\/question-helpers\.js';$/,
   ];
   for (const stmt of importLines) {
     assert.ok(
@@ -339,7 +315,6 @@ await test('扫描器自检（合成源码）：违规形态必命中、合规�
     );
   }
   const clean = [
-    `import { findPendingMultiQuestionByConversation } from './question-helpers.js';`,
     `import type { ProcessedAttachments } from '../middleware/attachment.js';`,
     `import { resolveGroupMergeWindowMs } from './group-merge-window.js';`,
     `const lane = 'qqbot:acc:group:g1';`,

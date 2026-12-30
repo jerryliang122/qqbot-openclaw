@@ -54,6 +54,8 @@ export type ToolPolicy = "full" | "restricted" | "none";
  * 群级工具策略（交给框架的 allow/alsoAllow/deny 三段式）。
  *
  * 与 openclaw 的 GroupToolPolicyConfig 同形；`groups.<id>.tools` 原样透传。
+ * 插件会给**所有**群级策略补 `deny: ['ask_user']`（群聊没有 ask_user 工具；
+ * 见 config.ts `resolveGroupToolPolicyConfig`），即使显式配置也不放开。
  */
 export interface GroupToolPolicy {
   allow?: string[];

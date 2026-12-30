@@ -31,9 +31,9 @@ import { consumeGroupHistory, trimGroupHistoryAfterLastBot } from '../features/h
 import { shortId, sessionKeyDigest, shortTarget } from '../utils/redaction.js';
 import { sharedState } from '../utils/shared-state.js';
 import {
-  markSingleQuestionResolved,
   findPendingSingleQuestionByConversation,
-} from '../features/question-helpers.js';
+  markSingleQuestionResolved,
+} from '../features/question-pending.js';
 import { resolveGroupConfigFromAccount, resolveMentionPatterns, resolveProgressCardConfig } from '../config.js';
 import { detectEventMention, matchesNamePattern } from '../utils/mention.js';
 import {
@@ -399,8 +399,8 @@ export function readChannelAdmission(ctx: MiddlewareContext): { admitted: boolea
  * 单题 ask_user 答案的命令判定来源（issue #263 第三轮 P2，防误取消）。
  *
  * pending 单题在场 ⇒ 这条 c2c 文本就是它的作答（框架认领通道）：**非命令候选**
- * 的答案判定记 `interaction-answer`（对齐顺序题 `inbound-debounce.ts` 的
- * `planSequentialTextCapture`）——答案里的 `stop` / `abort` 不是用户在下令，
+ * 的答案判定记 `interaction-answer`（对齐 `question-inbound.ts` 的
+ * `planQuestionTextCapture`）——答案里的 `stop` / `abort` 不是用户在下令，
  * 不得产生可信中断意图。**命令候选仍是命令**（对齐顺序题的逃生通道：答题
  * 期间 `/new` 照常可用）；群聊不受单题机制影响。
  */
@@ -520,8 +520,8 @@ async function dispatchPrepared(
 
   // ── 单题 ask_user 答案的来源标注（issue #263 第三轮 P2，防误取消）──
   // pending 单题在场 ⇒ 这条 c2c 文本就是它的作答（框架认领通道）：非命令候选
-  // 的答案判定必须记 `interaction-answer`（对齐顺序题 inbound-debounce 的
-  // planSequentialTextCapture）——答案里的 "stop" 不是用户在下令，不得产生
+  // 的答案判定必须记 `interaction-answer`（对齐 `question-inbound.ts` 的
+  // `planQuestionTextCapture`）——答案里的 "stop" 不是用户在下令，不得产生
   // 可信中断意图（否则 B 会把答题当成中断请求误取消 pending 行）。
   const pendingSingleQuestion = envelope.chatScope !== 'group'
     ? findPendingSingleQuestionByConversation(account.accountId, 'c2c', peerId)

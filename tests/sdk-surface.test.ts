@@ -95,7 +95,7 @@ function record(sub: string, name: string, typeOnly: boolean, file: string) {
  *   - `await import('…/approval-gateway-runtime')`  审批按钮 tap 核心路径
  *     （event-handlers.ts）
  *   - `import('…/question-gateway-runtime')`       ask_user 问题流
- *     （question-helpers.ts）
+ *     （question-payload.ts）
  *   - `getReq()('…/health')` / `getReq()('…/conversation-runtime')`
  *     字面量惰性 require（workspace.ts / pairing.ts / media.ts）
  *   - `export { … } from '…/setup-tools'`          转出形态（adapter/setup.ts）

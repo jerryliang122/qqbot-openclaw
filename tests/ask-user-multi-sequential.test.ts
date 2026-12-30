@@ -27,7 +27,7 @@
  */
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import type { MultiQuestionAnswer } from '../src/features/question-helpers.ts';
+import type { MultiQuestionAnswer } from '../src/features/question-pending.ts';
 
 let passed = 0;
 let failed = 0;
@@ -61,18 +61,19 @@ const {
   buildSequentialAnswerPrefix,
   buildSequentialFullAnswerDraft,
   buildSequentialFullAnswerText,
-  buildMultiQuestionConfirmKeyboard,
-  registerPendingMultiQuestion,
-  getPendingMultiQuestionState,
-  recordSequentialAnswer,
-  recordSequentialTextAnswer,
-  findPendingMultiQuestionByConversation,
   matchFullKeyedAnswer,
   containsKeyedAnswerLine,
   applyFullKeyedAnswer,
+  recordSequentialAnswer,
+  recordSequentialTextAnswer,
+} = await import('../src/features/question-sequential.ts');
+const {
+  registerPendingMultiQuestion,
+  getPendingMultiQuestionState,
+  findPendingMultiQuestionByConversation,
   markMultiQuestionResolved,
   markMultiQuestionSubmitting,
-} = await import('../src/features/question-helpers.ts');
+} = await import('../src/features/question-pending.ts');
 const { sendSequentialQuestionCard, submitSequentialAnswers } = await import('../src/features/question-flow.ts');
 const { setMultiQuestionSubmitterForTest, setClaimTimeoutForTest } = await import('../src/features/question-submit.ts');
 const { enqueueC2CInboundMessage } = await import('../src/features/inbound-debounce.ts');
@@ -627,7 +628,8 @@ await test('首卡 / 中间卡 / 最后一题卡都不出现「✏️ 改一改�
 await test('源码里不再有「qqbot:qme:」回调前缀与回改状态机', () => {
   for (const file of [
     'src/features/question-card.ts',
-    'src/features/question-helpers.ts',
+    'src/features/question-pending.ts',
+    'src/features/question-sequential.ts',
     'src/features/question-flow.ts',
     'src/gateway/event-handlers.ts',
   ]) {
@@ -693,8 +695,6 @@ await test('recordSequentialAnswer：正常推进 / 点更早题回到流程位�
       { header: '丙', question: 'q3', options: ['c1', 'c2'] },
     ],
     undefined,
-    undefined,
-    'sequential',
   );
   // 正常：答第 1 题 → 下一张是第 2 题
   let r = recordSequentialAnswer(QID, 0, 1);
@@ -714,9 +714,9 @@ await test('recordSequentialAnswer：正常推进 / 点更早题回到流程位�
 await test('getPendingMultiQuestionState：暴露 cursor，且没有回改态字段', () => {
   const state = getPendingMultiQuestionState(QID);
   assert.ok(state, 'pending 应可读');
-  assert.equal(state!.mode, 'sequential');
   assert.equal(state!.cursor, 1, 'cursor 停在流程位置');
   assert.ok(!('editingIndex' in state!), '快照不得再暴露回改态字段');
+  assert.ok(!('mode' in state!), '快照不得再暴露 legacy/sequential 形态字段（c2c-only）');
 });
 
 // ── 6. 红线守卫 ──
@@ -726,7 +726,8 @@ group('6. 红线守卫');
 await test('不得调用不存在的多题提交 API（resolveAnswers 一类）', () => {
   for (const file of [
     'src/features/question-flow.ts',
-    'src/features/question-helpers.ts',
+    'src/features/question-pending.ts',
+    'src/features/question-sequential.ts',
     'src/gateway/event-handlers.ts',
     'src/dispatch/dispatch.ts',
     'src/features/question-submit.ts',
@@ -773,31 +774,28 @@ await test('提交文本只能来自用户真实作答（答案值不得由插�
     flowSrc.includes('buildSequentialFullAnswerText(state.answers, total)'),
     '提交文本必须由已记录的答案组合（buildSequentialFullAnswerText）',
   );
-  const helpersSrc = readFileSync(new URL('../src/features/question-helpers.ts', import.meta.url), 'utf-8');
+  const sequentialSrc = readFileSync(new URL('../src/features/question-sequential.ts', import.meta.url), 'utf-8');
   assert.ok(
-    helpersSrc.includes('export function buildSequentialFullAnswerText('),
+    sequentialSrc.includes('export function buildSequentialFullAnswerText('),
     '组合函数必须存在（每题必有值，缺答即 null）',
   );
 });
 
-for (const scope of ['c2c', 'group'] as const) {
-  await test(`${scope} 多题首轮发送数量、回调和 pending 模式`, async () => {
-    clearQuotaCache();
-    const messageId = 'M_ROUTE_' + scope;
-    const { sent, gw } = await deliverAskUserKeepingGateway(THREE_QUESTION_PAYLOAD, { messageId, scope });
-    try {
-      assert.equal(sent.length, scope === 'c2c' ? 1 : 3);
-      assert.equal(getPendingMultiQuestionState(QID)?.mode, scope === 'c2c' ? 'sequential' : 'legacy');
-      for (const [index, card] of sent.entries()) {
-        assert.equal(card.target.scope, scope);
-        assert.equal(card.opts.msgId, messageId);
-        assert.equal(buttonsOf(card)[0].action.data, `qqbot:qm:${QID}:${index}:0`);
-      }
-    } finally {
-      unregisterGateway(ACCOUNT_ID, gw);
+await test('c2c 多题首轮发送数量与回调（群聊没有 ask_user 工具，不测群路径）', async () => {
+  clearQuotaCache();
+  const messageId = 'M_ROUTE_c2c';
+  const { sent, gw } = await deliverAskUserKeepingGateway(THREE_QUESTION_PAYLOAD, { messageId, scope: 'c2c' });
+  try {
+    assert.equal(sent.length, 1);
+    for (const [index, card] of sent.entries()) {
+      assert.equal(card.target.scope, 'c2c');
+      assert.equal(card.opts.msgId, messageId);
+      assert.equal(buttonsOf(card)[0].action.data, `qqbot:qm:${QID}:${index}:0`);
     }
-  });
-}
+  } finally {
+    unregisterGateway(ACCOUNT_ID, gw);
+  }
+});
 
 // ── 7. 插件直提整单答案（c2c 顺序发题）──
 
@@ -1127,7 +1125,9 @@ await test('buildSequentialFullAnswerText：每题必有值，缺答即 null', (
 
 await test('源码守卫：旧认领机制已退役（客户端不再代发 keyed 副本）', () => {
   for (const file of [
-    'src/features/question-helpers.ts',
+    'src/features/question-pending.ts',
+    'src/features/question-sequential.ts',
+    'src/features/question-inbound.ts',
     'src/features/inbound-debounce.ts',
     'src/dispatch/dispatch.ts',
     'src/features/question-flow.ts',
@@ -1145,11 +1145,17 @@ await test('源码守卫：旧认领机制已退役（客户端不再代发 keye
 });
 
 await test('源码守卫：拦截层三形态齐备 + 放行判定只做旁路不认领', () => {
+  // 拦截层已迁到 `question-inbound.ts`（inbound-debounce 只调入队口）
+  const inboundSrc = readFileSync(new URL('../src/features/question-inbound.ts', import.meta.url), 'utf-8');
+  assert.ok(inboundSrc.includes('matchFullKeyedAnswer('), '拦截层必须识别整单形态');
+  assert.ok(inboundSrc.includes('containsKeyedAnswerLine('), '拦截层必须识别形态错误');
+  assert.ok(inboundSrc.includes('recordSequentialTextAnswer('), '拦截层必须识别本题答案形态');
+  assert.ok(inboundSrc.includes('submitSequentialAnswers('), '拦截层的末题分支必须提交');
   const debounceSrc = readFileSync(new URL('../src/features/inbound-debounce.ts', import.meta.url), 'utf-8');
-  assert.ok(debounceSrc.includes('matchFullKeyedAnswer('), '拦截层必须识别整单形态');
-  assert.ok(debounceSrc.includes('containsKeyedAnswerLine('), '拦截层必须识别形态错误');
-  assert.ok(debounceSrc.includes('recordSequentialTextAnswer('), '拦截层必须识别本题答案形态');
-  assert.ok(debounceSrc.includes('submitSequentialAnswers('), '拦截层的末题分支必须提交');
+  assert.ok(
+    debounceSrc.includes('planQuestionTextCapture('),
+    '入队口必须经统一 planner 接入文本作答拦截',
+  );
   const dispatchSrc = readFileSync(new URL('../src/dispatch/dispatch.ts', import.meta.url), 'utf-8');
   assert.ok(
     !/claimPendingMultiQuestionIfKeyedAnswer/.test(dispatchSrc),
@@ -1196,16 +1202,6 @@ await test('末题选项：type=1 回调、无 enter、无 click_limit；预填�
     uninstallFakeSubmitter();
     unregisterGateway(ACCOUNT_ID, gw);
   }
-});
-
-await test('群确认卡键盘：「✅ 提交」click_limit=1；「✏️ 改一改」不设（legacy 路径不动）', () => {
-  const kb: any = buildMultiQuestionConfirmKeyboard('1: 3\n2: 1');
-  const buttons = (kb.content.rows ?? []).flatMap((r: any) => r.buttons ?? []);
-  const submit = buttons.find((b: any) => b.id === 'confirm_submit');
-  const edit = buttons.find((b: any) => b.id === 'confirm_edit');
-  assert.ok(submit && edit, '确认卡应有「✅ 提交」与「✏️ 改一改」两个按钮');
-  assert.equal(submit.action.click_limit, 1, '「✅ 提交」每次点击代发答案文本，必须限一次');
-  assert.equal(edit.action.click_limit, undefined, '「✏️ 改一改」只预填输入框，可重复点');
 });
 
 // ── 9. 文本作答 ──
@@ -1278,7 +1274,7 @@ await test('submitSequentialAnswers：缺答不提交（incomplete）', async ()
   registerPendingMultiQuestion(ACCOUNT_ID, qid, 'c2c', 'USER_INC', [
     { header: '甲', question: 'q1', options: ['a1', 'a2'] },
     { header: '乙', question: 'q2', options: ['b1', 'b2'] },
-  ], 5000, 'M_INC_ANCHOR', 'sequential', 'qqbot:test:USER_INC');
+  ], 5000, 'M_INC_ANCHOR', 'qqbot:test:USER_INC');
   const { gw } = installFakeGateway();
   try {
     const state = getPendingMultiQuestionState(qid)!;
@@ -1349,7 +1345,6 @@ await test('同一会话注册新一单 ⇒ 上一单退役（旧卡片点不动
       ],
       5000,
       undefined,
-      'sequential',
       'qqbot:test:USER_123',
     );
     // 旧一单已退役
@@ -1372,9 +1367,9 @@ await test('questionId 被复用到另一个会话 ⇒ 旧会话的映射被清�
     { header: '甲', question: 'q1', options: ['a1', 'a2'] },
     { header: '乙', question: 'q2', options: ['b1', 'b2'] },
   ];
-  registerPendingMultiQuestion(ACCOUNT_ID, qid, 'c2c', 'USER_A', questions, 5000, undefined, 'sequential');
+  registerPendingMultiQuestion(ACCOUNT_ID, qid, 'c2c', 'USER_A', questions, 5000);
   // 同一个 questionId 被复用到了**另一个会话**
-  registerPendingMultiQuestion(ACCOUNT_ID, qid, 'c2c', 'USER_B', questions, 5000, undefined, 'sequential');
+  registerPendingMultiQuestion(ACCOUNT_ID, qid, 'c2c', 'USER_B', questions, 5000);
   assert.equal(
     findPendingMultiQuestionByConversation(ACCOUNT_ID, 'c2c', 'USER_A'),
     undefined,
@@ -1400,7 +1395,6 @@ await test('认领挂死 ⇒ 超时后释放提交锁，pending 保持武装（�
     ],
     5000,
     undefined,
-    'sequential',
     'qqbot:test:USER_TIMEOUT',
   );
   // 先把两题答完（否则提交器压根不会被调用）
@@ -1468,8 +1462,6 @@ await test('归属校验的拒绝日志不含完整 openid（INFO 日志可被�
     OWNER,
     [{ header: '甲', question: 'q1', options: ['a1', 'a2'] }],
     5000,
-    undefined,
-    'sequential',
   );
   const { log: capLog, lines } = makeCapturingLog();
   await handleInteraction(
@@ -1499,7 +1491,6 @@ await test('提交进行中（resolving）窗口内的入站文本 ⇒ 被消费
     [{ header: '甲', question: 'q1', options: ['a1', 'a2'] }],
     5000,
     undefined,
-    'sequential',
     `qqbot:test:${USER}`,
   );
   assert.equal(markMultiQuestionSubmitting(qid), true, '前置：取得提交锁（resolving）');
@@ -1546,7 +1537,6 @@ await test('提交进行中（resolving）窗口内的按钮点选 ⇒ 不覆盖
     ],
     5000,
     undefined,
-    'sequential',
     `qqbot:test:${USER}`,
   );
   recordSequentialAnswer(qid, 0, 0); // 先答第 1 题
@@ -1570,6 +1560,101 @@ await test('提交进行中（resolving）窗口内的按钮点选 ⇒ 不覆盖
     uninstallFakeSubmitter();
     unregisterGateway(ACCOUNT_ID, gw);
   }
+});
+
+// ── 12. 统一 pending TTL 回归（多题 TTL = 60min，超过框架上限即放行）──
+
+group('12. 多题默认 TTL 覆盖框架上限（3600s = 60min，超时即放行）');
+
+/**
+ * 时钟推进手法：登记（真实 Date.now 算 expiresAtMs）之后覆盖 Date.now，
+ * finally 恢复原实现。cleanup 定时器是真实 setTimeout（60min，unref），
+ * 测试里不会触发；推进量远大于防抖窗口（秒级），不影响到达戳逻辑。
+ */
+async function withClockShift<T>(shiftMs: number, fn: () => Promise<T> | T): Promise<T> {
+  const realNow = Date.now;
+  const base = realNow();
+  Date.now = () => base + shiftMs;
+  try {
+    return await fn();
+  } finally {
+    Date.now = realNow;
+  }
+}
+
+await test('多题默认 TTL 登记后推进 25min ⇒ 状态机仍有效（可继续作答 / 直提）', async () => {
+  clearQuotaCache();
+  installFakeSubmitter();
+  const { gw } = installFakeGateway();
+  const qid = `ask_${'1'.repeat(32)}`;
+  registerPendingMultiQuestion(
+    ACCOUNT_ID, qid, 'c2c', 'USER_TTL_MID',
+    [
+      { header: '甲', question: 'q1', options: ['a1', 'a2'] },
+      { header: '乙', question: 'q2', options: ['b1', 'b2'] },
+    ],
+    // 默认 TTL（不显式传 ttlMs）——旧实现是 25min，这里推进 25min 后必须仍可用
+  );
+  try {
+    await withClockShift(25 * 60 * 1000, async () => {
+      assert.equal(recordSequentialAnswer(qid, 0, 0).status, 'ok', '25min 后仍可作答（TTL 不再是 25min）');
+      assert.equal(
+        findPendingMultiQuestionByConversation(ACCOUNT_ID, 'c2c', 'USER_TTL_MID')?.questionId,
+        qid,
+        '25min 后旁路仍武装',
+      );
+    });
+  } finally {
+    uninstallFakeSubmitter();
+    unregisterGateway(ACCOUNT_ID, gw);
+  }
+});
+
+await test('多题默认 TTL 推进到 59min ⇒ 仍可查询 / 直提（覆盖框架上限）', async () => {
+  clearQuotaCache();
+  installFakeSubmitter();
+  const { gw } = installFakeGateway();
+  const qid = `ask_${'2'.repeat(32)}`;
+  registerPendingMultiQuestion(
+    ACCOUNT_ID, qid, 'c2c', 'USER_TTL_LONG',
+    [
+      { header: '甲', question: 'q1', options: ['a1', 'a2'] },
+      { header: '乙', question: 'q2', options: ['b1', 'b2'] },
+    ],
+  );
+  try {
+    await withClockShift(59 * 60 * 1000, async () => {
+      assert.equal(recordSequentialAnswer(qid, 0, 0).status, 'ok', '59min 后仍可作答');
+      assert.equal(recordSequentialAnswer(qid, 1, 0).status, 'ok', '两题答齐');
+      assert.equal(
+        findPendingMultiQuestionByConversation(ACCOUNT_ID, 'c2c', 'USER_TTL_LONG')?.questionId,
+        qid,
+        '59min 后旁路仍武装（可直提）',
+      );
+    });
+  } finally {
+    uninstallFakeSubmitter();
+    unregisterGateway(ACCOUNT_ID, gw);
+  }
+});
+
+await test('多题默认 TTL 推进到 60min 之后 ⇒ 过期，拦截层不接管（照旧放行）', async () => {
+  const qid = `ask_${'3'.repeat(32)}`;
+  registerPendingMultiQuestion(
+    ACCOUNT_ID, qid, 'c2c', 'USER_TTL_EXPIRED',
+    [
+      { header: '甲', question: 'q1', options: ['a1', 'a2'] },
+      { header: '乙', question: 'q2', options: ['b1', 'b2'] },
+    ],
+  );
+  await withClockShift((60 * 60 + 1) * 1000, async () => {
+    assert.equal(recordSequentialAnswer(qid, 0, 0).status, 'unknown', '过期后点选 unknown');
+    assert.equal(
+      findPendingMultiQuestionByConversation(ACCOUNT_ID, 'c2c', 'USER_TTL_EXPIRED'),
+      undefined,
+      '过期后旁路失效',
+    );
+  });
 });
 
 // ── 结果 ──

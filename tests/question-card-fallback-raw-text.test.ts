@@ -15,7 +15,7 @@
  * Reply by number or question id. ...
  * ```
  *
- * 插件用 `parseMultiQuestionPrompt` 反解结构、用 `formatMultiQuestionCard` /
+ * 插件用 `parseMultiQuestionPrompt`（question-payload.ts）反解结构、用
  * `renderSequentialCard` 渲染成**中文题卡**（正文含「第 1/3 题」等）。
  *
  * ⚠️ **阶段 0 钉住的缺陷（issue #208）**：题卡发送失败时，dispatch 走**纯文本
@@ -253,7 +253,9 @@ await test('c2c 顺序发题：首卡失败 ⇒ 兜底纯文本是重渲后的�
   assert.ok(!body.includes('👇 点下方按钮作答'), '键盘没发出去，正文不得指引用户点按钮');
 });
 
-await test('群聊多题（旧路径）：题卡失败 ⇒ 兜底纯文本是重渲后的中文卡文（全部题）', async () => {
+await test('群聊异常收到 askUser payload ⇒ 不进题卡路径（按普通 payload 走原投递）', async () => {
+  // 群聊没有 ask_user 工具；deliverAskUser 仅 c2c。群聊投递若异常携带
+  // askUser channelData，按普通 payload 原样转发（不建 pending、不渲染题卡）。
   const { sent } = await deliverAskUser(THREE_QUESTION_PAYLOAD, {
     messageId: 'M_FAIL_G1',
     scope: 'group',
@@ -262,22 +264,10 @@ await test('群聊多题（旧路径）：题卡失败 ⇒ 兜底纯文本是重
   });
 
   const plain = sent.filter((s) => !s.opts?.keyboard);
-  assert.equal(plain.length, 1, `兜底应发出 1 条纯文本，实际 ${plain.length}`);
+  assert.equal(plain.length, 1, `应发 1 条纯文本（无键盘），实际 ${plain.length}`);
   const body = String(plain[0]!.text ?? '');
-
-  assert.equal(
-    body,
-    [
-      '**第 1/3 题 · 甲**', '', '第一题？', '', '**1.** a1', '', '**2.** a2',
-      '',
-      '**第 2/3 题 · 乙**', '', '第二题？', '', '**1.** b1', '', '**2.** b2',
-      '',
-      '**第 3/3 题 · 丙**', '', '第三题？', '', '**1.** c1', '', '**2.** c2',
-    ].join('\n'),
-    '兜底正文 = 重渲后的中文卡文（群聊旧路径一次发全部题，兜底补全部）',
-  );
-  assert.ok(!body.includes('Question for you:'), '兜底不得发英文原文');
-  assert.ok(!body.includes('Reply by number or question id.'), '兜底不得发英文原文');
+  assert.ok(body.includes('Question for you:'), '群聊不走题卡渲染 ⇒ 原样转发框架英文原文');
+  assert.ok(!body.includes('第 1/3 题'), '群聊不得渲染中文题卡');
 });
 
 await test('兜底文本不带任何按钮（keyboard 缺失）⇒ 用户只能手打作答', async () => {

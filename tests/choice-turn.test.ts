@@ -11,7 +11,7 @@ import { resolveQQBotAccount } from '../src/config.js';
 import {
   registerPendingSingleQuestion, markSingleQuestionResolved, findPendingSingleQuestionByConversation,
   registerPendingMultiQuestion, retirePendingMultiQuestion,
-} from '../src/features/question-helpers.js';
+} from '../src/features/question-pending.js';
 
 const cfg = { channels: { qqbot: { appId: '123', allowFrom: ['alice'] } } };
 const account = resolveQQBotAccount(cfg, 'default');

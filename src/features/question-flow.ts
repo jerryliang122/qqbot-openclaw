@@ -1,5 +1,5 @@
 /**
- * ask_user 首轮投递和私聊多题顺序发题（issue #93）
+ * ask_user 首轮投递和 c2c 多题顺序发题（issue #93）
  *
  * ── 为什么需要这个模块 ─────────────────────────────────────────────
  * 改造前，多题 ask_user 一次性把 2–3 张卡全发出去，答完还要再点一次
@@ -25,9 +25,8 @@
  *   msgid-cache 池化选取）。
  *
  * ── 范围 ───────────────────────────────────────────────────────────
- * 顺序发题**仅用于 c2c 单聊**。群聊保持改造前的形态（全部发出 + 确认卡），
- * 依据见 issue #93 第十节：群里默认拿不到 `ask_user` 工具，多题在群里
- * 基本不会发生 ⇒ 不动群路径 = 零回归。
+ * **仅 c2c 单聊**。群聊没有 `ask_user` 工具（issue #93 第十节），不为
+ * 群聊维护 ask_user 路径（群聊 legacy 多题发卡 / 确认卡路径已整体移除）。
  */
 
 import type { InlineKeyboard, ResolvedQQBotAccount } from '../types.js';
@@ -46,22 +45,26 @@ import {
 } from './question-card.js';
 import {
   buildQuestionKeyboard,
-  buildMultiQuestionKeyboard,
-  formatMultiQuestionCard,
   parseMultiQuestionPrompt,
+  registerQuestionTerminalDelivery,
+} from './question-payload.js';
+import {
   registerPendingMultiQuestion,
   registerPendingSingleQuestion,
+  markPendingAskUserTerminal,
   markSingleQuestionResolved,
   retirePendingMultiQuestion,
   getPendingMultiQuestionState,
-  buildSequentialAnswerPrefix,
-  buildSequentialFullAnswerText,
-  formatMultiQuestionAnswerDisplay,
   markMultiQuestionResolveFailed,
   markMultiQuestionResolved,
   markMultiQuestionSubmitting,
   type PendingMultiQuestionState,
-} from './question-helpers.js';
+} from './question-pending.js';
+import {
+  buildSequentialAnswerPrefix,
+  buildSequentialFullAnswerText,
+  formatMultiQuestionAnswerDisplay,
+} from './question-sequential.js';
 import { submitMultiQuestionAnswer } from './question-submit.js';
 import type { StreamingController } from '../outbound/streaming-controller.js';
 import { sendQuestionMessage } from '../outbound/question-send.js';
@@ -296,7 +299,6 @@ interface AskUserDelivery {
   ask: { questionId: string; optionValues?: string[] };
   text: string;
   account: ResolvedQQBotAccount;
-  scope: 'c2c' | 'group';
   peerId: string;
   to: string;
   anchorMsgId: string;
@@ -312,9 +314,87 @@ interface AskUserDelivery {
 
 type AskUserOutcome = { kind: 'handled' | 'plain' } | { kind: 'fallback'; text: string };
 
-/** 首轮卡片由此处发送，文本兜底仍交给 dispatch 的普通投递管线。 */
+/**
+ * 框架终态文本分类（只用于日志，**不记录原始 statusLine**：Answered 行可能
+ * 带用户答案选项，避免敏感内容进日志）。
+ */
+function classifyQuestionTerminalStatus(statusLine: string): string {
+  const line = String(statusLine ?? '').trim();
+  if (line === 'Expired') return 'expired';
+  if (line === 'Cancelled') return 'cancelled';
+  if (line.startsWith('Answered')) return 'answered';
+  if (line.startsWith('Unavailable')) return 'unavailable';
+  return 'other';
+}
+
+/**
+ * 超时未作答时发给用户的提醒（仅框架 Expired 且未完成作答时发送）。
+ * 不声称「已执行推荐项」：框架超时只返回 no_answer + 让模型自行判断，
+ * 无法确认模型选择了推荐项或操作已执行。
+ */
+const QUESTION_EXPIRED_NOTICE_TEXT = '询问已过期，无需继续作答。';
+
+/**
+ * 登记框架终态回调：question answered / expired / cancelled 时立刻清 / 终结
+ * 插件 pending，不再依赖固定 TTL 猜超时。登记抛错仅告警；SDK 静默跳过登记
+ * 无法检测，由 60min TTL（框架最长等待）兜底放行。
+ *
+ * 若终态是 Expired 且该 pending 尚未被作答清理（cleared=true）：说明用户
+ * 没提交答案，发一条提醒告知「询问已过期，无需继续作答。」；若用户已作答
+ * （pending 已清）或 Cancelled（/stop 等）不发。
+ */
+async function registerAskUserTerminalHook(params: {
+  questionId: string;
+  account: ResolvedQQBotAccount;
+  to: string;
+  anchorMsgId?: string;
+  log?: PluginLogger;
+}): Promise<void> {
+  const { questionId, account, to, anchorMsgId, log } = params;
+  const ok = await registerQuestionTerminalDelivery({
+    questionId,
+    // deliveryId 不带 openid（框架 finalize 失败日志会输出 deliveryId）
+    deliveryId: `qqbot:${account.accountId}:question:${questionId}`,
+    finalize: async (statusLine) => {
+      const status = classifyQuestionTerminalStatus(statusLine);
+      const cleared = markPendingAskUserTerminal(questionId);
+      log?.info?.(`[question] framework terminal id=${questionId} status=${status} cleared=${cleared}`);
+      if (status !== 'expired' || !cleared) return;
+      try {
+        const result = await sendQuestionMessage({
+          account,
+          accountId: account.accountId,
+          to,
+          text: QUESTION_EXPIRED_NOTICE_TEXT,
+          ...(anchorMsgId ? { anchorMsgId } : {}),
+          log,
+        });
+        if (result.error) {
+          log?.warn?.(`[question] expired notice send failed id=${questionId}: ${result.error}`);
+        }
+      } catch (err) {
+        log?.warn?.(
+          `[question] expired notice send threw id=${questionId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    },
+  });
+  if (!ok) {
+    log?.warn?.(
+      `[question] terminal hook registration failed id=${questionId}; TTL fallback remains`,
+    );
+  }
+}
+
+/**
+ * 首轮卡片由此处发送，文本兜底仍交给 dispatch 的普通投递管线。
+ *
+ * **仅 c2c**：调用方（reply-delivery）只在私聊投递里进入本函数；群聊
+ * 若异常收到 askUser payload，按普通 payload 走原投递路径（不建 pending、
+ * 不渲染题卡）。
+ */
 export async function deliverAskUser(ctx: AskUserDelivery): Promise<AskUserOutcome> {
-  const { ask, text, account, scope, peerId, to, anchorMsgId, signal, stream, log } = ctx;
+  const { ask, text, account, peerId, to, anchorMsgId, signal, stream, log } = ctx;
   const { questionId, optionValues } = ask;
   if (signal.aborted) return { kind: 'handled' };
 
@@ -328,8 +408,8 @@ export async function deliverAskUser(ctx: AskUserDelivery): Promise<AskUserOutco
   // 多题在前言发送前登记，续卡复用本轮锚点和框架挂起的 sessionKey。
   if (questions) {
     registerPendingMultiQuestion(
-      account.accountId, questionId, scope, peerId, questions, undefined,
-      anchorMsgId, scope === 'c2c' ? 'sequential' : 'legacy', ctx.sessionKey,
+      account.accountId, questionId, 'c2c', peerId, questions, undefined,
+      anchorMsgId, ctx.sessionKey,
     );
   }
   if (stream) {
@@ -351,8 +431,8 @@ export async function deliverAskUser(ctx: AskUserDelivery): Promise<AskUserOutco
   };
 
   // 单题紧贴发送登记，保证用户立即点击时可查，同时不留下取消前的记录。
-  if (optionValues && scope === 'c2c') {
-    registerPendingSingleQuestion(account.accountId, questionId, scope, peerId, undefined, anchorMsgId, ctx.sessionKey);
+  if (optionValues) {
+    registerPendingSingleQuestion(account.accountId, questionId, 'c2c', peerId, undefined, anchorMsgId, ctx.sessionKey);
   }
   let index = 0;
   try {
@@ -365,31 +445,23 @@ export async function deliverAskUser(ctx: AskUserDelivery): Promise<AskUserOutco
           })
         : buildQuestionKeyboard(questionId, optionValues);
       record(await sendCard(single ? formatQuestionCard(single, { variant: 'single' }) : text, keyboard));
-    } else if (questions && scope === 'c2c') {
+    } else if (questions) {
       const state = getPendingMultiQuestionState(questionId);
       if (!state) throw new Error('multi-question pending missing');
       record(await sendSequentialQuestionCard({ state, index: 0, account, to, log }));
-    } else if (questions) {
-      // 群聊仍一次发完，保留确认卡流程。
-      for (; index < questions.length; index++) {
-        const question = questions[index];
-        record(await sendCard(
-          formatMultiQuestionCard(question, index, questions.length),
-          buildMultiQuestionKeyboard(questionId, index, question),
-        ));
-      }
     }
+    // 首卡已送达 ⇒ 挂框架终态回调（answered / expired / cancelled 精确清理 pending）
+    await registerAskUserTerminalHook({ questionId, account, to, anchorMsgId, log });
     stream?.markDeliveredExternally();
-    log?.debug(`[question] sent ask_user questionId=${questionId} questions=${questions?.length ?? 1} scope=${scope}`);
+    log?.debug(`[question] sent ask_user questionId=${questionId} questions=${questions?.length ?? 1} scope=c2c`);
     return { kind: 'handled' };
   } catch (err) {
     log?.error(`[question] question card send failed: ${err instanceof Error ? err.message : String(err)}`);
     if (questions) {
       if (!ctx.hasSent()) retirePendingMultiQuestion(questionId);
-      const end = scope === 'c2c' ? 1 : questions.length;
-      return { kind: 'fallback', text: renderMultiQuestionFallback(questions, index, end) || text };
+      return { kind: 'fallback', text: renderMultiQuestionFallback(questions, index, 1) || text };
     }
-    if (scope === 'c2c') markSingleQuestionResolved(questionId);
+    markSingleQuestionResolved(questionId);
     return {
       kind: 'fallback',
       text: single ? formatQuestionCard(single, { variant: 'single', keyboardAttached: false }) : text,
@@ -405,8 +477,8 @@ export async function deliverAskUser(ctx: AskUserDelivery): Promise<AskUserOutco
  * id.`）——直接发出去，用户看到的是一段机器生成的英文题目列表。
  *
  * 与单题卡兜底同构：以 `keyboardAttached: false` 重渲（键盘没发出去，正文不得
- * 再指引用户「点下方按钮」）；只补**未送达**的题目（`from` 之后的），此前已经
- * 发出去的卡片仍可点选，不必重复。
+ * 再指引用户「点下方按钮」）；c2c 顺序发题只补**未送达**的第一题（首卡发送
+ * 失败即整体失败）。
  */
 function renderMultiQuestionFallback(
   questions: readonly QuestionDef[],

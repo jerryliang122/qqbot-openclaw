@@ -269,6 +269,21 @@ export const RESTRICTED_DEFAULT_TOOLS = [
  * message 工具守卫都调用本函数——两边算出不同结果就会导致"框架允许发消息
  * 但插件判定不能发"（或反之），故必须共用。
  */
+/**
+ * 群聊工具策略里**始终禁用** `ask_user`（群聊没有 ask_user 工具）。
+ *
+ * OpenClaw 的 `agentPrompt.questionInputMode` 是**频道级**声明，不区分群聊 /
+ * 私聊 ⇒ 不能让群聊拿到 `ask_user` 只能靠群工具策略：restricted / full /
+ * 显式 `groups.<id>.tools` 三条路径都补上 `deny: ['ask_user']`（deny 优先于
+ * allow；full 用 `{ deny: ['ask_user'] }` 保持其它工具不收紧，已显式 deny
+ * `*` 的不重复追加）。`groupId` 缺失（私聊）不调用本函数。
+ */
+function withGroupAskUserDenied(policy: GroupToolPolicy): GroupToolPolicy {
+  const deny = Array.isArray(policy.deny) ? policy.deny : [];
+  if (deny.some((entry) => entry === '*' || entry === 'ask_user')) return policy;
+  return { ...policy, deny: [...deny, 'ask_user'] };
+}
+
 export function resolveGroupToolPolicyConfig(
   cfg: OpenClawConfig,
   accountId: string | undefined | null,
@@ -286,14 +301,16 @@ export function resolveGroupToolPolicyConfig(
     const matchedKey = resolveGroupConfigKey(groups as Record<string, GroupConfig>, groupOpenid);
     const matchedEntry = matchedKey ? groups[matchedKey] : undefined;
     if (matchedEntry?.tools !== undefined) {
-      return matchedEntry.tools as GroupToolPolicy;
+      // 用户显式配置的 tools 原样透传语义保留，但群聊永远拿不到 ask_user
+      return withGroupAskUserDenied(matchedEntry.tools as GroupToolPolicy);
     }
   }
 
   const toolPolicy = resolveToolPolicy(cfg, groupOpenid, accountId ?? undefined);
-  if (toolPolicy === 'full') return undefined;              // 交给 agent tools.profile
+  // full：不收紧其它工具，只额外 deny ask_user（群聊没有该工具）
+  if (toolPolicy === 'full') return { deny: ['ask_user'] };
   if (toolPolicy === 'none') return { allow: [], deny: ['*'] }; // 管理员全禁
-  return { allow: [...RESTRICTED_DEFAULT_TOOLS] };
+  return { allow: [...RESTRICTED_DEFAULT_TOOLS], deny: ['ask_user'] };
 }
 
 /**

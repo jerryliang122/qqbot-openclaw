@@ -13,8 +13,8 @@
  *
  * ## 导出清单
  *
- * - `isBypassGroupItem`：群入站旁路判定（斜杠命令 / 控制命令 / ask_user
- *   keyed 答案 / stt·fallback 来源语音不参与合批，单独成轮）——由
+ * - `isBypassGroupItem`：群入站旁路判定（斜杠命令 / 控制命令 /
+ *   stt·fallback 来源语音不参与合批，单独成轮）——由
  *   `ingress-payload.ts` 在入队时调用，结论冻结进载荷（`payload.bypass`）；
  * - `buildIngressParticipants`：channelIngress 多参与者清单（到达序去重、
  *   载体 sender 末位）——由 `ingress-batcher.ts` 组批时调用；
@@ -25,7 +25,6 @@ import type { MiddlewareContext, QQBotInboundMessage } from '@tencent-connect/qq
 import { shouldDebounceTextInbound } from 'openclaw/plugin-sdk/channel-inbound';
 import type { ProcessedAttachments } from '../middleware/attachment.js';
 import { evaluateInboundCommandIntake } from './command-intake.js';
-import { findPendingMultiQuestionByConversation } from './question-helpers.js';
 
 /** 批次条数上限（超出丢弃较早的消息） */
 export const DEFAULT_GROUP_MERGE_MAX_BATCH_SIZE = 10;
@@ -77,11 +76,9 @@ export function isBypassGroupItem(params: {
     || String(msg?.content ?? '').trim();
   if (text && !shouldDebounceTextInbound({ text, cfg: cfg as never, hasMedia: false })) return true;
 
-  // 多问题 ask_user 的 keyed 答案文本（群聊 legacy 路径）：合并会改写答案、
-  // 认领失败。会话键含 accountId（openid 是 per-account 的）
-  if (findPendingMultiQuestionByConversation(accountId, 'group', groupOpenid)) {
-    return true;
-  }
+  // 多问题 ask_user 的 keyed 答案旁路已随群聊 ask_user 路径移除：群聊
+  // 没有 ask_user 工具，不存在群聊 pending（ask_user 仅 c2c，走 c2c
+  // 防抖路径的拦截层，不经本模块）。
 
   // stt/fallback 来源语音：真实音频语义，独立成轮；平台转写语音=纯文本可合批
   // （2026-11-01 修复：任何语音都旁路会在忙时拆散批次——语音单独成 turn、

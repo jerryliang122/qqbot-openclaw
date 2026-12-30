@@ -16,8 +16,8 @@
  * - `formatQuestionCard`：正文渲染（单题 / 多题同源）
  * - `buildQuestionOptionKeyboard`：选项按钮（序号前缀 + 截断 + 自适应分行）
  *
- * 迁移自 `question-helpers.ts` 的原语**逻辑与输出逐字不变**（多题卡的
- * 既有回归用例即迁移安全的硬证据）。
+ * 本模块把两种卡片收敛到**同一套渲染原语**上（渲染原语最初自
+ * `question-helpers.ts` 迁入，逻辑与输出逐字不变）：
  *
  * ── 红线 ───────────────────────────────────────────────────────────
  * - 解析失败一律返回 `null`，由调用方回退到「框架原文 + 旧键盘」
@@ -27,8 +27,7 @@
  * - 本模块只负责「渲染」，**不负责提交**——答案回流由调用方决定：单题走
  *   框架的 `resolveOption`；多题 c2c 顺序发题走插件的直提器
  *   （`question-submit.ts` → 框架官方 `claimPendingAgentQuestionAnswer`，
- *   只**搬运**用户真实作答，禁止代替用户作答、禁止合成入站消息）；
- *   群聊 legacy 确认卡仍靠客户端代发的 keyed 文本走框架原生认领通道。
+ *   只**搬运**用户真实作答，禁止代替用户作答、禁止合成入站消息）。
  */
 
 import type { InlineKeyboard, KeyboardButton } from '../types.js';
@@ -88,7 +87,7 @@ export interface QuestionKeyboardOpts {
   otherData?: string;
 }
 
-// ============ 渲染原语（自 question-helpers.ts 原样迁入）============
+// ============ 渲染原语 ============
 
 /** 选项按钮的序号前缀，与正文里的加粗序号 1./2./3./4. 一一对应 */
 const OPTION_NUMBER_PREFIXES = ['①', '②', '③', '④'] as const;
@@ -243,17 +242,6 @@ export function formatQuestionCard(def: QuestionDef, opts: QuestionCardOpts): st
   return lines.join('\n');
 }
 
-/**
- * 多题卡的正文（兼容入口，输出与迁移前**逐字一致**）。
- */
-export function formatMultiQuestionCard(
-  question: QuestionDef,
-  questionIndex: number,
-  total: number,
-): string {
-  return formatQuestionCard(question, { variant: 'multi', index: questionIndex, total });
-}
-
 // ============ 按钮渲染 ============
 
 /**
@@ -318,27 +306,7 @@ export function buildQuestionOptionKeyboard(
   };
 }
 
-/**
- * 多题卡的选项按钮（兼容入口，输出与迁移前**逐字一致**）。
- */
-export function buildMultiQuestionKeyboard(
-  questionId: string,
-  questionIndex: number,
-  question: QuestionDef,
-): InlineKeyboard {
-  return buildQuestionOptionKeyboard(question, {
-    questionId,
-    buildActionData: (optionIndex) =>
-      `qqbot:qm:${questionId}:${questionIndex}:${optionIndex}`,
-    groupId: `question-${questionIndex}`,
-    idPrefix: `q${questionIndex}_`,
-    visitedLabel: '已选',
-    includeOtherButton: true,
-    otherData: `${questionIndex + 1}: `,
-  });
-}
-
-// ============ 顺序发题（多题 c2c，PR2）============
+// ============ 顺序发题（多题 c2c）============
 
 /**
  * 顺序发题的按钮形态。
@@ -386,8 +354,6 @@ export interface SequentialCardOpts {
  *   捕获为当前题答案，不转发框架）；末题**预填按钮**（恒存在）的角色
  *   是「编辑全部已答」的快捷入口（isOther 题显示为「✍️ 其他」，否则
  *   显示为「📝 填写模板」）。
- *
- * `formatMultiQuestionCard`（群聊旧路径）**逐字不动**。
  */
 export function formatSequentialQuestionCard(
   def: QuestionDef,
@@ -528,8 +494,8 @@ export function buildSequentialSubmitKeyboard(
 // 答案齐备后由 `question-flow.ts` 的 `submitSequentialAnswers` 直接调框架
 // 官方认领通道（`claimPendingAgentQuestionAnswer`）整单 resolve——
 // 确认卡 + 「✅ 提交」按钮（指令型代发机器文本）整条链路都不再需要。
-// 群聊 legacy 路径的确认卡（`buildMultiQuestionConfirmKeyboard`，
-// 在 `question-helpers.ts`）**不受影响**。
+// 群聊 legacy 确认卡路径也已整体移除（群聊没有 ask_user 工具，不为群聊
+// 维护 ask_user 路径）。
 
 /** 「已记录」展示用截断上限（字形簇数）——自由文本答案可能很长 */
 export const ANSWER_DISPLAY_MAX_GRAPHEMES = 20;

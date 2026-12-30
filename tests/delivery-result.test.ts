@@ -682,7 +682,7 @@ await test('多题 sequential 首卡直发成功 → 规则 1（多题逐卡登�
   ].join('\n');
   // 前置自证：fixture 必须能被 parseMultiQuestionPrompt 解析（否则走纯文本
   // 兜底，用例会静默测到另一条路径）
-  const { parseMultiQuestionPrompt } = await import('../src/features/question-helpers.ts');
+  const { parseMultiQuestionPrompt } = await import('../src/features/question-payload.ts');
   const parsed = parseMultiQuestionPrompt(multiText);
   assert.ok(parsed && parsed.length === 2, `fixture 必须可解析为 2 题（实际 ${parsed?.length ?? 'null'}）`);
 

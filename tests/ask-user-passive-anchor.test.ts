@@ -46,7 +46,17 @@ const { registerGateway, unregisterGateway } = await import('../src/outbound/out
 const { _resetAdaptersCache } = await import('../src/adapter/resolve.ts');
 const { clearQuotaCache, registerMsgIdWindow } = await import('../src/features/quota-manager.ts');
 const { cacheMsgId, clearMsgIdCache } = await import('../src/features/msgid-cache.ts');
-const { registerPendingMultiQuestion, registerPendingSingleQuestion, findPendingSingleQuestionByConversation } = await import('../src/features/question-helpers.ts');
+const {
+  registerPendingMultiQuestion,
+  registerPendingSingleQuestion,
+  findPendingSingleQuestionByConversation,
+  findPendingMultiQuestionByConversation,
+  getPendingMultiQuestionState,
+  markSingleQuestionResolved,
+} = await import('../src/features/question-pending.ts');
+const { recordSequentialAnswer } = await import('../src/features/question-sequential.ts');
+const { setQuestionDeliveryRegistrarForTest } = await import('../src/features/question-payload.ts');
+const { planQuestionTextCapture } = await import('../src/features/question-inbound.ts');
 const { handleInteraction } = await import('../src/gateway/event-handlers.ts');
 
 // ── 测试基础设施（沿用 dispatch-lifecycle.test.ts 的形态）──
@@ -387,25 +397,8 @@ await test('c2c 多题：只发第 1 题（PR2 顺序发题），带同一 msgId
   assert.ok(!body.includes('第 2/2 题'), '首卡不得含第 2 题（顺序发题）');
 });
 
-await test('群聊多题：旧路径仍一次发出全部题卡（零回归）', async () => {
-  clearQuotaCache();
-  const messageId = 'M_MULTI_GROUP';
-  const sent = await deliverAskUser(MULTI_QUESTION_PAYLOAD, {
-    messageId,
-    scope: 'group',
-    targetId: 'GROUP_1',
-  });
-  assert.equal(sent.length, 2, `群聊旧路径应发 2 张题卡，实际 ${sent.length}`);
-  assert.ok(
-    sent.every((s) => s.opts?.msgId === messageId),
-    '每张题卡都应挂同一个显式锚点',
-  );
-  assert.ok(
-    sent.every((s) => s.opts?.passiveOnly === true),
-    '每张题卡首尝试都应 passiveOnly',
-  );
-  assert.ok(sent.every((s) => !!s.opts?.keyboard), '每张题卡都应带 keyboard');
-});
+// 「群聊多题一次发全部题卡」用例已随群聊 legacy ask_user 路径删除：
+// 群聊没有 ask_user 工具，ask_user 投递路径仅 c2c（reply-delivery 群聊不进 deliverAskUser）。
 
 // ── 3. 锚点不可用 → 降级主动 ──
 
@@ -512,35 +505,8 @@ await test('状态回执（已记录 1/2）挂同一锚点', async () => {
   }
 });
 
-await test('确认卡（全部答完）挂同一锚点 + keyboard', async () => {
-  clearQuotaCache();
-  const messageId = 'M_CONFIRM_1';
-  registerMsgIdWindow({ accountId: ACCOUNT_ID, msgId: messageId, scope: 'c2c', receivedAt: Date.now() });
-  const { sent, gw } = installFakeGateway();
-  registerPendingMultiQuestion(
-    ACCOUNT_ID,
-    QID,
-    'c2c',
-    'USER_123',
-    [{ header: '甲', question: '第一题？', options: ['a1', 'a2'] }],
-    undefined,
-    messageId,
-  );
-  try {
-    await handleInteraction(
-      makeInteractionEvent(`qqbot:qm:${QID}:0:1`),
-      makeAccount(),
-      makeFakeRuntime(),
-      fakeLog,
-      async () => {},
-    );
-    assert.equal(sent.length, 1, `应发一张确认卡，实际 ${sent.length}`);
-    assert.equal(sent[0]!.opts?.msgId, messageId, '确认卡应复用登记时的锚点');
-    assert.ok(sent[0]!.opts?.keyboard, '确认卡必须带 keyboard');
-  } finally {
-    unregisterGateway(ACCOUNT_ID, gw);
-  }
-});
+// 「确认卡（全部答完）挂同一锚点」用例已随群聊 legacy ask_user 路径删除：
+// c2c 顺序发题答齐即插件直提（提交回执口径见 ask-user-multi-sequential.test.ts）。
 
 await test('未登记锚点的 pending ⇒ 回执走主动（无 msg_id）', async () => {
   clearQuotaCache();
@@ -572,9 +538,241 @@ await test('未登记锚点的 pending ⇒ 回执走主动（无 msg_id）', asy
   }
 });
 
-// ── 5. 回归守卫：ask_user 出站不再走 SDK 直发 ──
+// ── 5. 框架终态回调：expired / cancelled / answered 立刻清理 pending ──
 
-group('5. 回归守卫：ask_user 出站不得回到 SDK 直发（主动形态）');
+group('5. 框架终态回调 → 不再猜 timeoutSeconds');
+
+await test('单题题卡发送成功 ⇒ 登记 finalize；Expired 回调立刻清掉 pending', async () => {
+  clearQuotaCache();
+  const registrations: any[] = [];
+  setQuestionDeliveryRegistrarForTest((params) => registrations.push(params));
+  try {
+    await deliverAskUser(SINGLE_QUESTION_PAYLOAD, { messageId: 'M_TERM_SINGLE_1' });
+    assert.equal(registrations.length, 1, '单题首卡送达后应登记一次框架终态回调');
+    assert.equal(registrations[0].questionId, QID);
+    assert.equal(
+      registrations[0].deliveryId,
+      `qqbot:${ACCOUNT_ID}:question:${QID}`,
+      'deliveryId 不得泄露对端 openid',
+    );
+    assert.ok(
+      findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', 'USER_123'),
+      '回调触发前 pending 应存在',
+    );
+
+    // 回调触发时会发过期提醒；用保留的 fake gateway 捕获
+    const { sent: noticeSent, gw } = installFakeGateway();
+    try {
+      await registrations[0].finalize('Expired');
+      assert.equal(
+        findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', 'USER_123'),
+        undefined,
+        'Expired 回调后单题 pending 必须立刻清除（不必等 60min 兜底 TTL）',
+      );
+      assert.equal(noticeSent.length, 1, 'Expired 且未作答应发一条过期提醒');
+      assert.equal(noticeSent[0]!.text, '询问已过期，无需继续作答。');
+      // 幂等：重复终态回调不抛错、不重复发提醒
+      await registrations[0].finalize('Expired');
+      assert.equal(noticeSent.length, 1, '重复终态回调不得重复提醒');
+    } finally {
+      unregisterGateway(ACCOUNT_ID, gw);
+    }
+  } finally {
+    setQuestionDeliveryRegistrarForTest(null);
+  }
+});
+
+await test('多题 Expired 未作答 ⇒ 发过期提醒并终结 pending', async () => {
+  clearQuotaCache();
+  const registrations: any[] = [];
+  setQuestionDeliveryRegistrarForTest((params) => registrations.push(params));
+  try {
+    await deliverAskUser(MULTI_QUESTION_PAYLOAD, { messageId: 'M_TERM_MULTI_EXPIRED_1' });
+    assert.equal(registrations.length, 1);
+    const { sent: noticeSent, gw } = installFakeGateway();
+    try {
+      await registrations[0].finalize('Expired');
+      assert.equal(
+        findPendingMultiQuestionByConversation(ACCOUNT_ID, 'c2c', 'USER_123'),
+        undefined,
+        '多题 Expired 后不再武装',
+      );
+      assert.equal(noticeSent.length, 1, '多题 Expired 未作答也应发过期提醒');
+      assert.equal(noticeSent[0]!.text, '询问已过期，无需继续作答。');
+      await registrations[0].finalize('Expired');
+      assert.equal(noticeSent.length, 1, '多题终态条目保留期间重复 Expired 回调不得重复提醒');
+    } finally {
+      unregisterGateway(ACCOUNT_ID, gw);
+    }
+  } finally {
+    setQuestionDeliveryRegistrarForTest(null);
+  }
+});
+
+await test('多题题卡发送成功 ⇒ 登记 finalize；Cancelled 回调置 terminal 并清会话索引', async () => {
+  clearQuotaCache();
+  const registrations: any[] = [];
+  setQuestionDeliveryRegistrarForTest((params) => registrations.push(params));
+  try {
+    await deliverAskUser(MULTI_QUESTION_PAYLOAD, { messageId: 'M_TERM_MULTI_1' });
+    assert.equal(registrations.length, 1, '多题首卡送达后应登记一次框架终态回调');
+    assert.equal(registrations[0].questionId, QID);
+    assert.ok(
+      findPendingMultiQuestionByConversation(ACCOUNT_ID, 'c2c', 'USER_123'),
+      '回调触发前多题 pending 应存在',
+    );
+
+    await registrations[0].finalize('Cancelled');
+    assert.equal(
+      findPendingMultiQuestionByConversation(ACCOUNT_ID, 'c2c', 'USER_123'),
+      undefined,
+      'Cancelled 回调后多题 pending 不再武装（入站文本不再被拦截）',
+    );
+    assert.equal(
+      recordSequentialAnswer(QID, 0, 0).status,
+      'terminal',
+      '多题终态保留 terminal 条目：旧卡片点选静默忽略',
+    );
+    assert.ok(getPendingMultiQuestionState(QID), '多题终态快照仍在 TTL 内可查（供 terminal 判定）');
+  } finally {
+    setQuestionDeliveryRegistrarForTest(null);
+  }
+});
+
+await test('题目终态回调 Answered 同样清理 pending（与按钮/文本提交路径幂等）', async () => {
+  clearQuotaCache();
+  const registrations: any[] = [];
+  setQuestionDeliveryRegistrarForTest((params) => registrations.push(params));
+  try {
+    await deliverAskUser(SINGLE_QUESTION_PAYLOAD, { messageId: 'M_TERM_ANSWERED_1' });
+    assert.equal(registrations.length, 1);
+    assert.ok(findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', 'USER_123'));
+    const { sent: noticeSent, gw } = installFakeGateway();
+    try {
+      await registrations[0].finalize('Answered: Yes');
+      assert.equal(
+        findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', 'USER_123'),
+        undefined,
+        'Answered 回调后 pending 应清理',
+      );
+      assert.equal(noticeSent.length, 0, 'Answered 不得误发过期提醒');
+    } finally {
+      unregisterGateway(ACCOUNT_ID, gw);
+    }
+  } finally {
+    setQuestionDeliveryRegistrarForTest(null);
+  }
+});
+
+await test('用户已作答（pending 已清）后收到 Expired ⇒ 不发过期提醒', async () => {
+  clearQuotaCache();
+  const registrations: any[] = [];
+  setQuestionDeliveryRegistrarForTest((params) => registrations.push(params));
+  try {
+    await deliverAskUser(SINGLE_QUESTION_PAYLOAD, { messageId: 'M_TERM_ANSWERED_BEFORE_EXPIRED_1' });
+    assert.equal(registrations.length, 1);
+    // 模拟按钮/文本作答路径先清掉 pending
+    markSingleQuestionResolved(QID);
+    const { sent: noticeSent, gw } = installFakeGateway();
+    try {
+      await registrations[0].finalize('Expired');
+      assert.equal(noticeSent.length, 0, '用户已作答时不得再发过期提醒');
+    } finally {
+      unregisterGateway(ACCOUNT_ID, gw);
+    }
+  } finally {
+    setQuestionDeliveryRegistrarForTest(null);
+  }
+});
+
+await test('终态回调登记失败 ⇒ 题卡仍正常投递、pending 保留由 TTL 兜底', async () => {
+  clearQuotaCache();
+  setQuestionDeliveryRegistrarForTest(() => {
+    throw new Error('simulated registrar failure');
+  });
+  try {
+    const sent = await deliverAskUser(SINGLE_QUESTION_PAYLOAD, { messageId: 'M_TERM_FAIL_1' });
+    assert.equal(sent.length, 1, '登记失败不得影响题卡发送');
+    assert.ok(sent[0]!.opts?.keyboard, '题卡按钮仍应送达');
+    assert.ok(
+      findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', 'USER_123'),
+      '登记失败时 pending 仍在，TTL 兜底',
+    );
+  } finally {
+    setQuestionDeliveryRegistrarForTest(null);
+  }
+});
+
+await test('题卡发送失败 ⇒ 不登记终态回调（没有可绑定的已送达题卡）', async () => {
+  clearQuotaCache();
+  const registrations: any[] = [];
+  setQuestionDeliveryRegistrarForTest((params) => registrations.push(params));
+  try {
+    await deliverAskUser(SINGLE_QUESTION_PAYLOAD, {
+      messageId: 'M_TERM_SENDFAIL_1',
+      gateway: { failMode: 'network' },
+    });
+    assert.equal(registrations.length, 0, '首卡发送失败不应登记 finalize（走纯文本兜底）');
+  } finally {
+    setQuestionDeliveryRegistrarForTest(null);
+  }
+});
+
+await test('SDK 静默跳过终态登记（不抛错也不回调）⇒ 超 60min 兜底放行普通文本', async () => {
+  clearQuotaCache();
+  let registrarCalls = 0;
+  // 模拟 openclaw registerChannelDelivery 查不到记录且无投递上下文时静默 return
+  setQuestionDeliveryRegistrarForTest(() => { registrarCalls++; });
+  try {
+    const sent = await deliverAskUser(MULTI_QUESTION_PAYLOAD, {
+      messageId: 'M_TERM_SILENT_1',
+    });
+    assert.equal(registrarCalls, 1, '应调用过登记函数');
+    assert.equal(sent.length, 1, '静默返回不得影响题卡发送');
+    assert.ok(
+      findPendingMultiQuestionByConversation(ACCOUNT_ID, 'c2c', 'USER_123'),
+      '静默未登记时 pending 在 60min 兜底期内仍存在',
+    );
+
+    const realNow = Date.now;
+    const base = realNow();
+    try {
+      Date.now = () => base + (60 * 60 + 1) * 1000;
+      assert.equal(
+        findPendingMultiQuestionByConversation(ACCOUNT_ID, 'c2c', 'USER_123'),
+        undefined,
+        '超框架最长等待后 pending 必须兜底放行',
+      );
+      const plan = planQuestionTextCapture({
+        ctx: {
+          state: {},
+          message: { content: '帮我看一下今天的日程', senderId: 'USER_123' },
+          signal: new AbortController().signal,
+        } as any,
+        msg: {
+          kind: 'c2c',
+          content: '帮我看一下今天的日程',
+          senderId: 'USER_123',
+          messageId: 'M_TERM_SILENT_TEXT',
+          attachments: [],
+          replyTarget: { scope: 'c2c', targetId: 'USER_123' },
+        } as any,
+        account: makeAccount(),
+        runtime: makeFakeRuntime() as any,
+        log: fakeLog,
+      });
+      assert.equal(plan, null, '超 60min 后普通文本不得再被旧多题拦截');
+    } finally {
+      Date.now = realNow;
+    }
+  } finally {
+    setQuestionDeliveryRegistrarForTest(null);
+  }
+});
+
+// ── 6. 回归守卫：ask_user 出站不再走 SDK 直发 ──
+
+group('6. 回归守卫：ask_user 出站不得回到 SDK 直发（主动形态）');
 
 await test('问答投递路径不再出现 sendTextWithKeyboard', () => {
   for (const file of ['src/dispatch/dispatch.ts', 'src/dispatch/reply-delivery.ts', 'src/features/question-flow.ts', 'src/gateway/event-handlers.ts']) {
