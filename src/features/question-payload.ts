@@ -107,7 +107,13 @@ export function getQuestionGatewayRuntime(): Promise<QuestionGatewayRuntime> {
  * 记录，answered / expired / cancelled 时调用 `finalize(statusLine)`；
  * `registerChannelDelivery` 在 delivery 已终态时会立即回调。
  *
- * 任何失败都吞成 `false`（调用方保留 TTL 兜底，绝不让登记失败影响题卡投递）。
+ * ⚠️ 返回 `true` **仅代表登记调用没有抛错**，不保证真的登记成功：
+ * openclaw 2026.12.22 的 `registerChannelDelivery` 返回 `void`，当运行时
+ * 查不到该 question 且当前无投递上下文时会**静默跳过**（不抛错也不触发
+ * finalize）。调用方必须保留 TTL 兜底，不能把 true 当成已确认。
+ *
+ * 任何异常都吞成 `false`（调用方告警并保留 TTL 兜底，绝不让登记失败影响
+ * 题卡投递）。
  */
 export async function registerQuestionTerminalDelivery(
   params: QuestionChannelDeliveryRegistration,

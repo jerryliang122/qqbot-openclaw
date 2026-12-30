@@ -1562,13 +1562,13 @@ await test('提交进行中（resolving）窗口内的按钮点选 ⇒ 不覆盖
   }
 });
 
-// ── 12. 统一 pending TTL 回归（多题 TTL = 70min，覆盖框架上限）──
+// ── 12. 统一 pending TTL 回归（多题 TTL = 60min，超过框架上限即放行）──
 
-group('12. 多题默认 TTL 覆盖框架上限（3600s + 10min = 70min）');
+group('12. 多题默认 TTL 覆盖框架上限（3600s = 60min，超时即放行）');
 
 /**
  * 时钟推进手法：登记（真实 Date.now 算 expiresAtMs）之后覆盖 Date.now，
- * finally 恢复原实现。cleanup 定时器是真实 setTimeout（70min，unref），
+ * finally 恢复原实现。cleanup 定时器是真实 setTimeout（60min，unref），
  * 测试里不会触发；推进量远大于防抖窗口（秒级），不影响到达戳逻辑。
  */
 async function withClockShift<T>(shiftMs: number, fn: () => Promise<T> | T): Promise<T> {
@@ -1610,7 +1610,7 @@ await test('多题默认 TTL 登记后推进 25min ⇒ 状态机仍有效（可�
   }
 });
 
-await test('多题默认 TTL 推进到 3600s + 5min ⇒ 仍可查询 / 直提（覆盖框架上限）', async () => {
+await test('多题默认 TTL 推进到 59min ⇒ 仍可查询 / 直提（覆盖框架上限）', async () => {
   clearQuotaCache();
   installFakeSubmitter();
   const { gw } = installFakeGateway();
@@ -1623,13 +1623,13 @@ await test('多题默认 TTL 推进到 3600s + 5min ⇒ 仍可查询 / 直提（
     ],
   );
   try {
-    await withClockShift((3600 + 5 * 60) * 1000, async () => {
-      assert.equal(recordSequentialAnswer(qid, 0, 0).status, 'ok', '65min 后仍可作答');
+    await withClockShift(59 * 60 * 1000, async () => {
+      assert.equal(recordSequentialAnswer(qid, 0, 0).status, 'ok', '59min 后仍可作答');
       assert.equal(recordSequentialAnswer(qid, 1, 0).status, 'ok', '两题答齐');
       assert.equal(
         findPendingMultiQuestionByConversation(ACCOUNT_ID, 'c2c', 'USER_TTL_LONG')?.questionId,
         qid,
-        '65min 后旁路仍武装（可直提）',
+        '59min 后旁路仍武装（可直提）',
       );
     });
   } finally {
@@ -1638,7 +1638,7 @@ await test('多题默认 TTL 推进到 3600s + 5min ⇒ 仍可查询 / 直提（
   }
 });
 
-await test('多题默认 TTL 推进到 70min 之后 ⇒ 过期，拦截层不接管（照旧放行）', async () => {
+await test('多题默认 TTL 推进到 60min 之后 ⇒ 过期，拦截层不接管（照旧放行）', async () => {
   const qid = `ask_${'3'.repeat(32)}`;
   registerPendingMultiQuestion(
     ACCOUNT_ID, qid, 'c2c', 'USER_TTL_EXPIRED',
@@ -1647,7 +1647,7 @@ await test('多题默认 TTL 推进到 70min 之后 ⇒ 过期，拦截层不接
       { header: '乙', question: 'q2', options: ['b1', 'b2'] },
     ],
   );
-  await withClockShift((70 * 60 + 60) * 1000, async () => {
+  await withClockShift((60 * 60 + 1) * 1000, async () => {
     assert.equal(recordSequentialAnswer(qid, 0, 0).status, 'unknown', '过期后点选 unknown');
     assert.equal(
       findPendingMultiQuestionByConversation(ACCOUNT_ID, 'c2c', 'USER_TTL_EXPIRED'),

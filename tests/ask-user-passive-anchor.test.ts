@@ -56,6 +56,7 @@ const {
 } = await import('../src/features/question-pending.ts');
 const { recordSequentialAnswer } = await import('../src/features/question-sequential.ts');
 const { setQuestionDeliveryRegistrarForTest } = await import('../src/features/question-payload.ts');
+const { planQuestionTextCapture } = await import('../src/features/question-inbound.ts');
 const { handleInteraction } = await import('../src/gateway/event-handlers.ts');
 
 // ── 测试基础设施（沿用 dispatch-lifecycle.test.ts 的形态）──
@@ -566,10 +567,10 @@ await test('单题题卡发送成功 ⇒ 登记 finalize；Expired 回调立刻�
       assert.equal(
         findPendingSingleQuestionByConversation(ACCOUNT_ID, 'c2c', 'USER_123'),
         undefined,
-        'Expired 回调后单题 pending 必须立刻清除（不必等 70min TTL）',
+        'Expired 回调后单题 pending 必须立刻清除（不必等 60min 兜底 TTL）',
       );
       assert.equal(noticeSent.length, 1, 'Expired 且未作答应发一条过期提醒');
-      assert.equal(noticeSent[0]!.text, '询问已过期。模型已继续执行推荐选项。');
+      assert.equal(noticeSent[0]!.text, '询问已过期，无需继续作答。');
       // 幂等：重复终态回调不抛错、不重复发提醒
       await registrations[0].finalize('Expired');
       assert.equal(noticeSent.length, 1, '重复终态回调不得重复提醒');
@@ -597,7 +598,7 @@ await test('多题 Expired 未作答 ⇒ 发过期提醒并终结 pending', asyn
         '多题 Expired 后不再武装',
       );
       assert.equal(noticeSent.length, 1, '多题 Expired 未作答也应发过期提醒');
-      assert.equal(noticeSent[0]!.text, '询问已过期。模型已继续执行推荐选项。');
+      assert.equal(noticeSent[0]!.text, '询问已过期，无需继续作答。');
       await registrations[0].finalize('Expired');
       assert.equal(noticeSent.length, 1, '多题终态条目保留期间重复 Expired 回调不得重复提醒');
     } finally {
@@ -712,6 +713,58 @@ await test('题卡发送失败 ⇒ 不登记终态回调（没有可绑定的已
       gateway: { failMode: 'network' },
     });
     assert.equal(registrations.length, 0, '首卡发送失败不应登记 finalize（走纯文本兜底）');
+  } finally {
+    setQuestionDeliveryRegistrarForTest(null);
+  }
+});
+
+await test('SDK 静默跳过终态登记（不抛错也不回调）⇒ 超 60min 兜底放行普通文本', async () => {
+  clearQuotaCache();
+  let registrarCalls = 0;
+  // 模拟 openclaw registerChannelDelivery 查不到记录且无投递上下文时静默 return
+  setQuestionDeliveryRegistrarForTest(() => { registrarCalls++; });
+  try {
+    const sent = await deliverAskUser(MULTI_QUESTION_PAYLOAD, {
+      messageId: 'M_TERM_SILENT_1',
+    });
+    assert.equal(registrarCalls, 1, '应调用过登记函数');
+    assert.equal(sent.length, 1, '静默返回不得影响题卡发送');
+    assert.ok(
+      findPendingMultiQuestionByConversation(ACCOUNT_ID, 'c2c', 'USER_123'),
+      '静默未登记时 pending 在 60min 兜底期内仍存在',
+    );
+
+    const realNow = Date.now;
+    const base = realNow();
+    try {
+      Date.now = () => base + (60 * 60 + 1) * 1000;
+      assert.equal(
+        findPendingMultiQuestionByConversation(ACCOUNT_ID, 'c2c', 'USER_123'),
+        undefined,
+        '超框架最长等待后 pending 必须兜底放行',
+      );
+      const plan = planQuestionTextCapture({
+        ctx: {
+          state: {},
+          message: { content: '帮我看一下今天的日程', senderId: 'USER_123' },
+          signal: new AbortController().signal,
+        } as any,
+        msg: {
+          kind: 'c2c',
+          content: '帮我看一下今天的日程',
+          senderId: 'USER_123',
+          messageId: 'M_TERM_SILENT_TEXT',
+          attachments: [],
+          replyTarget: { scope: 'c2c', targetId: 'USER_123' },
+        } as any,
+        account: makeAccount(),
+        runtime: makeFakeRuntime() as any,
+        log: fakeLog,
+      });
+      assert.equal(plan, null, '超 60min 后普通文本不得再被旧多题拦截');
+    } finally {
+      Date.now = realNow;
+    }
   } finally {
     setQuestionDeliveryRegistrarForTest(null);
   }

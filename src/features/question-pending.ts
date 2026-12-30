@@ -20,13 +20,16 @@
  * 通知（默认 15min、模型最长 60min 都由框架精确触发），插件收到终态即清 /
  * 终结 pending——不需要猜 `timeoutSeconds`。
  *
- * 兜底：`ASK_USER_PENDING_TTL_MS`（70min）。ask_user 的 `timeoutSeconds`
- * 可由模型指定、clamp 上限 3600s（框架 `MAX_ASK_USER_TIMEOUT_SECONDS`），
- * 而投递 payload（`channelData.askUser`）只有 `questionId` / `optionValues`，
- * **拿不到 `timeoutSeconds` / 到期时间**；若注册终态回调失败（跨进程 /
- * 运行时缺失），仍按上限 + 10min 投递余量兜底，保证插件 pending 不早于
- * 框架侧题目生命周期（框架超时后挂起记录已移除，直提拿到 `false` ⇒
- * 归类 `already-resolved` ⇒ 释放锁 + 回落原路径转发，不吞消息）。
+ * 兜底：`ASK_USER_PENDING_TTL_MS`（60min = 框架上限 3600s）。ask_user 的
+ * `timeoutSeconds` 可由模型指定、clamp 上限 3600s（框架
+ * `MAX_ASK_USER_TIMEOUT_SECONDS`），而投递 payload（`channelData.askUser`）
+ * 只有 `questionId` / `optionValues`，**拿不到 `timeoutSeconds` / 到期时间**；
+ * 若终态回调被 SDK 静默跳过或注册失败（跨进程 / 运行时缺失），按框架最长
+ * 等待 3600s 兜底：框架计时从 `question.request` 开始，插件 pending 从
+ * 题卡投递才登记（起点更晚）⇒ 60min 兜底恒不短于框架剩余生命周期，且
+ * 超过框架最长等待后必定放行（不再保留到 70min 多吞 5min 以上文本）。
+ * 框架超时后挂起记录已移除，直提拿到 `false` ⇒ 归类 `already-resolved`
+ * ⇒ 释放锁 + 回落原路径转发，不吞消息。
  *
  * ── 共享状态（issue #147 B2）────────────────────────────────────
  * pending 是进程级状态：插件在一个进程里可能被加载两次（jiti / 二次
@@ -96,11 +99,12 @@ export type PendingAsk = PendingAskCommon & (
 /**
  * ask_user pending 兜底 TTL（主路径由框架终态回调即时清理）：框架 `ask_user`
  * timeoutSeconds 可由模型指定、clamp 上限 3600s（`MAX_ASK_USER_TIMEOUT_SECONDS`），
- * 投递 payload 拿不到 `timeoutSeconds` / `expiresAtMs`，回调注册失败时只能按
- * 上限 + 10min 投递余量兜底（见模块头「TTL + 框架终态回调」段）。single /
- * multi 共用；多题此前是 25min，按同款 bug 修复为 70min。
+ * 投递 payload 拿不到 `timeoutSeconds` / `expiresAtMs`，回调被静默跳过 / 注册
+ * 失败时按框架最长等待 3600s 兜底（见模块头「TTL + 框架终态回调」段；框架
+ * 错误 / 到期后必须放行普通文本，不能再留 10min 余量）。single / multi 共用；
+ * 多题此前是 25min，按同款 bug 修复为 60min。
  */
-export const ASK_USER_PENDING_TTL_MS = (3600 + 10 * 60) * 1000;
+export const ASK_USER_PENDING_TTL_MS = 3600 * 1000;
 
 // ── 三张索引（都在 store 内部；sharedState 跨模块实例共享）──
 
@@ -159,7 +163,7 @@ function armCleanupTimer(questionId: string, ttlMs: number): ReturnType<typeof s
     const entry = pendingAskQuestions.get(questionId);
     if (entry && entry.expiresAtMs <= Date.now()) dropPending(questionId);
   }, ttlMs);
-  // 真实 70min 定时器不挂进程（测试进程可正常退出；过期判定另有
+  // 真实 60min 定时器不挂进程（测试进程可正常退出；过期判定另有
   // `expiresAtMs <= Date.now()` 的惰性口径）
   timer.unref?.();
   return timer;
@@ -257,7 +261,7 @@ function retireConversationHolder(accountId: string, targetId: string, keepQuest
  *   据此走被动回复；缺省则后续消息一律主动发送。
  * @param sessionKey 框架挂起 ask_user 记录的 sessionKey——插件直提整单
  *   答案的查表键（`claimPendingAgentQuestionAnswer`）。
- * @param ttlMs 缺省 `ASK_USER_PENDING_TTL_MS`（70min，见常量注释）。
+ * @param ttlMs 缺省 `ASK_USER_PENDING_TTL_MS`（60min 兜底，见常量注释）。
  */
 export function registerPendingMultiQuestion(
   accountId: string,
@@ -476,7 +480,7 @@ export function getPendingQuestionAnchor(questionId: string): string | undefined
  * @param sessionKey 框架挂起 ask_user 记录的 sessionKey——单题文本作答
  *   插件直提（`claimPendingAgentQuestionAnswer`）的查表键；缺省 ⇒
  *   文本作答不接管（走原路径）。
- * @param ttlMs 缺省 `ASK_USER_PENDING_TTL_MS`（70min，见常量注释）。
+ * @param ttlMs 缺省 `ASK_USER_PENDING_TTL_MS`（60min 兜底，见常量注释）。
  */
 export function registerPendingSingleQuestion(
   accountId: string,

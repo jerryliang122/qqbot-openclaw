@@ -327,16 +327,21 @@ function classifyQuestionTerminalStatus(statusLine: string): string {
   return 'other';
 }
 
-/** 超时未作答时发给用户的提醒（仅框架 Expired 且未完成作答时发送） */
-const QUESTION_EXPIRED_NOTICE_TEXT = '询问已过期。模型已继续执行推荐选项。';
+/**
+ * 超时未作答时发给用户的提醒（仅框架 Expired 且未完成作答时发送）。
+ * 不声称「已执行推荐项」：框架超时只返回 no_answer + 让模型自行判断，
+ * 无法确认模型选择了推荐项或操作已执行。
+ */
+const QUESTION_EXPIRED_NOTICE_TEXT = '询问已过期，无需继续作答。';
 
 /**
  * 登记框架终态回调：question answered / expired / cancelled 时立刻清 / 终结
- * 插件 pending，不再依赖固定 TTL 猜超时。登记失败仅告警，70min TTL 仍兜底。
+ * 插件 pending，不再依赖固定 TTL 猜超时。登记抛错仅告警；SDK 静默跳过登记
+ * 无法检测，由 60min TTL（框架最长等待）兜底放行。
  *
  * 若终态是 Expired 且该 pending 尚未被作答清理（cleared=true）：说明用户
- * 没提交答案、模型按超时继续，发一条提醒告知「询问已过期。模型已继续执行
- * 推荐选项。」；若用户已作答（pending 已清）或 Cancelled（/stop 等）不发。
+ * 没提交答案，发一条提醒告知「询问已过期，无需继续作答。」；若用户已作答
+ * （pending 已清）或 Cancelled（/stop 等）不发。
  */
 async function registerAskUserTerminalHook(params: {
   questionId: string;

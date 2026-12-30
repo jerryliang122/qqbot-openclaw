@@ -746,13 +746,13 @@ function retirePendingSingleFor(targetId: string): void {
   if (pending) markSingleQuestionResolved(pending.questionId);
 }
 
-// ── 8. PR #286 评审修复：单题 pending TTL 覆盖框架最长超时 ──
+// ── 8. 单题 pending TTL 覆盖框架最长超时（60min，超出即放行）──
 
-group('8. 默认 TTL 覆盖框架上限（3600s + 10min 余量 = 70min）');
+group('8. 默认 TTL 覆盖框架上限（3600s = 60min，超时即放行）');
 
 /**
  * 时钟推进手法：登记（真实 Date.now 算 expiresAtMs）之后覆盖 Date.now，
- * finally 恢复原实现。cleanup 定时器是真实 setTimeout（70min，unref），
+ * finally 恢复原实现。cleanup 定时器是真实 setTimeout（60min，unref），
  * 测试里不会触发；推进量远大于防抖窗口（秒级），不影响到达戳逻辑。
  */
 async function withClockShift<T>(shiftMs: number, fn: () => Promise<T> | T): Promise<T> {
@@ -787,12 +787,12 @@ await fresh('60 分钟有效的题在第 35 分钟收到答案 ⇒ 直提一次�
   }
 });
 
-await fresh('默认 TTL 下推进到 3600s + 5min ⇒ 仍直提、不转发（TTL 覆盖框架上限）', async () => {
+await fresh('默认 TTL 下推进到 59min ⇒ 仍直提、不转发（TTL 覆盖框架上限）', async () => {
   const qid = registerPendingSingleQuestion(ACCOUNT_ID, makeQuestionId('cd'), 'c2c', SENDER, undefined, 'M_ANCHOR', 'qqbot:test:USER_SINGLE');
   installFakeSubmitter();
   try {
-    const { forwarded } = await withClockShift((3600 + 5 * 60) * 1000, async () =>
-      fireEnqueue({ content: '一小时后仍在题内的答案', messageId: 'M_T2' }),
+    const { forwarded } = await withClockShift(59 * 60 * 1000, async () =>
+      fireEnqueue({ content: '快满一小时后仍在题内的答案', messageId: 'M_T2' }),
     );
     assert.equal(submitCalls.length, 1, 'TTL 未到期 ⇒ 仍直提');
     assert.equal(forwarded, false, '不转发框架');
@@ -807,7 +807,7 @@ await fresh('默认 TTL 下推进到 3600s + 5min ⇒ 仍直提、不转发（TT
   }
 });
 
-await fresh('推进到默认 TTL（70min）之后 ⇒ 不接管、照旧转发（消息不丢）', async () => {
+await fresh('推进到默认 TTL（60min）之后 ⇒ 不接管、照旧转发（消息不丢）', async () => {
   const qid = registerPendingSingleQuestion(ACCOUNT_ID, makeQuestionId('ce'), 'c2c', SENDER, undefined, 'M_ANCHOR', 'qqbot:test:USER_SINGLE');
   installFakeSubmitter();
   try {
@@ -815,7 +815,7 @@ await fresh('推进到默认 TTL（70min）之后 ⇒ 不接管、照旧转发�
     // 「入队不等待 + 显式 flushAll + ref 心跳」手法（同测试 7c），不走
     // await fireEnqueue（会因 timer unref 永不结算）。时钟推进须覆盖
     // 入队同步拦截段的过期判定，故包住整个流程。
-    await withClockShift((70 * 60 + 60) * 1000, async () => {
+    await withClockShift((60 * 60 + 1) * 1000, async () => {
       const pendingFire = fireEnqueue({ content: 'TTL 过期后的普通消息', messageId: 'M_T3' });
       await sleep(20);
       const heartbeat = setInterval(() => {}, 50);
